@@ -37,6 +37,7 @@ Clone https://github.com/Gl1ch5/RaySeed.git into a new folder called RaySeed (if
     - `project/prototype_showcase/` — UE5.2-inspired test arena showing all 6 prototype PBR colorways.
   - `AGENTS.md` — concise map for AI agents at the repo root.
 - **UE5-Style Prototype PBR Pack:** 6 calm, minimalist solid colors (`proto_light`, `proto_dark`, `proto_blue`, `proto_orange`, `proto_green`, `proto_yellow`) featuring smooth matte panels and **razor-thin metallic 1.0 m hairline grid lines** that catch crisp sun specular glints and color reflections (procedural world-space triplanar in `engine/shaders/common.glsl` **plus** matching 1024×1024 PNG textures in `engine/assets/prototype/`).
+- **Obsidian Mono v2.3 UI Standard:** strict monochrome (`S = 0%`) ImGui theme + **frameless pure-text HUD** rendered in bundled `JetBrains Mono` directly over the viewport with Anti-Slop rules (A1–A17) in [`docs/OBSIDIAN_MONO.md`](docs/OBSIDIAN_MONO.md).
 - **Base Assets:** Poly Haven HDR sky (`engine/assets/sky/`), Poly Haven PBR pack (`engine/assets/pbr/`), and 4 filmic `.cube` LUTs (`engine/assets/luts/`).
 - **Built-in Agent HTTP API** (`http://127.0.0.1:7777`, override with `RAYSEED_PORT`): inspect telemetry, spawn/move objects, swap cameras, hot-reload shaders, and grab live BMP screenshots (`/api/screenshot`).
 
@@ -87,6 +88,7 @@ Build.bat
     - `project/prototype_showcase/` — тестовая арена в духе UE 5.2 со всеми 6 цветами прототип-материалов.
   - `AGENTS.md` — краткая карта проекта прямо в корне для ИИ-агента.
 - **Прототип-пак в стиле Unreal Engine 5:** 6 чистых спокойных цветов (`proto_light`, `proto_dark`, `proto_blue`, `proto_orange`, `proto_green`, `proto_yellow`) — гладкая матовая заливка и **тончайшие металлические 1.0 м линии сетки**, которые мягко ловят блики солнца и отражают цветные объекты (процедурный triplanar PBR в `engine/shaders/common.glsl` + 1024×1024 PNG-текстуры в `engine/assets/prototype/`).
+- **Стандарт интерфейса Obsidian Mono v2.3:** строгий монохром (`S = 0%`) в ImGui + **чистый текст HUD без рамок и фона** шрифтом `JetBrains Mono` прямо поверх сцены и правила анти-шума (A1–A17) в [`docs/OBSIDIAN_MONO.md`](docs/OBSIDIAN_MONO.md).
 - **Базовые ассеты:** HDR-небо Poly Haven (`engine/assets/sky/`), PBR-пак Poly Haven (`engine/assets/pbr/`) и 4 кинематографичных `.cube` LUT (`engine/assets/luts/`).
 - **Встроенный HTTP API для агентов** (`http://127.0.0.1:7777`, переопределяется через `RAYSEED_PORT`): состояние, спавн/удаление объектов, камера, hot-reload шейдеров и скриншоты (`/api/screenshot`).
 

@@ -145,14 +145,14 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
 
-    ImGui::SetNextWindowPos(ImVec2(18, 84), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(390, 560), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("RaySeed — Studio Controls [F11 / TAB]", &g_imguiOpen)) {
-        ImGui::Text("GPU: %s", renderer.gpuName.c_str());
-        ImGui::Text("FPS: %.1f (%.2f ms) | %s", fps, ms, renderer.hwRtSupported ? "HARDWARE RT" : "SW-BVH");
-        ImGui::Text("Pos: (%.2f, %.2f, %.2f) | Speed: %.1f m/s",
-                    cam.position.x, cam.position.y, cam.position.z, cam.moveSpeed);
-        if (ImGui::Button(g_isFullscreen ? "Windowed (Alt+Enter)" : "Fullscreen (Alt+Enter)", ImVec2(-1, 0))) {
+    ImGui::SetNextWindowPos(ImVec2(24, 96), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(384, 540), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("Controls", &g_imguiOpen)) {
+        ImGui::Text("%s", renderer.gpuName.c_str());
+        ImGui::TextDisabled("%.0f fps  %.1f ms  %s", fps, ms, renderer.hwRtSupported ? "HW RT" : "SW BVH");
+        ImGui::TextDisabled("(%.1f, %.1f, %.1f)  %.1f m/s",
+                            cam.position.x, cam.position.y, cam.position.z, cam.moveSpeed);
+        if (ImGui::Button(g_isFullscreen ? "Exit fullscreen" : "Enter fullscreen", ImVec2(-1, 0))) {
             g_toggleFullscreen = true;
         }
         ImGui::Separator();
@@ -214,7 +214,7 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
         if (ImGui::CollapsingHeader("Noclip Camera")) {
             ImGui::SliderFloat("Move Speed", &cam.moveSpeed, 1.0f, 80.0f, "%.1f m/s");
             ImGui::SliderFloat("FOV", &cam.fovDeg, 35.0f, 110.0f, "%.0f deg");
-            if (ImGui::Button("Reload Shaders (F5)", ImVec2(-1, 0))) g_reloadShaders = true;
+            if (ImGui::Button("Reload shaders", ImVec2(-1, 0))) g_reloadShaders = true;
         }
     }
     ImGui::End();

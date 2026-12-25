@@ -43,6 +43,13 @@ Procedural world-space triplanar materials in `engine/shaders/common.glsl` (zero
 
 Matching 1024×1024 PNG textures live in `engine/assets/prototype/ue5_*/` (`generate_prototype_pbr.py`).
 
+## UI & Design Standard (Obsidian Mono v2.3)
+When building **any** UI, HUD, menu, or overlay in this engine, follow [`docs/OBSIDIAN_MONO.md`](docs/OBSIDIAN_MONO.md):
+- **Strict monochrome (`S = 0%`):** graphite ladder `#090909` → `#0D0D0D` → `#121212` → `#1B1B1B` → `#252525`, text `#F2F2F2` / `#A0A0A0` / `#6B6B6B`, pure inversion `#F2F2F2`/`#090909` only on 1–2 primary CTAs. Never use default ImGui blue or neon colors.
+- **Frameless in-game HUD:** Do **not** draw background boxes or borders behind viewport HUD text. Render clean monochrome typography (`engine/assets/fonts/JetBrainsMono-Medium.ttf` / `Regular.ttf`) directly over the 3D scene with a subtle glyph-only shadow for readability.
+- **Anti-Slop discipline (A1–A17):** No emojis, no eyebrows above headings, no decorative numbering (`01 //`), no fake `LIVE`/`NEW` badges, no bot-splaining, no accent left-bars on cards, buttons name concrete actions (`Reload shaders`, not `OK`), strict 4/8px spacing/radius scale, weights 400–600, monochrome 6px scrollbars.
+- **Custom fonts bundled:** `JetBrainsMono-Regular.ttf`, `JetBrainsMono-Medium.ttf`, `Inter-Variable.ttf` in `engine/assets/fonts/`.
+
 ## Base Assets
 - Sky HDRI: `engine/assets/sky/kloofendal_48d_partly_cloudy_puresky_2k.hdr`
 - Poly Haven PBR (`detail`): `pbr_fabric` (`10`), `pbr_wood` (`11`), `pbr_brick` (`12`), `pbr_metal` (`13`), `pbr_leather` (`14`), `pbr_mosaic` (`15`)

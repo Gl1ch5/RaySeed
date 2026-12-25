@@ -1076,18 +1076,86 @@ public:
         ImGui::CreateContext();
         ImGuiIO& io = ImGui::GetIO();
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-        // Load crisp Windows Segoe UI font with FULL Cyrillic support so Russian TAB menu looks native & razor sharp!
-        if (FILE* f = fopen("C:\\Windows\\Fonts\\segoeui.ttf", "rb")) {
+        // Obsidian Mono v2.3: load bundled JetBrains Mono with full Cyrillic glyph ranges
+        if (FILE* f = fopen("engine/assets/fonts/JetBrainsMono-Regular.ttf", "rb")) {
             fclose(f);
-            io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 16.0f, nullptr, io.Fonts->GetGlyphRangesCyrillic());
+            io.Fonts->AddFontFromFileTTF("engine/assets/fonts/JetBrainsMono-Regular.ttf", 14.5f, nullptr, io.Fonts->GetGlyphRangesCyrillic());
+        } else if (FILE* f2 = fopen("C:\\Windows\\Fonts\\segoeui.ttf", "rb")) {
+            fclose(f2);
+            io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 15.0f, nullptr, io.Fonts->GetGlyphRangesCyrillic());
         }
-        ImGui::StyleColorsDark();
+
+        // Strict Obsidian Mono v2.3 ImGui Theme (S = 0%, 4/8px spacing, layered graphite surfaces)
         ImGuiStyle& style = ImGui::GetStyle();
-        style.WindowRounding = 6.0f;
-        style.FrameRounding = 4.0f;
-        style.GrabRounding = 4.0f;
-        style.WindowBorderSize = 1.0f;
-        style.Colors[ImGuiCol_WindowBg] = ImVec4(0.07f, 0.08f, 0.11f, 0.92f);
+        style.WindowPadding     = ImVec2(20.0f, 20.0f);
+        style.FramePadding      = ImVec2(12.0f, 8.0f);
+        style.ItemSpacing       = ImVec2(12.0f, 8.0f);
+        style.ItemInnerSpacing  = ImVec2(8.0f, 8.0f);
+        style.IndentSpacing     = 16.0f;
+        style.ScrollbarSize     = 6.0f;
+        style.GrabMinSize       = 12.0f;
+        style.WindowRounding    = 12.0f;
+        style.ChildRounding     = 12.0f;
+        style.FrameRounding     = 8.0f;
+        style.PopupRounding     = 12.0f;
+        style.ScrollbarRounding = 4.0f;
+        style.GrabRounding      = 4.0f;
+        style.TabRounding       = 8.0f;
+        style.WindowBorderSize  = 1.0f;
+        style.FrameBorderSize   = 0.0f;
+        style.PopupBorderSize   = 1.0f;
+
+        ImVec4* c = style.Colors;
+        const ImVec4 bgWell (0.051f, 0.051f, 0.051f, 1.00f); // #0D0D0D
+        const ImVec4 surf1  (0.071f, 0.071f, 0.071f, 0.94f); // #121212
+        const ImVec4 surf2  (0.106f, 0.106f, 0.106f, 1.00f); // #1B1B1B
+        const ImVec4 surf3  (0.145f, 0.145f, 0.145f, 1.00f); // #252525
+        const ImVec4 text1  (0.949f, 0.949f, 0.949f, 1.00f); // #F2F2F2
+        const ImVec4 text2  (0.627f, 0.627f, 0.627f, 1.00f); // #A0A0A0
+        const ImVec4 text3  (0.420f, 0.420f, 0.420f, 1.00f); // #6B6B6B
+        const ImVec4 edgeHi (1.000f, 1.000f, 1.000f, 0.06f);
+        const ImVec4 edgeLo (1.000f, 1.000f, 1.000f, 0.035f);
+        const ImVec4 tint   (0.831f, 0.831f, 0.831f, 1.00f); // #D4D4D4
+        const ImVec4 clear  (0.0f, 0.0f, 0.0f, 0.0f);
+
+        c[ImGuiCol_Text]                 = text1;
+        c[ImGuiCol_TextDisabled]         = text3;
+        c[ImGuiCol_WindowBg]             = surf1;
+        c[ImGuiCol_ChildBg]              = bgWell;
+        c[ImGuiCol_PopupBg]              = surf2;
+        c[ImGuiCol_Border]               = edgeHi;
+        c[ImGuiCol_BorderShadow]         = clear;
+        c[ImGuiCol_FrameBg]              = bgWell;
+        c[ImGuiCol_FrameBgHovered]       = surf2;
+        c[ImGuiCol_FrameBgActive]        = surf3;
+        c[ImGuiCol_TitleBg]              = surf1;
+        c[ImGuiCol_TitleBgActive]        = surf2;
+        c[ImGuiCol_TitleBgCollapsed]     = surf1;
+        c[ImGuiCol_MenuBarBg]            = surf1;
+        c[ImGuiCol_ScrollbarBg]          = clear;
+        c[ImGuiCol_ScrollbarGrab]        = surf3;
+        c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.212f, 0.212f, 0.212f, 1.00f);
+        c[ImGuiCol_ScrollbarGrabActive]  = text2;
+        c[ImGuiCol_CheckMark]            = text1;
+        c[ImGuiCol_SliderGrab]           = text2;
+        c[ImGuiCol_SliderGrabActive]     = text1;
+        c[ImGuiCol_Button]               = surf2;
+        c[ImGuiCol_ButtonHovered]        = surf3;
+        c[ImGuiCol_ButtonActive]         = text1;
+        c[ImGuiCol_Header]               = surf2;
+        c[ImGuiCol_HeaderHovered]        = surf3;
+        c[ImGuiCol_HeaderActive]         = surf3;
+        c[ImGuiCol_Separator]            = edgeLo;
+        c[ImGuiCol_SeparatorHovered]     = edgeHi;
+        c[ImGuiCol_SeparatorActive]      = tint;
+        c[ImGuiCol_ResizeGrip]           = clear;
+        c[ImGuiCol_ResizeGripHovered]    = edgeHi;
+        c[ImGuiCol_ResizeGripActive]     = text2;
+        c[ImGuiCol_Tab]                  = surf1;
+        c[ImGuiCol_TabHovered]           = surf3;
+        c[ImGuiCol_TabActive]            = surf2;
+        c[ImGuiCol_TextSelectedBg]       = ImVec4(1.0f, 1.0f, 1.0f, 0.14f);
+        c[ImGuiCol_NavHighlight]         = tint;
 
         ImGui_ImplWin32_Init(hwnd);
         ImGui_ImplVulkan_LoadFunctions([](const char* fnName, void* userData) -> PFN_vkVoidFunction {
@@ -1168,7 +1236,7 @@ public:
         createRenderResTargets();
         updateAllDescriptorSets();
         if (hud) {
-            hud->init(displayW, displayH, "fonts");
+            hud->init(displayW, displayH, "engine/assets/fonts");
         }
         frameIndex = 0;
         swapchainNeedsRecreate = false;
