@@ -17,6 +17,7 @@ namespace aether {
 class AddonHost {
 public:
     struct UpdateEntry  { RaySeedUpdateFn fn; void* ud; };
+    struct ShutdownEntry { RaySeedShutdownFn fn; void* ud; };
     struct ImguiEntry   { RaySeedImguiFn fn; void* ud; };
     struct HttpCmdEntry { std::string name; RaySeedHttpCmdFn fn; void* ud; };
     struct PassEntry    { RaySeedPassFn fn; void* ud; };
@@ -24,6 +25,7 @@ public:
     Scene* scene = nullptr;
     std::function<bool(const std::string&)> featureCheck;
     std::vector<UpdateEntry> updates;
+    std::vector<ShutdownEntry> shutdowns;
     std::vector<ImguiEntry> imguis;
     std::vector<HttpCmdEntry> httpCmds;
     std::vector<PassEntry> passes[RS_STAGE_COUNT];
@@ -56,9 +58,14 @@ public:
         api.ui_text = &cbUiText;
         api.ui_slider_float = &cbUiSliderFloat;
         api.ui_checkbox = &cbUiCheckbox;
+        api.on_shutdown = &cbOnShutdown;
     }
 
     void shutdown() {
+        for (auto it = shutdowns.rbegin(); it != shutdowns.rend(); ++it) {
+            if (it->fn) it->fn(it->ud);
+        }
+        shutdowns.clear();
         updates.clear();
         imguis.clear();
         httpCmds.clear();

@@ -43,6 +43,10 @@ struct VignetteState {
     PFN_vkCmdBindDescriptorSets     pCmdBindDescSets = nullptr;
     PFN_vkCmdPushConstants          pCmdPushConstants = nullptr;
     PFN_vkCmdDispatch               pCmdDispatch = nullptr;
+    PFN_vkDestroyPipeline           pDestroyPipeline = nullptr;
+    PFN_vkDestroyPipelineLayout     pDestroyPipeLayout = nullptr;
+    PFN_vkDestroyDescriptorSetLayout pDestroyDescLayout = nullptr;
+    PFN_vkDestroyDescriptorPool     pDestroyDescPool = nullptr;
 };
 
 static VignetteState g_vig;
@@ -97,6 +101,10 @@ static bool initVulkanPass(VignetteState& st, const RaySeedPassCtx* ctx) {
     LOAD_FN(pCmdBindDescSets, vkCmdBindDescriptorSets);
     LOAD_FN(pCmdPushConstants, vkCmdPushConstants);
     LOAD_FN(pCmdDispatch, vkCmdDispatch);
+    LOAD_FN(pDestroyPipeline, vkDestroyPipeline);
+    LOAD_FN(pDestroyPipeLayout, vkDestroyPipelineLayout);
+    LOAD_FN(pDestroyDescLayout, vkDestroyDescriptorSetLayout);
+    LOAD_FN(pDestroyDescPool, vkDestroyDescriptorPool);
     #undef LOAD_FN
 
     std::ifstream f("engine/build/addons/vignette_example/shaders/vignette.comp.spv", std::ios::binary | std::ios::ate);
@@ -193,6 +201,18 @@ static int onSetVignette(const char* args_json, char* out_buf, size_t out_cap, v
     return 1;
 }
 
+static void onShutdown(void* ud) {
+    auto* st = static_cast<VignetteState*>(ud);
+    if (!st || !st->device) return;
+    if (st->pipeline && st->pDestroyPipeline) { st->pDestroyPipeline(st->device, st->pipeline, nullptr); st->pipeline = VK_NULL_HANDLE; }
+    if (st->pipeLayout && st->pDestroyPipeLayout) { st->pDestroyPipeLayout(st->device, st->pipeLayout, nullptr); st->pipeLayout = VK_NULL_HANDLE; }
+    if (st->descPool && st->pDestroyDescPool) { st->pDestroyDescPool(st->device, st->descPool, nullptr); st->descPool = VK_NULL_HANDLE; st->descSet = VK_NULL_HANDLE; }
+    if (st->descLayout && st->pDestroyDescLayout) { st->pDestroyDescLayout(st->device, st->descLayout, nullptr); st->descLayout = VK_NULL_HANDLE; }
+    st->boundView = VK_NULL_HANDLE;
+    st->device = VK_NULL_HANDLE;
+    st->initTried = false;
+}
+
 static void onPostTonemap(const RaySeedPassCtx* ctx, void* ud) {
     auto* st = static_cast<VignetteState*>(ud);
     if (!ctx || !ctx->post_view || st->currentStrength <= 0.0005f) return;
@@ -237,5 +257,6 @@ extern "C" void rayseed_addon_vignette_example_init(const RaySeedAPI* api) {
     api->on_imgui(&onImgui, &g_vig);
     api->on_http_command("setVignette", &onSetVignette, &g_vig);
     api->register_pass(RS_STAGE_POST_TONEMAP, &onPostTonemap, &g_vig);
+    if (api->on_shutdown) api->on_shutdown(&onShutdown, &g_vig);
     if (api->log) api->log("vignette_example", "Initialized (v1.0.0)");
 }

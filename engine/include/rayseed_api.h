@@ -45,6 +45,7 @@ typedef struct RaySeedPassCtx {
 } RaySeedPassCtx;
 
 typedef void (*RaySeedUpdateFn)(float dt, void* ud);
+typedef void (*RaySeedShutdownFn)(void* ud);
 typedef void (*RaySeedImguiFn)(void* ud);
 typedef int  (*RaySeedHttpCmdFn)(const char* args_json, char* out_buf, size_t out_cap, void* ud);
 typedef void (*RaySeedPassFn)(const RaySeedPassCtx* ctx, void* ud);
@@ -75,7 +76,8 @@ typedef struct RaySeedAPI {
     int         (*ui_slider_float)(const char* label, float* value, float min_val, float max_val);
     int         (*ui_checkbox)(const char* label, int* value);
 
-    void*       _reserved[16];
+    void        (*on_shutdown)(RaySeedShutdownFn fn, void* ud);
+    void*       _reserved[15];
 } RaySeedAPI;
 
 #ifdef __cplusplus
