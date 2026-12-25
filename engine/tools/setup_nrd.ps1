@@ -23,11 +23,21 @@ if (-not (Get-Command dxc -ErrorAction SilentlyContinue)) {
     exit 1
 }
 
-$NrdTag = "v4.18.1"
+# Pinned to NVIDIA NRD 4.18.1 commit (latest tag on upstream is v4.18.0)
+$NrdCommit = "8f54396289a53da32c52e979c9d87ea596d25503"
 New-Item -ItemType Directory -Force -Path (Join-Path $RootDir "engine\external") | Out-Null
 if (-not (Test-Path (Join-Path $NrdDir ".git"))) {
-    Write-Host "[RaySeed NRD] Cloning https://github.com/NVIDIA-RTX/NRD ($NrdTag) -> $NrdDir ..."
-    git clone --depth 1 --branch $NrdTag --recursive https://github.com/NVIDIA-RTX/NRD.git "$NrdDir"
+    Write-Host "[RaySeed NRD] Cloning https://github.com/NVIDIA-RTX/NRD (4.18.1 @ $($NrdCommit.Substring(0,10))) -> $NrdDir ..."
+    New-Item -ItemType Directory -Force -Path $NrdDir | Out-Null
+    git -C "$NrdDir" init -q
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    git -C "$NrdDir" remote add origin https://github.com/NVIDIA-RTX/NRD.git
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    git -C "$NrdDir" fetch --depth 1 origin $NrdCommit
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    git -C "$NrdDir" checkout -q FETCH_HEAD
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    git -C "$NrdDir" submodule update --init --recursive --depth 1
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } else {
     Write-Host "[RaySeed NRD] Existing checkout found at $NrdDir"
