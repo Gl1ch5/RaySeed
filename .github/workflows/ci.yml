@@ -129,6 +129,7 @@ jobs:
 
       - name: Compile shaders with NRD.hlsli & build RaySeed --nrd
         run: |
+          set -o pipefail
           ./engine/build_shaders.sh | tee /tmp/build_shaders.log
           grep -q "NRD_GLSL: ENABLED" /tmp/build_shaders.log
           ./build.sh --nrd --release

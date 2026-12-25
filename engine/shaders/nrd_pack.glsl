@@ -18,15 +18,15 @@
       if (useRelax) {
           return RELAX_FrontEnd_PackRadianceAndHitDist(radiance, hitT, true);
       }
-      float normHit = REBLUR_FrontEnd_GetNormHitDist(hitT, viewZ, vec3(3.0, 0.1, 20.0), roughness);
-      return REBLUR_FrontEnd_PackRadianceAndNormHitDist(radiance, normHit, true);
+      float normHit = REBLUR_FrontEnd_CompressHitDist(hitT, viewZ, vec3(3.0, 0.1, 20.0), roughness);
+      return REBLUR_FrontEnd_PackRadianceAndCompressedHitDist(radiance, normHit, true);
   }
 
   vec3 rsNrdUnpackRadiance(vec4 packed, bool useRelax) {
       if (useRelax) {
           return RELAX_BackEnd_UnpackRadiance(packed).rgb;
       }
-      return REBLUR_BackEnd_UnpackRadianceAndNormHitDist(packed).rgb;
+      return REBLUR_BackEnd_UnpackRadiance(packed).rgb;
   }
 
   void rsNrdMaterialFactors(vec3 N, vec3 V, vec3 albedo, float metallic, float roughness,
