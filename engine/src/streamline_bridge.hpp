@@ -65,6 +65,7 @@ public:
     bool pclSupported = false;
     bool rrEvalFailedOnce = false;
     bool loggedResourceTags = false;
+    bool pendingReset = true;
 
     DlssMode dlssMode = DlssMode::Quality;
     ReflexMode reflexMode = ReflexMode::OnBoost;
@@ -373,10 +374,11 @@ public:
         pSlReflexSetOptions(opt);
     }
 
-    void updateDlssResolution(ReconstructMode recMode) {
-        rrEvalFailedOnce = false;
+    void updateDlssResolution(ReconstructMode recMode, bool clearEvalFailure = true) {
+        if (clearEvalFailure) rrEvalFailedOnce = false;
         loggedResourceTags = false;
-        if (recMode == ReconstructMode::DlssRR && initialized && dlssRRSupported) {
+        pendingReset = true;
+        if (recMode == ReconstructMode::DlssRR && initialized && dlssRRSupported && !rrEvalFailedOnce) {
             sl::DLSSDOptions opt{};
             opt.mode = toSlDlssMode(dlssMode);
             opt.outputWidth = displayW;
@@ -517,7 +519,9 @@ public:
         consts.cameraMotionIncluded = sl::Boolean::eTrue;
         consts.motionVectors3D  = sl::Boolean::eFalse;
         consts.motionVectorsJittered = sl::Boolean::eFalse;
-        consts.reset            = reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+        bool doReset = reset || pendingReset;
+        pendingReset = false;
+        consts.reset            = doReset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 
         sl::Result rConst = pSlSetConstants(consts, *currentFrameToken, viewport);
         if (rConst != sl::Result::eOk) {
@@ -622,7 +626,7 @@ public:
     void* getInterposerModule() const { return nullptr; }
     void initPostVulkan(void*, void*, void*, uint32_t, uint32_t w, uint32_t h, bool = false) { displayW = renderW = w; displayH = renderH = h; }
     void applyReflexOptions() {}
-    void updateDlssResolution(ReconstructMode = ReconstructMode::Svgf) { renderW = displayW; renderH = displayH; }
+    void updateDlssResolution(ReconstructMode = ReconstructMode::Svgf, bool = true) { renderW = displayW; renderH = displayH; pendingReset = true; }
     bool isDlssRRActive() const { return false; }
     void beginFrameReflex(uint32_t) {}
     void markSimulationEnd() {}

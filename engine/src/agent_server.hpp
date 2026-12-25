@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -32,6 +33,9 @@ public:
     std::atomic<bool> running{false};
     std::atomic<float> currentFps{0.0f};
     std::atomic<float> currentFrameMs{0.0f};
+    std::atomic<bool> gpuTimingsValid{false};
+    std::atomic<float> gpuMsGBuffer{0.0f}, gpuMsPathTrace{0.0f}, gpuMsReconstruct{0.0f};
+    std::atomic<float> gpuMsAutoExp{0.0f}, gpuMsPost{0.0f}, gpuMsTotal{0.0f};
     std::atomic<uint32_t> renderW{1280}, renderH{720}, displayW{1280}, displayH{720};
     std::atomic<int> dlssMode{1}, reflexMode{2}, reconstructMode{0}, rrPreset{0}, ptSpp{1}, ptBounces{2};
     std::atomic<bool> reflexSupported{false}, dlssRRSupported{false}, hwRtSupported{false};
@@ -46,10 +50,14 @@ public:
     std::atomic<bool> cameraOverridePending{false};
     std::atomic<float> camOverrideX{0}, camOverrideY{3.2f}, camOverrideZ{10.5f};
     std::atomic<float> camOverrideYaw{0}, camOverridePitch{-0.18f};
+    std::atomic<float> camOverrideRoll{0.0f}, camOverrideFov{70.0f};
+    std::atomic<bool> camOverrideHasRoll{false}, camOverrideHasFov{false};
 
     std::atomic<bool> screenshotRequested{false};
     std::atomic<int> screenshotPassOverride{-1};
-    std::atomic<bool> screenshotReady{false};
+    std::atomic<uint64_t> screenshotRequestId{0};
+    std::atomic<uint64_t> screenshotCompletedId{0};
+    std::mutex screenshotReqMtx;
     std::mutex shotMtx;
     std::vector<uint8_t> latestBmp;
     std::string gpuName = "Vulkan GPU";
@@ -59,8 +67,9 @@ public:
         scene = s; gpuName = gpu; port = listenPort;
         WSADATA wsa{};
         if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+        wsaStarted = true;
         listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (listenSock == INVALID_SOCKET) return false;
+        if (listenSock == INVALID_SOCKET) { WSACleanup(); wsaStarted = false; return false; }
         int opt = 1;
         setsockopt(listenSock, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
         sockaddr_in addr{};
@@ -68,7 +77,7 @@ public:
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         addr.sin_port = htons(uint16_t(port));
         if (bind(listenSock, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR || listen(listenSock, 16) == SOCKET_ERROR) {
-            closesocket(listenSock); listenSock = INVALID_SOCKET; return false;
+            closesocket(listenSock); listenSock = INVALID_SOCKET; WSACleanup(); wsaStarted = false; return false;
         }
         running = true;
         worker = std::thread([this]() { serveLoop(); });
@@ -77,15 +86,41 @@ public:
 
     void stop() {
         running = false;
-        if (listenSock != INVALID_SOCKET) { closesocket(listenSock); listenSock = INVALID_SOCKET; }
-        if (worker.joinable()) worker.join();
-        for (int i = 0; i < 100 && activeClients.load() > 0; ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (listenSock != INVALID_SOCKET) {
+            shutdown(listenSock, SD_BOTH);
+            closesocket(listenSock);
+            listenSock = INVALID_SOCKET;
         }
-        WSACleanup();
+        {
+            std::vector<SOCKET> toClose;
+            {
+                std::lock_guard<std::mutex> lk(clientsMtx);
+                toClose.swap(openClientSocks);
+            }
+            for (SOCKET s : toClose) {
+                shutdown(s, SD_BOTH);
+                closesocket(s);
+            }
+        }
+        if (worker.joinable()) worker.join();
+        std::vector<std::thread> toJoin;
+        {
+            std::lock_guard<std::mutex> lk(clientsMtx);
+            for (auto& entry : clientThreads) {
+                if (entry->thr.joinable()) toJoin.push_back(std::move(entry->thr));
+            }
+            clientThreads.clear();
+        }
+        for (auto& t : toJoin) {
+            if (t.joinable()) t.join();
+        }
+        if (wsaStarted) {
+            WSACleanup();
+            wsaStarted = false;
+        }
     }
 
-    void deliverScreenshot(const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h) {
+    void deliverScreenshot(const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h, uint64_t reqId) {
         // Encode minimal 24-bit BMP (top-down via negative height)
         uint32_t rowStride = ((w * 3 + 3) / 4) * 4;
         uint32_t imgBytes = rowStride * h;
@@ -113,13 +148,52 @@ public:
             std::lock_guard<std::mutex> lk(shotMtx);
             latestBmp = std::move(bmp);
         }
-        screenshotReady = true;
+        screenshotCompletedId.store(reqId);
     }
 
 private:
+    struct ClientThread {
+        std::thread thr;
+        std::atomic<bool> done{false};
+    };
     SOCKET listenSock = INVALID_SOCKET;
+    bool wsaStarted = false;
     std::thread worker;
-    std::atomic<int> activeClients{0};
+    std::mutex clientsMtx;
+    std::vector<SOCKET> openClientSocks;
+    std::vector<std::unique_ptr<ClientThread>> clientThreads;
+
+    void closeClientSocket(SOCKET cs) {
+        bool shouldClose = false;
+        {
+            std::lock_guard<std::mutex> lk(clientsMtx);
+            auto it = std::find(openClientSocks.begin(), openClientSocks.end(), cs);
+            if (it != openClientSocks.end()) {
+                openClientSocks.erase(it);
+                shouldClose = true;
+            }
+        }
+        if (shouldClose) closesocket(cs);
+    }
+
+    void reapFinishedClients() {
+        std::vector<std::thread> finished;
+        {
+            std::lock_guard<std::mutex> lk(clientsMtx);
+            auto it = clientThreads.begin();
+            while (it != clientThreads.end()) {
+                if ((*it)->done.load()) {
+                    if ((*it)->thr.joinable()) finished.push_back(std::move((*it)->thr));
+                    it = clientThreads.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto& t : finished) {
+            if (t.joinable()) t.join();
+        }
+    }
 
     static void sendAll(SOCKET s, const char* ptr, size_t len) {
         size_t sent = 0;
@@ -132,8 +206,9 @@ private:
     }
 
     static void sendHttp(SOCKET s, int code, const std::string& ctype, const void* data, size_t len) {
+        const char* reason = (code == 200) ? "OK" : (code == 404) ? "Not Found" : (code == 504) ? "Gateway Timeout" : (code == 500) ? "Internal Server Error" : "Bad Request";
         std::ostringstream hdr;
-        hdr << "HTTP/1.1 " << code << " " << (code == 200 ? "OK" : "Bad Request") << "\r\n"
+        hdr << "HTTP/1.1 " << code << " " << reason << "\r\n"
             << "Content-Type: " << ctype << "\r\n"
             << "Content-Length: " << len << "\r\n"
             << "Access-Control-Allow-Origin: *\r\n"
@@ -169,11 +244,16 @@ private:
             Vec3 p = cmd.has("position") ? jsonToVec3(cmd["position"], self->scene->camera.position) : self->scene->camera.position;
             float y = cmd.has("yaw") ? cmd["yaw"].asFloat(self->scene->camera.yaw) : self->scene->camera.yaw;
             float pt = cmd.has("pitch") ? cmd["pitch"].asFloat(self->scene->camera.pitch) : self->scene->camera.pitch;
+            float rl = cmd.has("roll") ? cmd["roll"].asFloat(self->scene->camera.roll) : self->scene->camera.roll;
+            float fv = cmd.has("fov") ? cmd["fov"].asFloat(self->scene->camera.fovDeg) : self->scene->camera.fovDeg;
             self->camOverrideX = p.x; self->camOverrideY = p.y; self->camOverrideZ = p.z;
             self->camOverrideYaw = y; self->camOverridePitch = pt;
+            self->camOverrideRoll = rl; self->camOverrideFov = fv;
+            self->camOverrideHasRoll = cmd.has("roll");
+            self->camOverrideHasFov = cmd.has("fov");
             self->cameraOverridePending = true;
             self->scene->camera.position = p; self->scene->camera.yaw = y; self->scene->camera.pitch = pt;
-            if (cmd.has("fov")) self->scene->camera.fovDeg = cmd["fov"].asFloat(70.0f);
+            self->scene->camera.roll = rl; self->scene->camera.fovDeg = fv;
             self->scene->resetHistory = true;
             return ok.dump();
         }
@@ -191,6 +271,12 @@ private:
         }
         if (act == "spawn" && self->scene) {
             std::lock_guard<std::mutex> lk(self->scene->mtx);
+            if (self->scene->objects.size() >= MAX_OBJECTS) {
+                Json err = Json::object();
+                err["ok"] = Json(false);
+                err["error"] = Json("Scene exceeds MAX_OBJECTS (" + std::to_string(MAX_OBJECTS) + ")");
+                return err.dump();
+            }
             ObjectDef o;
             o.name = cmd["name"].asStr("obj_" + std::to_string(self->scene->objects.size()));
             o.type = cmd["type"].asStr("box");
@@ -235,7 +321,7 @@ private:
             }
             if (headerEnd >= 0 && int(req.size()) >= headerEnd + contentLen) break;
         }
-        if (req.empty()) { closesocket(cs); return; }
+        if (req.empty()) { closeClientSocket(cs); return; }
         std::istringstream iss(req);
         std::string method, path; iss >> method >> path;
         std::string body = (headerEnd >= 0 && headerEnd <= int(req.size())) ? req.substr(headerEnd) : "";
@@ -251,6 +337,15 @@ private:
             st["reconstructMode"] = Json(reconstructMode.load());
             st["ptSpp"] = Json(ptSpp.load());
             st["ptBounces"] = Json(ptBounces.load());
+            Json timings = Json::object();
+            timings["valid"]        = Json(gpuTimingsValid.load());
+            timings["GBuffer"]      = Json(gpuMsGBuffer.load());
+            timings["PathTrace"]    = Json(gpuMsPathTrace.load());
+            timings["Reconstruct"]  = Json(gpuMsReconstruct.load());
+            timings["AutoExposure"] = Json(gpuMsAutoExp.load());
+            timings["PostProcess"]  = Json(gpuMsPost.load());
+            timings["Total"]        = Json(gpuMsTotal.load());
+            st["gpuPassTimingsMs"]  = timings;
             if (scene) {
                 std::lock_guard<std::mutex> lk(scene->mtx);
                 st["title"] = Json(scene->title);
@@ -276,18 +371,32 @@ private:
             std::string out = arr.dump();
             sendHttp(cs, 200, "application/json", out.data(), out.size());
         } else if (method == "GET" && path.rfind("/api/screenshot", 0) == 0) {
+            std::lock_guard<std::mutex> reqLk(screenshotReqMtx);
             int pass = -1;
             size_t qp = path.find("pass=");
             if (qp != std::string::npos) pass = std::atoi(path.c_str() + qp + 5);
-            screenshotReady = false;
+            uint64_t reqId = screenshotRequestId.fetch_add(1) + 1;
             screenshotPassOverride = pass;
             screenshotRequested = true;
-            for (int i = 0; i < 150 && !screenshotReady; ++i)
+            bool gotIt = false;
+            for (int i = 0; i < 150 && running.load(); ++i) {
+                if (screenshotCompletedId.load() >= reqId) { gotIt = true; break; }
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            std::vector<uint8_t> bmp;
-            { std::lock_guard<std::mutex> lk(shotMtx); bmp = latestBmp; }
-            if (!bmp.empty()) sendHttp(cs, 200, "image/bmp", bmp.data(), bmp.size());
-            else { std::string e = "{\"ok\":false}"; sendHttp(cs, 500, "application/json", e.data(), e.size()); }
+            }
+            if (gotIt) {
+                std::vector<uint8_t> bmp;
+                { std::lock_guard<std::mutex> lk(shotMtx); bmp = latestBmp; }
+                if (!bmp.empty()) {
+                    sendHttp(cs, 200, "image/bmp", bmp.data(), bmp.size());
+                } else {
+                    std::string e = "{\"ok\":false,\"error\":\"empty screenshot\"}";
+                    sendHttp(cs, 500, "application/json", e.data(), e.size());
+                }
+            } else {
+                screenshotRequested = false;
+                std::string e = "{\"ok\":false,\"error\":\"screenshot timeout\"}";
+                sendHttp(cs, 504, "application/json", e.data(), e.size());
+            }
         } else if (method == "POST" && path == "/api/command") {
             std::string out = handleCommand(this, body);
             sendHttp(cs, 200, "application/json", out.data(), out.size());
@@ -295,7 +404,7 @@ private:
             std::string e = "{\"error\":\"not found\"}";
             sendHttp(cs, 404, "application/json", e.data(), e.size());
         }
-        closesocket(cs);
+        closeClientSocket(cs);
     }
 
     void serveLoop() {
@@ -303,11 +412,18 @@ private:
             sockaddr_in cli{}; int clen = sizeof(cli);
             SOCKET cs = accept(listenSock, (sockaddr*)&cli, &clen);
             if (cs == INVALID_SOCKET) break;
-            activeClients.fetch_add(1);
-            std::thread([this, cs]() {
-                handleClient(cs);
-                activeClients.fetch_sub(1);
-            }).detach();
+            reapFinishedClients();
+            auto entry = std::make_unique<ClientThread>();
+            ClientThread* entryPtr = entry.get();
+            {
+                std::lock_guard<std::mutex> lk(clientsMtx);
+                openClientSocks.push_back(cs);
+                entry->thr = std::thread([this, cs, entryPtr]() {
+                    handleClient(cs);
+                    entryPtr->done.store(true);
+                });
+                clientThreads.push_back(std::move(entry));
+            }
         }
     }
 };

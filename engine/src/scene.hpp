@@ -11,6 +11,11 @@
 
 namespace aether {
 
+inline constexpr size_t MAX_OBJECTS   = 256;
+inline constexpr size_t MAX_MATERIALS = 128;
+inline constexpr size_t MAX_LIGHTS    = 64;
+inline constexpr size_t MAX_BVH_NODES = 512;
+
 struct MaterialDef {
     std::string name;
     Vec3 albedo{0.76f, 0.76f, 0.75f};
@@ -139,8 +144,21 @@ public:
 
     static int lightTypeToInt(const std::string& s) { return (s == "spot") ? 1 : 0; }
 
-    bool loadFromJson(const Json& root) {
+    bool loadFromJson(const Json& root, std::string* errOut = nullptr) {
         std::lock_guard<std::mutex> lock(mtx);
+        // Validate hard GPU buffer limits before mutating scene state
+        if (root["materials"].isArray() && root["materials"].aval.size() + 1 > MAX_MATERIALS) {
+            if (errOut) *errOut = "Scene exceeds MAX_MATERIALS (" + std::to_string(MAX_MATERIALS) + ", including default)";
+            return false;
+        }
+        if (root["objects"].isArray() && root["objects"].aval.size() > MAX_OBJECTS) {
+            if (errOut) *errOut = "Scene exceeds MAX_OBJECTS (" + std::to_string(MAX_OBJECTS) + ")";
+            return false;
+        }
+        if (root["lights"].isArray() && root["lights"].aval.size() > MAX_LIGHTS) {
+            if (errOut) *errOut = "Scene exceeds MAX_LIGHTS (" + std::to_string(MAX_LIGHTS) + ")";
+            return false;
+        }
         title = root["title"].asStr("RaySeed Scene");
 
         if (root.has("camera")) {
@@ -231,7 +249,7 @@ public:
         std::ifstream f(path);
         if (!f.is_open()) { errOut = "Cannot open scene file: " + path; return false; }
         std::stringstream ss; ss << f.rdbuf();
-        try { return loadFromJson(Json::parse(ss.str())); }
+        try { return loadFromJson(Json::parse(ss.str()), &errOut); }
         catch (const std::exception& e) { errOut = e.what(); return false; }
     }
 
@@ -240,7 +258,9 @@ public:
         Vec3 pos(o.pos_type.x, o.pos_type.y, o.pos_type.z);
         Vec3 sz(o.size_param.x, o.size_param.y, o.size_param.z);
         Vec3 halfExt = sz;
-        if (pType == 0) {
+        if (pType == 0 || pType == 2) {
+            Vec3 localHalf = (pType == 2) ? Vec3(sz.x, sz.y, sz.x) : sz;
+            halfExt = localHalf;
             Vec3 rot(o.rot_matId.x, o.rot_matId.y, o.rot_matId.z);
             if (rot.x * rot.x + rot.y * rot.y + rot.z * rot.z > 1e-6f) {
                 float cx = std::cos(rot.x), sx = std::sin(rot.x);
@@ -249,12 +269,11 @@ public:
                 float r00 = cz * cy, r01 = cz * sy * sx - szr * cx, r02 = cz * sy * cx + szr * sx;
                 float r10 = szr * cy, r11 = szr * sy * sx + cz * cx, r12 = szr * sy * cx - cz * sx;
                 float r20 = -sy, r21 = cy * sx, r22 = cy * cx;
-                halfExt.x = std::abs(r00)*sz.x + std::abs(r01)*sz.y + std::abs(r02)*sz.z;
-                halfExt.y = std::abs(r10)*sz.x + std::abs(r11)*sz.y + std::abs(r12)*sz.z;
-                halfExt.z = std::abs(r20)*sz.x + std::abs(r21)*sz.y + std::abs(r22)*sz.z;
+                halfExt.x = std::abs(r00)*localHalf.x + std::abs(r01)*localHalf.y + std::abs(r02)*localHalf.z;
+                halfExt.y = std::abs(r10)*localHalf.x + std::abs(r11)*localHalf.y + std::abs(r12)*localHalf.z;
+                halfExt.z = std::abs(r20)*localHalf.x + std::abs(r21)*localHalf.y + std::abs(r22)*localHalf.z;
             }
         } else if (pType == 1) halfExt = Vec3(sz.x, sz.x, sz.x);
-        else if (pType == 2)   halfExt = Vec3(sz.x, sz.y, sz.x);
         constexpr float eps = 0.002f;
         outMin = {pos.x - halfExt.x - eps, pos.y - halfExt.y - eps, pos.z - halfExt.z - eps};
         outMax = {pos.x + halfExt.x + eps, pos.y + halfExt.y + eps, pos.z + halfExt.z + eps};
@@ -278,7 +297,10 @@ public:
             prims[i].centroid = (prims[i].bMin + prims[i].bMax) * 0.5f;
         }
         nodes.reserve(n * 2);
-        auto build = [&](auto& self, int first, int count) -> int {
+        // Bound BVH depth to stay strictly within the 32-slot traversal stack in common.glsl
+        constexpr int FORCE_MEDIAN_DEPTH = 16;
+        constexpr int MAX_BVH_DEPTH = 30;
+        auto build = [&](auto& self, int first, int count, int depth) -> int {
             int idx = int(nodes.size());
             nodes.emplace_back();
             Vec3 bMin(1e30f, 1e30f, 1e30f), bMax(-1e30f, -1e30f, -1e30f);
@@ -289,7 +311,7 @@ public:
                 cMin = {std::min(cMin.x, prims[i].centroid.x), std::min(cMin.y, prims[i].centroid.y), std::min(cMin.z, prims[i].centroid.z)};
                 cMax = {std::max(cMax.x, prims[i].centroid.x), std::max(cMax.y, prims[i].centroid.y), std::max(cMax.z, prims[i].centroid.z)};
             }
-            if (count <= 4) {
+            if (count <= 4 || depth >= MAX_BVH_DEPTH) {
                 nodes[idx].aabbMin_leftFirst = Vec4(bMin, float(first));
                 nodes[idx].aabbMax_primCount = Vec4(bMax, float(count));
                 return idx;
@@ -305,73 +327,79 @@ public:
             float bestSplit = 0.0f;
             bool foundSah = false;
             constexpr int NUM_BINS = 8;
-            for (int axis = 0; axis < 3; ++axis) {
-                float axLen = comp(ext, axis);
-                if (axLen < 1e-5f) continue;
-                struct Bin { Vec3 bMin{1e30f,1e30f,1e30f}, bMax{-1e30f,-1e30f,-1e30f}; int cnt = 0; };
-                Bin bins[NUM_BINS];
-                float c0 = comp(cMin, axis);
-                float invLen = float(NUM_BINS) / axLen;
-                for (int i = first; i < first + count; ++i) {
-                    int bi = std::clamp(int((comp(prims[i].centroid, axis) - c0) * invLen), 0, NUM_BINS - 1);
-                    bins[bi].cnt++;
-                    bins[bi].bMin = {std::min(bins[bi].bMin.x, prims[i].bMin.x), std::min(bins[bi].bMin.y, prims[i].bMin.y), std::min(bins[bi].bMin.z, prims[i].bMin.z)};
-                    bins[bi].bMax = {std::max(bins[bi].bMax.x, prims[i].bMax.x), std::max(bins[bi].bMax.y, prims[i].bMax.y), std::max(bins[bi].bMax.z, prims[i].bMax.z)};
-                }
-                float leftArea[NUM_BINS - 1], rightArea[NUM_BINS - 1];
-                int leftCnt[NUM_BINS - 1], rightCnt[NUM_BINS - 1];
-                Vec3 lMin(1e30f,1e30f,1e30f), lMax(-1e30f,-1e30f,-1e30f);
-                int lc = 0;
-                for (int b = 0; b < NUM_BINS - 1; ++b) {
-                    if (bins[b].cnt > 0) {
-                        lc += bins[b].cnt;
-                        lMin = {std::min(lMin.x, bins[b].bMin.x), std::min(lMin.y, bins[b].bMin.y), std::min(lMin.z, bins[b].bMin.z)};
-                        lMax = {std::max(lMax.x, bins[b].bMax.x), std::max(lMax.y, bins[b].bMax.y), std::max(lMax.z, bins[b].bMax.z)};
+            if (depth < FORCE_MEDIAN_DEPTH) {
+                for (int axis = 0; axis < 3; ++axis) {
+                    float axLen = comp(ext, axis);
+                    if (axLen < 1e-5f) continue;
+                    struct Bin { Vec3 bMin{1e30f,1e30f,1e30f}, bMax{-1e30f,-1e30f,-1e30f}; int cnt = 0; };
+                    Bin bins[NUM_BINS];
+                    float c0 = comp(cMin, axis);
+                    float invLen = float(NUM_BINS) / axLen;
+                    for (int i = first; i < first + count; ++i) {
+                        int bi = std::clamp(int((comp(prims[i].centroid, axis) - c0) * invLen), 0, NUM_BINS - 1);
+                        bins[bi].cnt++;
+                        bins[bi].bMin = {std::min(bins[bi].bMin.x, prims[i].bMin.x), std::min(bins[bi].bMin.y, prims[i].bMin.y), std::min(bins[bi].bMin.z, prims[i].bMin.z)};
+                        bins[bi].bMax = {std::max(bins[bi].bMax.x, prims[i].bMax.x), std::max(bins[bi].bMax.y, prims[i].bMax.y), std::max(bins[bi].bMax.z, prims[i].bMax.z)};
                     }
-                    leftCnt[b] = lc;
-                    leftArea[b] = lc > 0 ? surfArea(lMin, lMax) : 0.0f;
-                }
-                Vec3 rMin(1e30f,1e30f,1e30f), rMax(-1e30f,-1e30f,-1e30f);
-                int rc = 0;
-                for (int b = NUM_BINS - 1; b >= 1; --b) {
-                    if (bins[b].cnt > 0) {
-                        rc += bins[b].cnt;
-                        rMin = {std::min(rMin.x, bins[b].bMin.x), std::min(rMin.y, bins[b].bMin.y), std::min(rMin.z, bins[b].bMin.z)};
-                        rMax = {std::max(rMax.x, bins[b].bMax.x), std::max(rMax.y, bins[b].bMax.y), std::max(rMax.z, bins[b].bMax.z)};
+                    float leftArea[NUM_BINS - 1], rightArea[NUM_BINS - 1];
+                    int leftCnt[NUM_BINS - 1], rightCnt[NUM_BINS - 1];
+                    Vec3 lMin(1e30f,1e30f,1e30f), lMax(-1e30f,-1e30f,-1e30f);
+                    int lc = 0;
+                    for (int b = 0; b < NUM_BINS - 1; ++b) {
+                        if (bins[b].cnt > 0) {
+                            lc += bins[b].cnt;
+                            lMin = {std::min(lMin.x, bins[b].bMin.x), std::min(lMin.y, bins[b].bMin.y), std::min(lMin.z, bins[b].bMin.z)};
+                            lMax = {std::max(lMax.x, bins[b].bMax.x), std::max(lMax.y, bins[b].bMax.y), std::max(lMax.z, bins[b].bMax.z)};
+                        }
+                        leftCnt[b] = lc;
+                        leftArea[b] = lc > 0 ? surfArea(lMin, lMax) : 0.0f;
                     }
-                    rightCnt[b - 1] = rc;
-                    rightArea[b - 1] = rc > 0 ? surfArea(rMin, rMax) : 0.0f;
-                }
-                for (int b = 0; b < NUM_BINS - 1; ++b) {
-                    if (leftCnt[b] == 0 || rightCnt[b] == 0) continue;
-                    float cost = leftArea[b] * float(leftCnt[b]) + rightArea[b] * float(rightCnt[b]);
-                    if (cost < bestCost) {
-                        bestCost = cost;
-                        bestAxis = axis;
-                        bestSplit = c0 + axLen * (float(b + 1) / float(NUM_BINS));
-                        foundSah = true;
+                    Vec3 rMin(1e30f,1e30f,1e30f), rMax(-1e30f,-1e30f,-1e30f);
+                    int rc = 0;
+                    for (int b = NUM_BINS - 1; b >= 1; --b) {
+                        if (bins[b].cnt > 0) {
+                            rc += bins[b].cnt;
+                            rMin = {std::min(rMin.x, bins[b].bMin.x), std::min(rMin.y, bins[b].bMin.y), std::min(rMin.z, bins[b].bMin.z)};
+                            rMax = {std::max(rMax.x, bins[b].bMax.x), std::max(rMax.y, bins[b].bMax.y), std::max(rMax.z, bins[b].bMax.z)};
+                        }
+                        rightCnt[b - 1] = rc;
+                        rightArea[b - 1] = rc > 0 ? surfArea(rMin, rMax) : 0.0f;
+                    }
+                    for (int b = 0; b < NUM_BINS - 1; ++b) {
+                        if (leftCnt[b] == 0 || rightCnt[b] == 0) continue;
+                        float cost = leftArea[b] * float(leftCnt[b]) + rightArea[b] * float(rightCnt[b]);
+                        if (cost < bestCost) {
+                            bestCost = cost;
+                            bestAxis = axis;
+                            bestSplit = c0 + axLen * (float(b + 1) / float(NUM_BINS));
+                            foundSah = true;
+                        }
                     }
                 }
             }
             int mid = first + count / 2;
+            bool validSplit = false;
             if (foundSah) {
                 auto it = std::partition(prims.begin() + first, prims.begin() + first + count,
                     [&](const PrimInfo& p) { return comp(p.centroid, bestAxis) < bestSplit; });
                 int partMid = int(it - prims.begin());
-                if (partMid > first && partMid < first + count) mid = partMid;
+                if (partMid > first && partMid < first + count) {
+                    mid = partMid;
+                    validSplit = true;
+                }
             }
-            if (!foundSah || mid == first || mid == first + count) {
+            if (!validSplit) {
                 mid = first + count / 2;
                 std::nth_element(prims.begin() + first, prims.begin() + mid, prims.begin() + first + count,
                     [&](const PrimInfo& a, const PrimInfo& b) { return comp(a.centroid, bestAxis) < comp(b.centroid, bestAxis); });
             }
-            self(self, first, mid - first);
-            int rightIdx = self(self, mid, first + count - mid);
+            self(self, first, mid - first, depth + 1);
+            int rightIdx = self(self, mid, first + count - mid, depth + 1);
             nodes[idx].aabbMin_leftFirst = Vec4(bMin, float(rightIdx));
             nodes[idx].aabbMax_primCount = Vec4(bMax, 0.0f);
             return idx;
         };
-        build(build, 0, n);
+        build(build, 0, n, 0);
         for (int i = 0; i < n; ++i) objs[i] = prims[i].obj;
     }
 
@@ -401,7 +429,10 @@ public:
         outObjs.clear();
         outLights.clear();
 
-        for (const auto& m : materials) {
+        // Clamp counts strictly BEFORE buildLinearBvh() so BVH leaves never reference truncated objects/materials
+        size_t matCount = std::min(materials.size(), MAX_MATERIALS);
+        for (size_t i = 0; i < matCount; ++i) {
+            const auto& m = materials[i];
             GpuMaterial gm{};
             gm.albedo_metallic = Vec4(m.albedo, m.metallic);
             gm.emissive_strength = Vec4(m.emissive, m.emissiveIntensity);
@@ -409,11 +440,13 @@ public:
             outMats.push_back(gm);
         }
         auto findMatIdx = [&](const std::string& name) -> int {
-            for (size_t i = 0; i < materials.size(); ++i)
+            for (size_t i = 0; i < matCount; ++i)
                 if (materials[i].name == name) return int(i);
             return 0;
         };
-        for (const auto& o : objects) {
+        size_t objCount = std::min(objects.size(), MAX_OBJECTS);
+        for (size_t i = 0; i < objCount; ++i) {
+            const auto& o = objects[i];
             GpuObject go{};
             go.pos_type = Vec4(o.position, float(primTypeToInt(o.type)));
             go.size_param = Vec4(o.size, 0.0f);
@@ -421,7 +454,9 @@ public:
             go.anim_flags = {0.0f, 0.0f, 0.0f, o.solid ? 1.0f : 0.0f};
             outObjs.push_back(go);
         }
-        for (const auto& l : lights) {
+        size_t lightCount = std::min(lights.size(), MAX_LIGHTS);
+        for (size_t i = 0; i < lightCount; ++i) {
+            const auto& l = lights[i];
             GpuLight gl{};
             gl.pos_radius = Vec4(l.position, l.radius);
             gl.color_intensity = Vec4(l.color, l.intensity);

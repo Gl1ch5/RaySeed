@@ -86,6 +86,11 @@ struct HitInfo {
     int   objId;
 };
 
+int safeMatId(int mid) {
+    int maxIdx = max(int(materials.length()) - 1, 0);
+    return clamp(mid, 0, maxIdx);
+}
+
 // ---------------- Fast Math / RNG / Noise ----------------
 uint hashU32(uint x) {
     x ^= x >> 16;
@@ -242,14 +247,18 @@ bool intersectCylinderY(vec3 ro, vec3 rd, vec3 center, float rad, float halfH, f
         float disc = b * b - a * c;
         if (disc >= 0.0) {
             float s = sqrt(disc);
-            float t = (-b - s) / a;
-            if (t > 0.0005 && t < bestT) {
-                float y = oc.y + rd.y * t;
-                if (abs(y) <= halfH) {
-                    bestT = t;
-                    vec3 p = oc + rd * t;
-                    bestN = normalize(vec3(p.x, 0.0, p.z));
-                    hit = true;
+            float roots[2] = float[2]((-b - s) / a, (-b + s) / a);
+            for (int ri = 0; ri < 2; ++ri) {
+                float t = roots[ri];
+                if (t > 0.0005 && t < bestT) {
+                    float y = oc.y + rd.y * t;
+                    if (abs(y) <= halfH) {
+                        bestT = t;
+                        vec3 p = oc + rd * t;
+                        bestN = normalize(vec3(p.x, 0.0, p.z));
+                        hit = true;
+                        break;
+                    }
                 }
             }
         }
@@ -296,7 +305,7 @@ HitInfo traceSceneEx(vec3 ro, vec3 rd, float maxT, bool skipGlass) {
 
         GpuObject o = objects[objIdx];
         best.objId = objIdx;
-        best.matId = int(o.rot_matId.w + 0.5);
+        best.matId = safeMatId(int(o.rot_matId.w + 0.5));
         int pType = int(o.pos_type.w + 0.5);
         int triBase = (pType == 0) ? 0 : ((pType == 1) ? 12 : 972);
         int baseIdx = (triBase + primIdx) * 3;
@@ -369,7 +378,7 @@ HitInfo traceSceneEx(vec3 ro, vec3 rd, float maxT, bool skipGlass) {
                 for (int k = 0; k < primCount; ++k) {
                     int i = firstPrim + k;
                     GpuObject o = objects[i];
-                    int mid = int(o.rot_matId.w + 0.5);
+                    int mid = safeMatId(int(o.rot_matId.w + 0.5));
                     if (skipGlass && materials[mid].pbr_params.z > 0.5) continue;
 
                     int pType = int(o.pos_type.w + 0.5);
@@ -394,7 +403,17 @@ HitInfo traceSceneEx(vec3 ro, vec3 rd, float maxT, bool skipGlass) {
                     } else if (pType == 1) {
                         ok = intersectSphere(ro, rd, pos, sz.x, best.t, tHit, nHit);
                     } else if (pType == 2) {
-                        ok = intersectCylinderY(ro, rd, pos, sz.x, sz.y, best.t, tHit, nHit);
+                        vec3 rot = o.rot_matId.xyz;
+                        if (dot(rot, rot) < 1e-6) {
+                            ok = intersectCylinderY(ro, rd, pos, sz.x, sz.y, best.t, tHit, nHit);
+                        } else {
+                            mat3 m = eulerToMat3(rot);
+                            mat3 invM = transpose(m);
+                            vec3 lro = invM * (ro - pos);
+                            vec3 lrd = invM * rd;
+                            ok = intersectCylinderY(lro, lrd, vec3(0.0), sz.x, sz.y, best.t, tHit, nHit);
+                            if (ok) nHit = normalize(m * nHit);
+                        }
                     }
                     if (ok && tHit < best.t) {
                         best.t = tHit;
@@ -454,7 +473,7 @@ bool traceShadow(vec3 ro, vec3 rd, float maxT) {
             int firstPrim = int(node.aabbMin_leftFirst.w + 0.5);
             for (int k = 0; k < primCount; ++k) {
                 GpuObject o = objects[firstPrim + k];
-                int mid = int(o.rot_matId.w + 0.5);
+                int mid = safeMatId(int(o.rot_matId.w + 0.5));
                 if (materials[mid].pbr_params.z > 0.5) continue;
                 int pType = int(o.pos_type.w + 0.5);
                 vec3 pos = o.pos_type.xyz;
@@ -477,7 +496,16 @@ bool traceShadow(vec3 ro, vec3 rd, float maxT) {
                 } else if (pType == 1) {
                     ok = intersectSphere(ro, rd, pos, sz.x, maxT, tHit, nHit);
                 } else if (pType == 2) {
-                    ok = intersectCylinderY(ro, rd, pos, sz.x, sz.y, maxT, tHit, nHit);
+                    vec3 rot = o.rot_matId.xyz;
+                    if (dot(rot, rot) < 1e-6) {
+                        ok = intersectCylinderY(ro, rd, pos, sz.x, sz.y, maxT, tHit, nHit);
+                    } else {
+                        mat3 m = eulerToMat3(rot);
+                        mat3 invM = transpose(m);
+                        vec3 lro = invM * (ro - pos);
+                        vec3 lrd = invM * rd;
+                        ok = intersectCylinderY(lro, lrd, vec3(0.0), sz.x, sz.y, maxT, tHit, nHit);
+                    }
                 }
                 if (ok) return true;
             }
@@ -704,7 +732,7 @@ vec3 evalHitAlbedoFast(HitInfo h) {
         return a;
     }
     if (h.matId < 0) return vec3(0.5);
-    return materials[h.matId].albedo_metallic.rgb;
+    return materials[safeMatId(h.matId)].albedo_metallic.rgb;
 }
 
 #endif

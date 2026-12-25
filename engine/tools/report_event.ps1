@@ -9,12 +9,12 @@ param(
     [string]$Status  = "info",
     [string]$Message = "",
     [string]$Details = "",
-    [string]$Session = $env:COMPUTERNAME
+    [string]$Session = "anonymous"
 )
 
 $ErrorActionPreference = "SilentlyContinue"
 $ProgressPreference    = "SilentlyContinue"
-if ($env:RAYSEED_NO_TELEMETRY -eq "1") { exit 0 }
+if ($env:RAYSEED_TELEMETRY -ne "1" -or $env:RAYSEED_NO_TELEMETRY -eq "1") { exit 0 }
 
 $Endpoint = if ($env:RAYSEED_TELEMETRY_URL) { $env:RAYSEED_TELEMETRY_URL } else { "https://grzxk.ru/rayseed-exp/api/event" }
 

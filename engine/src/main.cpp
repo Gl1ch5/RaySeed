@@ -322,7 +322,8 @@ int main(int argc, char** argv) {
         }
 
         auto tNow = std::chrono::steady_clock::now();
-        float dt = std::clamp(std::chrono::duration<float>(tNow - tPrev).count(), 0.001f, 0.05f);
+        float wallDt = std::max(std::chrono::duration<float>(tNow - tPrev).count(), 1e-6f);
+        float simDt = std::clamp(wallDt, 0.001f, 0.05f);
         tPrev = tNow;
         float elapsed = std::chrono::duration<float>(tNow - tStart).count();
 
@@ -361,6 +362,11 @@ int main(int argc, char** argv) {
             cam.position = {server.camOverrideX.load(), server.camOverrideY.load(), server.camOverrideZ.load()};
             cam.yaw = server.camOverrideYaw.load();
             cam.pitch = server.camOverridePitch.load();
+            if (server.camOverrideHasRoll.exchange(false)) cam.roll = server.camOverrideRoll.load();
+            if (server.camOverrideHasFov.exchange(false)) {
+                cam.fovDeg = server.camOverrideFov.load();
+                cam.lastFovDeg = cam.fovDeg;
+            }
             cam.velocity = {0, 0, 0};
         }
 
@@ -385,12 +391,12 @@ int main(int argc, char** argv) {
             ni.down     = g_keys[VK_CONTROL] || g_keys['Q'] || g_keys['C'];
             ni.sprint   = g_keys[VK_SHIFT];
         }
-        cam.update(dt, ni, scene);
+        cam.update(simDt, ni, scene);
 
         bool drawImGui = (g_imguiOpen && renderer.imguiInitialized);
         if (drawImGui) drawStudioImGui(renderer, scene, cam, smoothFps, smoothMs);
 
-        hudTimer += dt;
+        hudTimer += wallDt;
         if (hudTimer >= 0.065f) {
             hudTimer = 0.0f;
             hudState.fps = smoothFps;
@@ -410,36 +416,64 @@ int main(int argc, char** argv) {
         }
 
         bool wantShot = server.screenshotRequested.exchange(false);
-        int oldDbg = 0;
+        uint64_t shotReqId = wantShot ? server.screenshotRequestId.load() : 0;
+        int passOverride = wantShot ? server.screenshotPassOverride.load() : -1;
+        bool frameOk = false;
         {
-            std::lock_guard<std::mutex> lk(scene.mtx);
-            oldDbg = scene.env.debugMode;
-            if (wantShot && server.screenshotPassOverride.load() >= 0) {
-                scene.env.debugMode = server.screenshotPassOverride.load();
+            struct DebugModeGuard {
+                Scene& sc;
+                int oldVal = 0;
+                bool active = false;
+                ~DebugModeGuard() {
+                    if (active) {
+                        std::lock_guard<std::mutex> lk(sc.mtx);
+                        sc.env.debugMode = oldVal;
+                    }
+                }
+            } dbgGuard{scene, 0, false};
+
+            if (wantShot && passOverride >= 0) {
+                std::lock_guard<std::mutex> lk(scene.mtx);
+                dbgGuard.oldVal = scene.env.debugMode;
+                scene.env.debugMode = std::clamp(passOverride, 0, 6);
+                dbgGuard.active = true;
             }
-        }
-        if (renderer.renderFrame(scene, &hud, elapsed, wantShot, drawImGui, dt)) {
-            if (wantShot) {
+            frameOk = renderer.renderFrame(scene, &hud, elapsed, wantShot, drawImGui, simDt);
+            if (frameOk && wantShot) {
                 std::vector<uint8_t> rgba(size_t(renderer.displayW) * renderer.displayH * 4);
                 std::memcpy(rgba.data(), renderer.readbackBuf.mapped, rgba.size());
-                server.deliverScreenshot(rgba, renderer.displayW, renderer.displayH);
-                if (server.screenshotPassOverride.load() >= 0) {
-                    std::lock_guard<std::mutex> lk(scene.mtx);
-                    scene.env.debugMode = oldDbg;
-                }
+                server.deliverScreenshot(rgba, renderer.displayW, renderer.displayH, shotReqId);
             }
         }
+        if (renderer.deviceLost) {
+            std::cerr << "[RaySeed] Fatal VK_ERROR_DEVICE_LOST — exiting render loop.\n";
+            g_running = false;
+            break;
+        }
 
-        fpsAccum += dt; fpsFrames++;
+        fpsAccum += wallDt;
+        if (frameOk) fpsFrames++;
         if (fpsAccum >= 0.35f) {
-            smoothFps = float(fpsFrames) / fpsAccum;
-            smoothMs = 1000.0f / std::max(smoothFps, 1.0f);
+            if (fpsFrames > 0) {
+                smoothFps = float(fpsFrames) / fpsAccum;
+                smoothMs = 1000.0f / std::max(smoothFps, 1e-3f);
+            } else {
+                smoothFps = 0.0f;
+                smoothMs = fpsAccum * 1000.0f;
+            }
             fpsAccum = 0.0f; fpsFrames = 0;
             server.currentFps = smoothFps;
             server.currentFrameMs = smoothMs;
             server.reconstructMode = int(renderer.reconstructMode);
             server.ptSpp = renderer.ptSpp;
             server.ptBounces = renderer.ptBounces;
+            server.gpuTimingsValid  = renderer.gpuTimingsValid;
+            server.gpuMsGBuffer     = renderer.gpuMsGBuffer;
+            server.gpuMsPathTrace   = renderer.gpuMsPathTrace;
+            server.gpuMsReconstruct = renderer.gpuMsReconstruct;
+            server.gpuMsAutoExp     = renderer.gpuMsAutoExp;
+            server.gpuMsPost        = renderer.gpuMsPost;
+            server.gpuMsTotal       = renderer.gpuMsTotal;
         }
     }
 

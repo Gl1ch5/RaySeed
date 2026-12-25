@@ -94,14 +94,17 @@ vec3 traceIndirectPath(vec3 ro, vec3 rd, int maxBounces, inout uint seed, out fl
     int transparentSteps = 0;
     for (int b = 0; b < maxBounces; ++b) {
         HitInfo h = traceSceneEx(ro, rd, MAX_DIST, false);
-        bool isTrans = (h.matId >= 0 && materials[h.matId].pbr_params.z > 0.5);
+        bool isTrans = (h.matId >= 0 && materials[safeMatId(h.matId)].pbr_params.z > 0.5);
         if (isTrans && transparentSteps < 2) {
             transparentSteps++;
             vec3 tp = ro + rd * h.t;
             vec3 tn = h.normal;
-            if (dot(tn, rd) > 0.0) tn = -tn;
-            vec3 refr = refract(rd, tn, 1.0 / 1.52);
+            bool exiting = (dot(tn, rd) > 0.0);
+            if (exiting) tn = -tn;
+            float eta = exiting ? 1.52 : (1.0 / 1.52);
+            vec3 refr = refract(rd, tn, eta);
             if (length(refr) > 0.01) rd = normalize(refr);
+            else rd = reflect(rd, tn);
             ro = tp + rd * 0.025;
             b--;
             continue;
@@ -120,7 +123,7 @@ vec3 traceIndirectPath(vec3 ro, vec3 rd, int maxBounces, inout uint seed, out fl
         if (h.matId == -2) {
             evalInfiniteGround(hp, hn, h.t, alb, rgh, met);
         } else {
-            GpuMaterial m = materials[h.matId];
+            GpuMaterial m = materials[safeMatId(h.matId)];
             alb = m.albedo_metallic.rgb;
             met = clamp(m.albedo_metallic.w, 0.0, 1.0);
             rgh = clamp(m.pbr_params.x, 0.03, 0.98);
@@ -133,12 +136,12 @@ vec3 traceIndirectPath(vec3 ro, vec3 rd, int maxBounces, inout uint seed, out fl
         vec3 F0 = mix(vec3(0.04), alb, met);
         vec3 dDiff, dSpec;
         evalDirectNEE(hp, hn, V, F0, rgh, dDiff, dSpec);
-        rad += throughput * (em + alb * (1.0 - met) * dDiff + dSpec);
+        float ndv = clamp(dot(hn, V), 0.0, 1.0);
+        vec3 F = F0 + (vec3(1.0) - F0) * pow(1.0 - ndv, 5.0);
+        rad += throughput * (em + alb * (1.0 - met) * (vec3(1.0) - F) * dDiff + dSpec);
 
         if (b == maxBounces - 1) break;
 
-        float ndv = clamp(dot(hn, V), 0.0, 1.0);
-        vec3 F = F0 + (vec3(1.0) - F0) * pow(1.0 - ndv, 5.0);
         float specProb = clamp(max(F.r, max(F.g, F.b)), 0.05, 0.95);
 
         float uChoose = rand01(seed);
@@ -147,8 +150,14 @@ vec3 traceIndirectPath(vec3 ro, vec3 rd, int maxBounces, inout uint seed, out fl
         if (uChoose < specProb) {
             vec3 H = sampleGGXHalfVector(hn, rgh, u1, u2);
             rd = reflect(-V, H);
-            if (dot(rd, hn) <= 0.001) rd = sampleCosineHemisphere(hn, u1, u2);
-            throughput *= F / specProb;
+            if (dot(rd, hn) <= 0.001) break;
+            float NdotV_s = max(dot(hn, V), 0.001);
+            float NdotH_s = max(dot(hn, H), 0.001);
+            float VdotH_s = max(dot(V, H), 0.001);
+            float G_s = geometrySmith(hn, V, rd, max(rgh, 0.04));
+            vec3 F_s = fresnelSchlick(VdotH_s, F0);
+            float ggxWeight = clamp((G_s * VdotH_s) / max(NdotV_s * NdotH_s, 0.001), 0.0, 2.0);
+            throughput *= (F_s * ggxWeight) / specProb;
         } else {
             rd = sampleCosineHemisphere(hn, u1, u2);
             throughput *= alb * (1.0 - met) * (vec3(1.0) - F) / (1.0 - specProb);
@@ -225,6 +234,8 @@ void main() {
     float specSamples = 0.0;
 
     uint seed = hashU32(uint(px.x) * 1973u + uint(px.y) * 9277u + frame * 26699u + 911u);
+    uint lobeSeed = hashU32(uint(px.x) * 3571u + uint(px.y) * 7919u + frame * 15485863u + 1337u);
+    float lobeBase = float(lobeSeed & 0x00FFFFFFu) / 16777216.0;
     float ign1 = ignNoise(vec2(px), frame);
     float ign2 = ignNoise(vec2(px) + vec2(17.0, 31.0), frame);
 
@@ -232,21 +243,33 @@ void main() {
         // R2 low-discrepancy quasi-random sequence + IGN spatiotemporal offset
         float u1 = fract(ign1 + float(s) * 0.7548776662);
         float u2 = fract(ign2 + float(s) * 0.5698402909);
-        float uLobe = fract(ign1 * 1.6180339 + (float(s) + 0.5) / float(spp));
+        // Independent uniform Cranley-Patterson stratified lobe selector
+        float uLobe = fract(lobeBase + (float(s) + 0.5) / float(spp));
 
         if (uLobe < pSpec) {
             vec3 specDir;
+            float specWeightFactor = 1.0;
             if (rough < 0.04) {
                 specDir = reflect(-V, N);
             } else {
                 vec3 H = sampleGGXHalfVector(N, rough, u1, u2);
                 specDir = reflect(-V, H);
-                if (dot(specDir, N) <= 0.001) specDir = reflect(-V, N);
+                if (dot(specDir, N) > 0.001) {
+                    float NdotV_s = max(dot(N, V), 0.001);
+                    float NdotH_s = max(dot(N, H), 0.001);
+                    float VdotH_s = max(dot(V, H), 0.001);
+                    float G_s = geometrySmith(N, V, specDir, rough);
+                    specWeightFactor = clamp((G_s * VdotH_s) / max(NdotV_s * NdotH_s, 0.001), 0.0, 2.0);
+                } else {
+                    specWeightFactor = 0.0;
+                }
             }
-            float sHit = MAX_DIST;
-            specAccum += traceIndirectPath(p + N * 0.015, specDir, maxBounces, seed, sHit) / max(pSpec, 0.15);
-            specDistAccum += sHit;
-            specSamples += 1.0;
+            if (specWeightFactor > 0.0) {
+                float sHit = MAX_DIST;
+                specAccum += traceIndirectPath(p + N * 0.015, specDir, maxBounces, seed, sHit) * (specWeightFactor / max(pSpec, 0.15));
+                specDistAccum += sHit;
+                specSamples += 1.0;
+            }
         } else {
             vec3 diffDir = sampleCosineHemisphere(N, u1, u2);
             float dHit = 0.0;

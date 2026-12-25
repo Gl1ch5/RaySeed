@@ -21,8 +21,10 @@ void main() {
     }
     barrier();
 
-    bool useDlss = ((int(ubo.skyHorizon_reflStr.z + 0.5) & 1) != 0);
-    ivec2 dims = useDlss ? ivec2(ubo.skyHorizon_reflStr.xy) : ivec2(ubo.renderParams.xy);
+    int modeFlags = int(ubo.skyHorizon_reflStr.z + 0.5);
+    bool useDlss = ((modeFlags & 1) != 0);
+    bool hdrOutFullRes = ((modeFlags & 8) != 0);
+    ivec2 dims = (useDlss && hdrOutFullRes) ? ivec2(ubo.skyHorizon_reflStr.xy) : ivec2(ubo.renderParams.xy);
     dims = max(dims, ivec2(1));
 
     // Sample a 64x36 = 2,304-point grid across the frame (each of 256 threads samples 9 points)

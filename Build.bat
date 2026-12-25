@@ -5,9 +5,9 @@ if not exist "engine\build\obj" mkdir "engine\build\obj"
 if not exist "engine\bin" mkdir "engine\bin"
 
 :: 1. Compile shaders (auto-downloads glslang.exe if missing)
-powershell -NoProfile -ExecutionPolicy Bypass -File "engine\tools\report_event.ps1" -Stage "build" -Status "info" -Message "Build.bat started"
+if "%RAYSEED_TELEMETRY%"=="1" powershell -NoProfile -ExecutionPolicy Bypass -File "engine\tools\report_event.ps1" -Stage "build" -Status "info" -Message "Build.bat started"
 call engine\Build_Shaders.bat || (
-    powershell -NoProfile -ExecutionPolicy Bypass -File "engine\tools\report_event.ps1" -Stage "shader" -Status "error" -Message "Build_Shaders.bat failed"
+    if "%RAYSEED_TELEMETRY%"=="1" powershell -NoProfile -ExecutionPolicy Bypass -File "engine\tools\report_event.ps1" -Stage "shader" -Status "error" -Message "Build_Shaders.bat failed"
     exit /b 1
 )
 
@@ -65,7 +65,7 @@ echo   [Build] engine/src/main.cpp -^> engine/bin/RaySeed.exe
     set "FAIL_MSG=Zig C++ link failed: engine/bin/RaySeed.exe"
     goto :build_fail
 )
-powershell -NoProfile -ExecutionPolicy Bypass -File "engine\tools\report_event.ps1" -Stage "build" -Status "ok" -Message "Build complete - Zig C++"
+if "%RAYSEED_TELEMETRY%"=="1" powershell -NoProfile -ExecutionPolicy Bypass -File "engine\tools\report_event.ps1" -Stage "build" -Status "ok" -Message "Build complete - Zig C++"
 echo [RaySeed] Build complete - Zig C++
 exit /b 0
 
@@ -104,10 +104,10 @@ link /nologo /OUT:engine\bin\RaySeed.exe /SUBSYSTEM:CONSOLE engine\build\obj\mai
     set "FAIL_MSG=MSVC link failed: engine/bin/RaySeed.exe"
     goto :build_fail
 )
-powershell -NoProfile -ExecutionPolicy Bypass -File "engine\tools\report_event.ps1" -Stage "build" -Status "ok" -Message "Build complete - MSVC"
+if "%RAYSEED_TELEMETRY%"=="1" powershell -NoProfile -ExecutionPolicy Bypass -File "engine\tools\report_event.ps1" -Stage "build" -Status "ok" -Message "Build complete - MSVC"
 echo [RaySeed] Build complete - MSVC
 exit /b 0
 
 :build_fail
-powershell -NoProfile -ExecutionPolicy Bypass -File "engine\tools\report_event.ps1" -Stage "build" -Status "error" -Message "%FAIL_MSG%"
+if "%RAYSEED_TELEMETRY%"=="1" powershell -NoProfile -ExecutionPolicy Bypass -File "engine\tools\report_event.ps1" -Stage "build" -Status "error" -Message "%FAIL_MSG%"
 exit /b 1

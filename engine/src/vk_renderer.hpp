@@ -18,6 +18,7 @@
 #include <functional>
 #include <array>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -73,12 +74,15 @@ public:
     bool imguiInitialized = false;
     bool swapchainNeedsRecreate = false;
     VkSemaphore semImageAvail = VK_NULL_HANDLE;
-    VkSemaphore semRenderDone = VK_NULL_HANDLE;
+    std::vector<VkSemaphore> semRenderDone;
 #endif
 
     VkCommandPool cmdPool = VK_NULL_HANDLE;
     VkCommandBuffer cmdBuf = VK_NULL_HANDLE;
     VkFence renderFence = VK_NULL_HANDLE;
+    bool fenceInFlight = false;
+    bool deviceLost = false;
+    bool dlssResetPending = true;
 
     // Buffers
     GpuBuffer uboBuf;
@@ -167,10 +171,10 @@ public:
     int pingPong = 0;
     Mat4 prevViewProj{};
 
-    static constexpr size_t MAX_OBJECTS = 256;
-    static constexpr size_t MAX_MATERIALS = 128;
-    static constexpr size_t MAX_LIGHTS = 64;
-    static constexpr size_t MAX_BVH_NODES = 512;  // up to 2048x1152 in 16x16 tiles
+    static constexpr size_t MAX_OBJECTS = aether::MAX_OBJECTS;
+    static constexpr size_t MAX_MATERIALS = aether::MAX_MATERIALS;
+    static constexpr size_t MAX_LIGHTS = aether::MAX_LIGHTS;
+    static constexpr size_t MAX_BVH_NODES = aether::MAX_BVH_NODES;
 
     static float halton(uint32_t idx, uint32_t base) {
         float f = 1.0f, r = 0.0f;
@@ -317,7 +321,7 @@ public:
     }
 
     bool loadPbrPack(const std::string& path = "engine/assets/pbr/pbr_pack.bin") {
-        uint32_t layers = 5, baseSize = 4, mips = 1;
+        uint32_t layers = 6, baseSize = 4, mips = 1;
         std::vector<uint8_t> raw;
         std::ifstream f(path, std::ios::binary);
         bool okFile = false;
@@ -329,21 +333,39 @@ public:
             f.read(reinterpret_cast<char*>(&layers), 4);
             f.read(reinterpret_cast<char*>(&baseSize), 4);
             f.read(reinterpret_cast<char*>(&mips), 4);
-            if (std::memcmp(magic, "APBR", 4) == 0 && layers >= 1 && baseSize >= 4 && mips >= 1) {
-                size_t cur = size_t(f.tellg());
+            if (f.good() && std::memcmp(magic, "APBR", 4) == 0 && ver == 1 &&
+                layers >= 6 && layers <= 64 && baseSize >= 4 && baseSize <= 4096 && mips >= 1 && mips <= 13) {
+                size_t perLayerBytes = 0;
+                for (uint32_t m = 0; m < mips; ++m) {
+                    uint32_t sz = std::max(1u, baseSize >> m);
+                    perLayerBytes += size_t(sz) * sz * 4;
+                }
+                size_t expectedBytes = 3 * size_t(layers) * perLayerBytes;
+                std::streamoff cur = f.tellg();
                 f.seekg(0, std::ios::end);
-                size_t total = size_t(f.tellg()) - cur;
-                f.seekg(cur);
-                raw.resize(total);
-                f.read(reinterpret_cast<char*>(raw.data()), std::streamsize(total));
-                okFile = true;
-                std::cout << "[RaySeed PBR] Loaded Poly Haven PBR pack: " << path
-                          << " (" << layers << " materials, " << baseSize << "x" << baseSize
-                          << ", " << mips << " mip LODs)\n";
+                std::streamoff endPos = f.tellg();
+                size_t total = (endPos >= cur) ? size_t(endPos - cur) : 0;
+                if (expectedBytes > 0 && total >= expectedBytes) {
+                    f.seekg(cur);
+                    raw.resize(expectedBytes);
+                    f.read(reinterpret_cast<char*>(raw.data()), std::streamsize(expectedBytes));
+                    if (f.gcount() == std::streamsize(expectedBytes)) {
+                        okFile = true;
+                        std::cout << "[RaySeed PBR] Loaded Poly Haven PBR pack: " << path
+                                  << " (v" << ver << ", " << layers << " materials, " << baseSize << "x" << baseSize
+                                  << ", " << mips << " mip LODs)\n";
+                    }
+                } else {
+                    std::cerr << "[RaySeed PBR] Invalid PBR pack size in " << path
+                              << " (got " << total << " bytes, expected " << expectedBytes << ") — using fallback.\n";
+                }
+            } else {
+                std::cerr << "[RaySeed PBR] Unsupported or corrupt PBR pack header in " << path
+                          << " (ver=" << ver << ", layers=" << layers << ", size=" << baseSize << ", mips=" << mips << ") — using fallback.\n";
             }
         }
         if (!okFile) {
-            layers = 5; baseSize = 4; mips = 1;
+            layers = 6; baseSize = 4; mips = 1;
             size_t mapBytes = size_t(layers) * baseSize * baseSize * 4;
             raw.assign(3 * mapBytes, 180);
             // Map 1 is tangent-space normal: neutral flat normal is (0, 0, 1) -> (128, 128, 255, 255)
@@ -644,8 +666,9 @@ public:
         return ok;
     }
 
-    void syncRenderResolution() {
-        sl.updateDlssResolution(reconstructMode);
+    void syncRenderResolution(bool clearEvalFailure = true) {
+        sl.updateDlssResolution(reconstructMode, clearEvalFailure);
+        dlssResetPending = true;
         if (sl.renderW != renderW || sl.renderH != renderH) {
             vk.vkDeviceWaitIdle(device);
             destroyRenderResTargets();
@@ -660,12 +683,14 @@ public:
     void setDlssMode(DlssMode mode) {
         if (sl.dlssMode == mode) return;
         sl.dlssMode = mode;
+        dlssResetPending = true;
         syncRenderResolution();
     }
 
     void setReconstructMode(ReconstructMode mode) {
         if (reconstructMode == mode) return;
         reconstructMode = mode;
+        dlssResetPending = true;
         syncRenderResolution();
         frameIndex = 0;
         std::cout << "[RaySeed] Reconstruct switched to: " << reconstructModeName(reconstructMode)
@@ -784,6 +809,7 @@ public:
             if (ok) { queueFamily = i; foundQ = true; break; }
         }
         if (!foundQ) return false;
+        uint32_t queueTimestampValidBits = qfs[queueFamily].timestampValidBits;
 
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -835,6 +861,38 @@ public:
             }
         }
 
+        // Query physical device features via vkGetPhysicalDeviceFeatures2 (shaderStorageImageExtendedFormats + HW RT)
+        VkPhysicalDeviceFeatures2 supportedFeats2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        VkPhysicalDeviceBufferDeviceAddressFeatures supportedBda{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+        VkPhysicalDeviceAccelerationStructureFeaturesKHR supportedAs{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+        VkPhysicalDeviceRayQueryFeaturesKHR supportedRq{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+        if (hwRtSupported) {
+            supportedFeats2.pNext = &supportedRq;
+            supportedRq.pNext = &supportedAs;
+            supportedAs.pNext = &supportedBda;
+        }
+        if (vk.vkGetPhysicalDeviceFeatures2) {
+            vk.vkGetPhysicalDeviceFeatures2(physDevice, &supportedFeats2);
+        } else if (vk.vkGetPhysicalDeviceFeatures) {
+            vk.vkGetPhysicalDeviceFeatures(physDevice, &supportedFeats2.features);
+        }
+        if (!supportedFeats2.features.shaderStorageImageExtendedFormats) {
+            std::cerr << "[RaySeed] Required Vulkan feature shaderStorageImageExtendedFormats is not supported by GPU.\n";
+            return false;
+        }
+        if (hwRtSupported && (!supportedBda.bufferDeviceAddress || !supportedAs.accelerationStructure || !supportedRq.rayQuery)) {
+            std::cerr << "[RaySeed] GPU exposes RT extensions but lacks required RT features (BDA/AS/RayQuery) — falling back to SW Linear BVH.\n";
+            hwRtSupported = false;
+            devExts.erase(std::remove_if(devExts.begin(), devExts.end(), [](const char* e) {
+                return std::strcmp(e, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) == 0 ||
+                       std::strcmp(e, VK_KHR_RAY_QUERY_EXTENSION_NAME) == 0 ||
+                       std::strcmp(e, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) == 0;
+            }), devExts.end());
+        }
+
+        VkPhysicalDeviceFeatures enabledFeatures{};
+        enabledFeatures.shaderStorageImageExtendedFormats = VK_TRUE;
+
         VkPhysicalDeviceBufferDeviceAddressFeatures bdaFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
         bdaFeat.bufferDeviceAddress = VK_TRUE;
         VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
@@ -849,6 +907,7 @@ public:
         dci.pQueueCreateInfos = &qci;
         dci.enabledExtensionCount = uint32_t(devExts.size());
         dci.ppEnabledExtensionNames = devExts.data();
+        dci.pEnabledFeatures = &enabledFeatures;
         if (hwRtSupported) dci.pNext = &rqFeat;
         if (vk.vkCreateDevice(physDevice, &dci, nullptr, &device) != VK_SUCCESS) {
             if (hwRtSupported) {
@@ -919,7 +978,7 @@ public:
             VkPhysicalDeviceProperties props{};
             vk.vkGetPhysicalDeviceProperties(physDevice, &props);
             timestampPeriodNs = props.limits.timestampPeriod;
-            if (timestampPeriodNs > 0.0f && vk.vkCreateQueryPool) {
+            if (timestampPeriodNs > 0.0f && queueTimestampValidBits > 0 && vk.vkCreateQueryPool) {
                 VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
                 qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
                 qpci.queryCount = 6;
@@ -931,7 +990,6 @@ public:
         if (surface) {
             VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
             vk.vkCreateSemaphore(device, &sci, nullptr, &semImageAvail);
-            vk.vkCreateSemaphore(device, &sci, nullptr, &semRenderDone);
             if (!createSwapchain()) return false;
         }
 #endif
@@ -1070,6 +1128,10 @@ public:
     }
 
     void destroySwapchainViewsAndFramebuffers() {
+        for (auto sem : semRenderDone) {
+            if (sem) vk.vkDestroySemaphore(device, sem, nullptr);
+        }
+        semRenderDone.clear();
         for (auto fb : swapFramebuffers) {
             if (fb) vk.vkDestroyFramebuffer(device, fb, nullptr);
         }
@@ -1084,7 +1146,10 @@ public:
         destroySwapchainViewsAndFramebuffers();
         swapImageViews.resize(swapImages.size(), VK_NULL_HANDLE);
         swapFramebuffers.resize(swapImages.size(), VK_NULL_HANDLE);
+        semRenderDone.resize(swapImages.size(), VK_NULL_HANDLE);
+        VkSemaphoreCreateInfo semCi{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         for (size_t i = 0; i < swapImages.size(); ++i) {
+            vk.vkCreateSemaphore(device, &semCi, nullptr, &semRenderDone[i]);
             VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
             vi.image = swapImages[i];
             vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -1284,6 +1349,7 @@ public:
             hud->init(displayW, displayH, "engine/assets/fonts");
         }
         frameIndex = 0;
+        dlssResetPending = true;
         swapchainNeedsRecreate = false;
         std::cout << "[RaySeed] Resized display to " << displayW << "x" << displayH
                   << " (render " << renderW << "x" << renderH << ")\n";
@@ -1545,6 +1611,10 @@ public:
                 outReset = true;
                 scene.resetHistory = false;
             }
+            if (dlssResetPending || frameIndex == 0) {
+                outReset = true;
+                dlssResetPending = false;
+            }
             scene.dirty = false;
             scene.lightsDirty = false;
         }
@@ -1617,8 +1687,8 @@ public:
         ubo.sunDir_intensity = Vec4(normalize(env.sunDir), env.sunIntensity);
         ubo.sunColor_fogDensity = Vec4(env.sunColor, 0.0f);
         ubo.skyTop_giStrength = Vec4(Vec3(env.hdriYaw, outJitterX, outJitterY), env.giStrength);
-        // bit 0: read imgHdrOutput (DLSS RR or SVGF), bit 1: LODs ON, bit 2: Pure PT active
-        float modeFlags = float((useHdrOut ? 1 : 0) + (lodEnabled ? 2 : 0) + 4);
+        // bit 0: read imgHdrOutput (DLSS RR or SVGF), bit 1: LODs ON, bit 2: Pure PT active, bit 3: imgHdrOutput at displayW x displayH
+        float modeFlags = float((useHdrOut ? 1 : 0) + (lodEnabled ? 2 : 0) + 4 + (useDlssRR ? 8 : 0));
         ubo.skyHorizon_reflStr = Vec4(Vec3(float(displayW), float(displayH), modeFlags), env.reflStrength);
         ubo.renderParams = Vec4(float(renderW), float(renderH), float(lastObjCount), float(lastLightCount));
         ubo.flags = Vec4(float(env.debugMode), float(ptSpp), 0.92f, env.exposure);
@@ -1639,8 +1709,18 @@ public:
 
     bool renderFrame(Scene& scene, Ps1Hud* hud, float elapsedTime, bool captureReadback = false,
                      bool drawImGui = false, float dt = 0.016f) {
+        if (deviceLost) return false;
         lastDeltaTime = dt;
-        vk.vkWaitForFences(device, 1, &renderFence, VK_TRUE, UINT64_MAX);
+        if (fenceInFlight) {
+            VkResult wr = vk.vkWaitForFences(device, 1, &renderFence, VK_TRUE, UINT64_MAX);
+            if (wr == VK_ERROR_DEVICE_LOST) {
+                deviceLost = true;
+                std::cerr << "[RaySeed] VK_ERROR_DEVICE_LOST while waiting for renderFence.\n";
+                return false;
+            }
+            if (wr != VK_SUCCESS) return false;
+            fenceInFlight = false;
+        }
 
         // Read back GPU timestamps from previous completed frame (zero extra stall!)
         if (tsQueryPool && frameIndex > 0 && vk.vkGetQueryPoolResults) {
@@ -1661,6 +1741,7 @@ public:
         uint32_t imgIdx = 0;
         if (swapchain) {
             VkResult acq = vk.vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, semImageAvail, VK_NULL_HANDLE, &imgIdx);
+            if (acq == VK_ERROR_DEVICE_LOST) { deviceLost = true; std::cerr << "[RaySeed] VK_ERROR_DEVICE_LOST in vkAcquireNextImageKHR.\n"; return false; }
             if (acq == VK_ERROR_OUT_OF_DATE_KHR) { swapchainNeedsRecreate = true; return false; }
             if (acq == VK_SUBOPTIMAL_KHR) { swapchainNeedsRecreate = true; }
             if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) return false;
@@ -1767,9 +1848,11 @@ public:
         writeTs(2);
 
         // Pass 3: Reconstruction (NVIDIA DLSS Ray Reconstruction -> automatic built-in SVGF fallback)
+        bool rrAttempted = false;
         bool rrSucceeded = false;
 #ifdef _WIN32
         if (reconstructMode == ReconstructMode::DlssRR && sl.isDlssRRActive() && curDebugMode == 0) {
+            rrAttempted = true;
             // Batched single VkPipelineBarrier for all 9 DLSS-RR inputs (gReactiveMask is native R16F — zero blit!)
             GpuImage* rrInputs[9] = {
                 &imgHdrInput, &gDepth, &gMotionVec, &gReactiveMask,
@@ -1836,6 +1919,13 @@ public:
             vk.vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &descSets[pingPong], 0, nullptr);
         }
 #endif
+        bool dlssFallbackOccurred = (rrAttempted && !rrSucceeded);
+        if (dlssFallbackOccurred && uboBuf.mapped) {
+            // Clear bit 3 (hdrOutFullRes) so auto_exposure & postprocess sample SVGF output at renderW x renderH
+            auto* uboPtr = static_cast<SceneUBO*>(uboBuf.mapped);
+            int mf = int(uboPtr->skyHorizon_reflStr.z + 0.5f) & ~8;
+            uboPtr->skyHorizon_reflStr.z = float(mf);
+        }
         if (!rrSucceeded && reconstructMode != ReconstructMode::Off && curDebugMode == 0) {
             // Built-in SVGF Bilinear Temporal + 9-tap À-Trous Edge-Aware Bilateral Denoiser -> imgHdrOutput
             vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipePtDenoise);
@@ -1921,27 +2011,43 @@ public:
         si.pCommandBuffers = &cmdBuf;
 #ifdef _WIN32
         VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-        if (swapchain) {
+        VkSemaphore imgRenderDone = (swapchain && imgIdx < semRenderDone.size()) ? semRenderDone[imgIdx] : VK_NULL_HANDLE;
+        if (swapchain && imgRenderDone != VK_NULL_HANDLE) {
             si.waitSemaphoreCount = 1;
             si.pWaitSemaphores = &semImageAvail;
             si.pWaitDstStageMask = &waitStage;
             si.signalSemaphoreCount = 1;
-            si.pSignalSemaphores = &semRenderDone;
+            si.pSignalSemaphores = &imgRenderDone;
         }
 #endif
-        vk.vkQueueSubmit(queue, 1, &si, renderFence);
+        VkResult subRes = vk.vkQueueSubmit(queue, 1, &si, renderFence);
         sl.markRenderSubmitEnd();
+        if (subRes != VK_SUCCESS) {
+            std::cerr << "[RaySeed] vkQueueSubmit failed: VkResult=" << int(subRes) << "\n";
+            if (subRes == VK_ERROR_DEVICE_LOST) {
+                deviceLost = true;
+            } else {
+                swapchainNeedsRecreate = true;
+            }
+            return false;
+        }
+        fenceInFlight = true;
 
 #ifdef _WIN32
-        if (swapchain) {
+        if (swapchain && imgRenderDone != VK_NULL_HANDLE) {
             sl.markPresentStart();
             VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
             pi.waitSemaphoreCount = 1;
-            pi.pWaitSemaphores = &semRenderDone;
+            pi.pWaitSemaphores = &imgRenderDone;
             pi.swapchainCount = 1;
             pi.pSwapchains = &swapchain;
             pi.pImageIndices = &imgIdx;
             VkResult presRes = vk.vkQueuePresentKHR(queue, &pi);
+            if (presRes == VK_ERROR_DEVICE_LOST) {
+                deviceLost = true;
+                sl.markPresentEnd();
+                return false;
+            }
             if (presRes == VK_ERROR_OUT_OF_DATE_KHR || presRes == VK_SUBOPTIMAL_KHR) {
                 swapchainNeedsRecreate = true;
             }
@@ -1949,11 +2055,20 @@ public:
         }
 #endif
         if (captureReadback) {
-            vk.vkWaitForFences(device, 1, &renderFence, VK_TRUE, UINT64_MAX);
+            VkResult wr = vk.vkWaitForFences(device, 1, &renderFence, VK_TRUE, UINT64_MAX);
+            if (wr == VK_ERROR_DEVICE_LOST) {
+                deviceLost = true;
+                return false;
+            }
+            if (wr != VK_SUCCESS) return false;
+            fenceInFlight = false;
         }
 
         pingPong = 1 - pingPong;
         frameIndex++;
+        if (dlssFallbackOccurred && (renderW != displayW || renderH != displayH)) {
+            syncRenderResolution(false);
+        }
         return true;
     }
 
@@ -2034,7 +2149,6 @@ public:
         if (imguiRenderPass) vk.vkDestroyRenderPass(device, imguiRenderPass, nullptr);
         if (swapchain) vk.vkDestroySwapchainKHR(device, swapchain, nullptr);
         if (semImageAvail) vk.vkDestroySemaphore(device, semImageAvail, nullptr);
-        if (semRenderDone) vk.vkDestroySemaphore(device, semRenderDone, nullptr);
         if (surface) vk.vkDestroySurfaceKHR(instance, surface, nullptr);
 #endif
         if (tsQueryPool && vk.vkDestroyQueryPool) {
@@ -2047,6 +2161,8 @@ public:
                 if (vk.vkGetPipelineCacheData(device, pipelineCache, &csz, nullptr) == VK_SUCCESS && csz > 0) {
                     std::vector<uint8_t> cdata(csz);
                     if (vk.vkGetPipelineCacheData(device, pipelineCache, &csz, cdata.data()) == VK_SUCCESS) {
+                        std::error_code ec;
+                        std::filesystem::create_directories("engine/build", ec);
                         std::ofstream cf("engine/build/pipeline_cache.bin", std::ios::binary);
                         if (cf.is_open()) cf.write(reinterpret_cast<const char*>(cdata.data()), std::streamsize(csz));
                     }

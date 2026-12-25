@@ -53,9 +53,10 @@ struct alignas(16) Mat4 {
         float f = 1.0f / tanHalfFov;
         p.m[0]  = f / aspect;
         p.m[5]  = f;
-        p.m[10] = (zFar + zNear) / (zNear - zFar);
+        // Vulkan NDC Z in [0, 1]: zNear -> 0.0, zFar -> 1.0 (right-handed camera looking down -Z)
+        p.m[10] = zFar / (zNear - zFar);
         p.m[11] = -1.0f;
-        p.m[14] = (2.0f * zFar * zNear) / (zNear - zFar);
+        p.m[14] = (zFar * zNear) / (zNear - zFar);
         return p;
     }
 

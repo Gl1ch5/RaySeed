@@ -186,31 +186,47 @@ struct Json {
                         case 'b': out += '\b'; break;
                         case 'f': out += '\f'; break;
                         case 'u': {
-                            if (i + 4 <= s.size()) {
-                                unsigned int cp = 0;
-                                bool hexOk = true;
+                            auto parseHex4 = [&](size_t at, unsigned int& outVal) -> bool {
+                                if (at + 4 > s.size()) return false;
+                                unsigned int v = 0;
                                 for (int k = 0; k < 4; ++k) {
-                                    char hc = s[i + k];
-                                    cp <<= 4;
-                                    if (hc >= '0' && hc <= '9') cp |= unsigned(hc - '0');
-                                    else if (hc >= 'a' && hc <= 'f') cp |= unsigned(hc - 'a' + 10);
-                                    else if (hc >= 'A' && hc <= 'F') cp |= unsigned(hc - 'A' + 10);
-                                    else { hexOk = false; break; }
+                                    char hc = s[at + k];
+                                    v <<= 4;
+                                    if (hc >= '0' && hc <= '9') v |= unsigned(hc - '0');
+                                    else if (hc >= 'a' && hc <= 'f') v |= unsigned(hc - 'a' + 10);
+                                    else if (hc >= 'A' && hc <= 'F') v |= unsigned(hc - 'A' + 10);
+                                    else return false;
                                 }
-                                if (hexOk) {
-                                    i += 4;
-                                    if (cp < 0x80) {
-                                        out += char(cp);
-                                    } else if (cp < 0x800) {
-                                        out += char(0xC0 | (cp >> 6));
-                                        out += char(0x80 | (cp & 0x3F));
-                                    } else {
-                                        out += char(0xE0 | (cp >> 12));
-                                        out += char(0x80 | ((cp >> 6) & 0x3F));
-                                        out += char(0x80 | (cp & 0x3F));
+                                outVal = v;
+                                return true;
+                            };
+                            unsigned int cp = 0;
+                            if (parseHex4(i, cp)) {
+                                i += 4;
+                                if (cp >= 0xD800u && cp <= 0xDBFFu &&
+                                    i + 6 <= s.size() && s[i] == '\\' && s[i + 1] == 'u') {
+                                    unsigned int low = 0;
+                                    if (parseHex4(i + 2, low) && low >= 0xDC00u && low <= 0xDFFFu) {
+                                        i += 6;
+                                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
                                     }
-                                    break;
                                 }
+                                if (cp < 0x80u) {
+                                    out += char(cp);
+                                } else if (cp < 0x800u) {
+                                    out += char(0xC0u | (cp >> 6));
+                                    out += char(0x80u | (cp & 0x3Fu));
+                                } else if (cp < 0x10000u) {
+                                    out += char(0xE0u | (cp >> 12));
+                                    out += char(0x80u | ((cp >> 6) & 0x3Fu));
+                                    out += char(0x80u | (cp & 0x3Fu));
+                                } else {
+                                    out += char(0xF0u | (cp >> 18));
+                                    out += char(0x80u | ((cp >> 12) & 0x3Fu));
+                                    out += char(0x80u | ((cp >> 6) & 0x3Fu));
+                                    out += char(0x80u | (cp & 0x3Fu));
+                                }
+                                break;
                             }
                             out += e;
                             break;
@@ -232,7 +248,19 @@ struct Json {
                 if ((s[i] == '+' || s[i] == '-') && i > start && s[i - 1] != 'e' && s[i - 1] != 'E') break;
                 ++i;
             }
-            double val = std::stod(s.substr(start, i - start));
+            std::string tok = s.substr(start, i - start);
+            size_t pos = 0;
+            double val = 0.0;
+            try {
+                val = std::stod(tok, &pos);
+            } catch (const std::out_of_range&) {
+                throw std::runtime_error("JSON number out of range: " + tok);
+            } catch (const std::invalid_argument&) {
+                throw std::runtime_error("Invalid JSON number: " + tok);
+            }
+            if (pos != tok.size() || !std::isfinite(val)) {
+                throw std::runtime_error("Invalid JSON number: " + tok);
+            }
             return Json(val);
         }
 
@@ -275,7 +303,12 @@ struct Json {
 
     static Json parse(const std::string& text) {
         Parser p{text, 0};
-        return p.parseVal();
+        Json val = p.parseVal();
+        p.skipWs();
+        if (p.i != text.size()) {
+            throw std::runtime_error(std::string("Unexpected trailing character in JSON: ") + text[p.i]);
+        }
+        return val;
     }
 };
 

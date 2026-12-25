@@ -22,7 +22,9 @@ public:
     Vec3 velocity{0.0f, 0.0f, 0.0f};
     float yaw = 0.0f;
     float pitch = -0.18f;
+    float roll = 0.0f;
     float fovDeg = 70.0f;
+    float lastFovDeg = 70.0f;
     float moveSpeed = 7.5f;
     float sprintMult = 3.0f;
     float mouseSens = 0.0022f;
@@ -32,7 +34,9 @@ public:
         position = cam.position;
         yaw = cam.yaw;
         pitch = cam.pitch;
+        roll = cam.roll;
         fovDeg = cam.fovDeg;
+        lastFovDeg = cam.fovDeg;
         velocity = {0.0f, 0.0f, 0.0f};
     }
 
@@ -69,8 +73,13 @@ public:
         scene.camera.position = position;
         scene.camera.yaw = yaw;
         scene.camera.pitch = pitch;
-        scene.camera.roll = 0.0f;
-        scene.camera.fovDeg = fovDeg;
+        if (fovDeg != lastFovDeg) {
+            scene.camera.fovDeg = fovDeg;
+            lastFovDeg = fovDeg;
+        } else {
+            fovDeg = lastFovDeg = scene.camera.fovDeg;
+        }
+        roll = scene.camera.roll;
     }
 };
 

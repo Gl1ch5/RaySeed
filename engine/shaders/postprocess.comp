@@ -121,7 +121,11 @@ void main() {
     ivec2 renPx = clamp(ivec2((vec2(px) + 0.5) * (vec2(renDims) / vec2(dispDims))), ivec2(0), renDims - 1);
 
     int debugMode = int(ubo.flags.x + 0.5);
-    bool useDlss = ((int(ubo.skyHorizon_reflStr.z + 0.5) & 1) != 0);
+    int modeFlags = int(ubo.skyHorizon_reflStr.z + 0.5);
+    bool useDlss = ((modeFlags & 1) != 0);
+    bool hdrOutFullRes = ((modeFlags & 8) != 0);
+    ivec2 hdrOutPx = hdrOutFullRes ? px : renPx;
+    ivec2 hdrOutDims = hdrOutFullRes ? dispDims : renDims;
     int tmMode = int(ubo.colorParams.x + 0.5);
     float expMul = getEffectiveExposure();
 
@@ -135,13 +139,13 @@ void main() {
     } else if (debugMode == 5) {
         outSrgb = vec3(imageLoad(gNormalRough, renPx).w);
     } else {
-        vec3 hdr = useDlss ? imageLoad(imgHdrOutput, px).rgb : imageLoad(imgHdrInput, renPx).rgb;
+        vec3 hdr = useDlss ? imageLoad(imgHdrOutput, hdrOutPx).rgb : imageLoad(imgHdrInput, renPx).rgb;
         float bloomStr = ubo.postParams.x;
         if (bloomStr > 0.001 && debugMode == 0) {
             vec3 bloom = vec3(0.0);
             const ivec2 offs[4] = ivec2[4](ivec2(-2, 0), ivec2(2, 0), ivec2(0, -2), ivec2(0, 2));
             for (int i = 0; i < 4; ++i) {
-                ivec2 q = clamp(px + offs[i], ivec2(0), dispDims - 1);
+                ivec2 q = clamp(hdrOutPx + offs[i], ivec2(0), hdrOutDims - 1);
                 ivec2 rq = clamp(renPx + offs[i], ivec2(0), renDims - 1);
                 vec3 c = useDlss ? imageLoad(imgHdrOutput, q).rgb : imageLoad(imgHdrInput, rq).rgb;
                 float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));

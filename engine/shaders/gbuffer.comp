@@ -31,7 +31,7 @@ vec3 shadeReflection(vec3 ro, vec3 rd) {
     if (rh.matId == -2) {
         evalInfiniteGround(hp, hn, rh.t, alb, r, m);
     } else {
-        GpuMaterial mat = materials[rh.matId];
+        GpuMaterial mat = materials[safeMatId(rh.matId)];
         alb = mat.albedo_metallic.rgb;
         r = mat.pbr_params.x;
         m = mat.albedo_metallic.w;
@@ -63,10 +63,14 @@ vec2 computeUnjitteredMotionVec(vec3 worldPos) {
     return prevUv - currUv;
 }
 
-float nonLinearDepth(float linearT) {
+float planarDepth(vec3 worldPos) {
+    return max(dot(worldPos - ubo.camPos_fov.xyz, ubo.camForward_frame.xyz), 0.1);
+}
+
+float nonLinearDepth(float linearZ) {
     const float zN = 0.1;
     const float zF = 600.0;
-    return clamp((zF * (linearT - zN)) / max(linearT * (zF - zN), 1e-4), 0.0, 1.0);
+    return clamp((zF * (linearZ - zN)) / max(linearZ * (zF - zN), 1e-4), 0.0, 1.0);
 }
 
 void main() {
@@ -118,7 +122,7 @@ void main() {
         imageStore(gNormalRough,   px, vec4(gn, rgh));
         imageStore(gWorldPosDepth, px, vec4(gp, hit.t));
         imageStore(gEmissiveCoat,  px, vec4(0.0));
-        imageStore(gDepth,         px, vec4(nonLinearDepth(hit.t), 0.0, 0.0, 0.0));
+        imageStore(gDepth,         px, vec4(nonLinearDepth(planarDepth(gp)), 0.0, 0.0, 0.0));
         imageStore(gMotionVec,     px, vec4(mv, 0.0, 0.0));
         imageStore(gReactiveMask,  px, vec4(0.0));
         imageStore(gRrAlbedo,      px, vec4(alb * (1.0 - met), 1.0));
@@ -137,7 +141,7 @@ void main() {
     vec3 rayDirAtHit = rd;
 
     // Architectural Tempered Glass (transmission > 0.5)
-    if (materials[hit.matId].pbr_params.z > 0.5) {
+    if (materials[safeMatId(hit.matId)].pbr_params.z > 0.5) {
         float origT = hit.t;
         vec3 gp = ro + rd * origT;
         vec3 gn = hit.normal;
@@ -160,7 +164,7 @@ void main() {
             imageStore(gNormalRough,   px, vec4(gn, 0.02));
             imageStore(gWorldPosDepth, px, vec4(gp, origT));
             imageStore(gEmissiveCoat,  px, vec4(skyCol, glassWeight));
-            imageStore(gDepth,         px, vec4(nonLinearDepth(origT), 0.0, 0.0, 0.0));
+            imageStore(gDepth,         px, vec4(nonLinearDepth(planarDepth(gp)), 0.0, 0.0, 0.0));
             imageStore(gMotionVec,     px, vec4(computeUnjitteredMotionVec(gp), 0.0, 0.0));
             imageStore(gReactiveMask,  px, vec4(reactive, 0.0, 0.0, 0.0));
             imageStore(gRrAlbedo,      px, vec4(0.0));
@@ -182,7 +186,7 @@ void main() {
     if (hit.matId == -2) {
         evalInfiniteGround(p, n, hit.t, albedo, rough, metallic);
     } else {
-        GpuMaterial hitMat = materials[hit.matId];
+        GpuMaterial hitMat = materials[safeMatId(hit.matId)];
         albedo = hitMat.albedo_metallic.rgb;
         metallic = clamp(hitMat.albedo_metallic.w, 0.0, 1.0);
         rough = clamp(hitMat.pbr_params.x, 0.02, 0.98);
@@ -206,7 +210,7 @@ void main() {
     imageStore(gNormalRough,   px, vec4(n, rough));
     imageStore(gWorldPosDepth, px, vec4(p, hit.t));
     imageStore(gEmissiveCoat,  px, vec4(emissive, coatEnc));
-    imageStore(gDepth,         px, vec4(nonLinearDepth(hit.t), 0.0, 0.0, 0.0));
+    imageStore(gDepth,         px, vec4(nonLinearDepth(planarDepth(p)), 0.0, 0.0, 0.0));
     imageStore(gMotionVec,     px, vec4(mv, 0.0, 0.0));
     imageStore(gReactiveMask,  px, vec4(reactive, 0.0, 0.0, 0.0));
 
