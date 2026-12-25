@@ -343,7 +343,15 @@ struct GameConfig {
 static GameConfig loadGameConfig(const std::string& explicitScenePath) {
     GameConfig cfg;
 #ifdef RAYSEED_GAME_TITLE
-    cfg.windowTitle = RAYSEED_GAME_TITLE;
+    {
+        #define RAYSEED_STR_IMPL_(x) #x
+        #define RAYSEED_STR_(x) RAYSEED_STR_IMPL_(x)
+        std::string gt = RAYSEED_STR_(RAYSEED_GAME_TITLE);
+        #undef RAYSEED_STR_
+        #undef RAYSEED_STR_IMPL_
+        if (gt.size() >= 2 && gt.front() == '"' && gt.back() == '"') gt = gt.substr(1, gt.size() - 2);
+        if (!gt.empty()) cfg.windowTitle = gt;
+    }
 #endif
     std::vector<std::filesystem::path> candidates;
     if (!explicitScenePath.empty()) {
