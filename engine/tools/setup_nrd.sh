@@ -17,7 +17,7 @@ if ! command -v cmake >/dev/null 2>&1; then
 fi
 if ! command -v dxc >/dev/null 2>&1; then
     echo "[RaySeed NRD] ERROR: DirectX Shader Compiler (dxc) not found in PATH." >&2
-    echo "[RaySeed NRD] NRD requires dxc to compile embedded SPIR-V shaders (-DNRD_EMBEDS_SPIRV_SHADERS=ON)." >&2
+    echo "[RaySeed NRD] NRD requires dxc to compile embedded SPIR-V shaders (-DNRD_EMBEDS_SPIRV_SHADERS=ON -DNRD_SUPPORTS_QUAD_INTRINSICS=OFF)." >&2
     echo "[RaySeed NRD] Install Vulkan SDK (includes dxc) or DirectXShaderCompiler, then re-run this script." >&2
     exit 1
 fi
@@ -33,7 +33,7 @@ fi
 BUILD_DIR="$NRD_DIR/build"
 cmake -S "$NRD_DIR" -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE=Release \
-    -DNRD_EMBEDS_SPIRV_SHADERS=ON \
+    -DNRD_EMBEDS_SPIRV_SHADERS=ON -DNRD_SUPPORTS_QUAD_INTRINSICS=OFF \
     -DNRD_EMBEDS_DXIL_SHADERS=OFF \
     -DNRD_EMBEDS_DXBC_SHADERS=OFF \
     -DNRD_STATIC_LIBRARY=OFF

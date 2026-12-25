@@ -90,10 +90,13 @@ public:
     };
 
     struct PipelineEntry {
-        VkDescriptorSetLayout descLayout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout descLayoutCb = VK_NULL_HANDLE;
+        VkDescriptorSetLayout descLayoutRes = VK_NULL_HANDLE;
         VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
         VkPipeline pipeline = VK_NULL_HANDLE;
-        std::vector<VkDescriptorSetLayoutBinding> bindings;
+        bool separateSets = false;
+        uint32_t cbSpace = 0;
+        uint32_t resSpace = 0;
     };
 
     std::vector<PoolTex> permanentPool;
@@ -214,7 +217,7 @@ public:
         width = std::max(1u, w);
         height = std::max(1u, h);
 
-        const nrd::LibraryDesc& libDesc = nrd::GetLibraryDesc();
+        const nrd::LibraryDesc& libDesc = *nrd::GetLibraryDesc();
         std::cout << "[RaySeed NRD] NVIDIA NRD v" << int(libDesc.versionMajor) << "."
                   << int(libDesc.versionMinor) << "." << int(libDesc.versionBuild) << "\n";
 
@@ -230,7 +233,7 @@ public:
             return false;
         }
 
-        const nrd::InstanceDesc& desc = nrd::GetInstanceDesc(*instance);
+        const nrd::InstanceDesc& desc = *nrd::GetInstanceDesc(*instance);
 
         // 1. Samplers
         samplers.resize(desc.samplersNum, VK_NULL_HANDLE);
@@ -298,47 +301,66 @@ public:
             }
 
             PipelineEntry& pe = pipelines[p];
-            // Binding for constants (b0 -> binding = constantBufferRegisterIndex + constantBufferSpaceOffset)
+            pe.cbSpace = desc.constantBufferAndSamplersSpaceIndex;
+            pe.resSpace = desc.resourcesSpaceIndex;
+            pe.separateSets = (pe.cbSpace != pe.resSpace);
+
+            std::vector<VkDescriptorSetLayoutBinding> cbBindings;
+            std::vector<VkDescriptorSetLayoutBinding> resBindings;
+            auto& cbTarget = pe.separateSets ? cbBindings : resBindings;
+
             if (pd.hasConstantData) {
                 VkDescriptorSetLayoutBinding cb{};
-                cb.binding = desc.constantBufferRegisterIndex + desc.spirvBindingOffsets.constantBufferOffset;
+                cb.binding = desc.constantBufferRegisterIndex + libDesc.spirvBindingOffsets.constantBufferOffset;
                 cb.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
                 cb.descriptorCount = 1;
                 cb.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-                pe.bindings.push_back(cb);
+                cbTarget.push_back(cb);
             }
             for (uint32_t s = 0; s < desc.samplersNum; ++s) {
                 VkDescriptorSetLayoutBinding sb{};
-                sb.binding = desc.samplersBaseRegisterIndex + s + desc.spirvBindingOffsets.samplerOffset;
+                sb.binding = desc.samplersBaseRegisterIndex + s + libDesc.spirvBindingOffsets.samplerOffset;
                 sb.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
                 sb.descriptorCount = 1;
                 sb.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
                 sb.pImmutableSamplers = &samplers[s];
-                pe.bindings.push_back(sb);
+                cbTarget.push_back(sb);
             }
             for (uint32_t r = 0; r < pd.resourceRangesNum; ++r) {
                 const nrd::ResourceRangeDesc& rr = pd.resourceRanges[r];
                 bool isUav = (rr.descriptorType == nrd::DescriptorType::STORAGE_TEXTURE);
-                uint32_t baseOff = isUav ? desc.spirvBindingOffsets.storageTextureAndBufferOffset
-                                         : desc.spirvBindingOffsets.textureOffset;
+                uint32_t baseOff = isUav ? libDesc.spirvBindingOffsets.storageTextureAndBufferOffset
+                                         : libDesc.spirvBindingOffsets.textureOffset;
                 for (uint32_t d = 0; d < rr.descriptorsNum; ++d) {
                     VkDescriptorSetLayoutBinding tb{};
-                    tb.binding = rr.baseRegisterIndex + d + baseOff;
+                    tb.binding = desc.resourcesBaseRegisterIndex + d + baseOff;
                     tb.descriptorType = isUav ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
                     tb.descriptorCount = 1;
                     tb.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-                    pe.bindings.push_back(tb);
+                    resBindings.push_back(tb);
                 }
             }
 
-            VkDescriptorSetLayoutCreateInfo dlci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-            dlci.bindingCount = uint32_t(pe.bindings.size());
-            dlci.pBindings = pe.bindings.data();
-            if (vk->vkCreateDescriptorSetLayout(device, &dlci, nullptr, &pe.descLayout) != VK_SUCCESS) { shutdown(); return false; }
+            VkDescriptorSetLayoutCreateInfo dlRes{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            dlRes.bindingCount = uint32_t(resBindings.size());
+            dlRes.pBindings = resBindings.data();
+            if (vk->vkCreateDescriptorSetLayout(device, &dlRes, nullptr, &pe.descLayoutRes) != VK_SUCCESS) { shutdown(); return false; }
+
+            VkDescriptorSetLayout setLayouts[2] = { pe.descLayoutRes, VK_NULL_HANDLE };
+            uint32_t setCount = 1;
+            if (pe.separateSets) {
+                VkDescriptorSetLayoutCreateInfo dlCb{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+                dlCb.bindingCount = uint32_t(cbBindings.size());
+                dlCb.pBindings = cbBindings.data();
+                if (vk->vkCreateDescriptorSetLayout(device, &dlCb, nullptr, &pe.descLayoutCb) != VK_SUCCESS) { shutdown(); return false; }
+                setCount = 2;
+                setLayouts[pe.cbSpace & 1u] = pe.descLayoutCb;
+                setLayouts[pe.resSpace & 1u] = pe.descLayoutRes;
+            }
 
             VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-            plci.setLayoutCount = 1;
-            plci.pSetLayouts = &pe.descLayout;
+            plci.setLayoutCount = setCount;
+            plci.pSetLayouts = setLayouts;
             if (vk->vkCreatePipelineLayout(device, &plci, nullptr, &pe.pipeLayout) != VK_SUCCESS) { shutdown(); return false; }
 
             VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -366,7 +388,7 @@ public:
             { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  constMaxDispatches * 8 }
         };
         VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        dpci.maxSets = constMaxDispatches;
+        dpci.maxSets = constMaxDispatches * 2;
         dpci.poolSizeCount = 4;
         dpci.pPoolSizes = poolSizes;
         if (vk->vkCreateDescriptorPool(device, &dpci, nullptr, &descPool) != VK_SUCCESS) { shutdown(); return false; }
@@ -439,7 +461,8 @@ public:
             return false;
         }
 
-        const nrd::InstanceDesc& desc = nrd::GetInstanceDesc(*instance);
+        const nrd::LibraryDesc& libDesc = *nrd::GetLibraryDesc();
+        const nrd::InstanceDesc& desc = *nrd::GetInstanceDesc(*instance);
         vk->vkResetDescriptorPool(device, descPool, 0);
 
         auto resolveExternal = [&](nrd::ResourceType rt) -> NrdVkImageDesc {
@@ -460,12 +483,24 @@ public:
             const PipelineEntry& pe = pipelines[dd.pipelineIndex];
             const nrd::PipelineDesc& pd = desc.pipelines[dd.pipelineIndex];
 
-            VkDescriptorSet dset = VK_NULL_HANDLE;
-            VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-            dsai.descriptorPool = descPool;
-            dsai.descriptorSetCount = 1;
-            dsai.pSetLayouts = &pe.descLayout;
-            if (vk->vkAllocateDescriptorSets(device, &dsai, &dset) != VK_SUCCESS) return false;
+            VkDescriptorSet dsetRes = VK_NULL_HANDLE;
+            VkDescriptorSet dsetCb = VK_NULL_HANDLE;
+            {
+                VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+                dsai.descriptorPool = descPool;
+                dsai.descriptorSetCount = 1;
+                dsai.pSetLayouts = &pe.descLayoutRes;
+                if (vk->vkAllocateDescriptorSets(device, &dsai, &dsetRes) != VK_SUCCESS) return false;
+            }
+            if (pe.separateSets) {
+                VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+                dsai.descriptorPool = descPool;
+                dsai.descriptorSetCount = 1;
+                dsai.pSetLayouts = &pe.descLayoutCb;
+                if (vk->vkAllocateDescriptorSets(device, &dsai, &dsetCb) != VK_SUCCESS) return false;
+            } else {
+                dsetCb = dsetRes;
+            }
 
             std::vector<VkWriteDescriptorSet> writes;
             std::vector<VkDescriptorImageInfo> imgInfos;
@@ -477,8 +512,8 @@ public:
                 std::memcpy(static_cast<uint8_t*>(constMapped) + off, dd.constantBufferData, dd.constantBufferDataSize);
                 cbInfo = { constBuf, off, dd.constantBufferDataSize };
                 VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-                w.dstSet = dset;
-                w.dstBinding = desc.constantBufferRegisterIndex + desc.spirvBindingOffsets.constantBufferOffset;
+                w.dstSet = dsetCb;
+                w.dstBinding = desc.constantBufferRegisterIndex + libDesc.spirvBindingOffsets.constantBufferOffset;
                 w.descriptorCount = 1;
                 w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
                 w.pBufferInfo = &cbInfo;
@@ -490,8 +525,8 @@ public:
             for (uint32_t r = 0; r < pd.resourceRangesNum; ++r) {
                 const nrd::ResourceRangeDesc& rr = pd.resourceRanges[r];
                 bool isUav = (rr.descriptorType == nrd::DescriptorType::STORAGE_TEXTURE);
-                uint32_t baseOff = isUav ? desc.spirvBindingOffsets.storageTextureAndBufferOffset
-                                         : desc.spirvBindingOffsets.textureOffset;
+                uint32_t baseOff = isUav ? libDesc.spirvBindingOffsets.storageTextureAndBufferOffset
+                                         : libDesc.spirvBindingOffsets.textureOffset;
                 for (uint32_t d = 0; d < rr.descriptorsNum; ++d) {
                     const nrd::ResourceDesc& rd = dd.resources[resCursor++];
                     VkImageView view = VK_NULL_HANDLE;
@@ -525,8 +560,8 @@ public:
 
                     imgInfos.push_back({ VK_NULL_HANDLE, view, trackedLayout ? targetLayout : VK_IMAGE_LAYOUT_GENERAL });
                     VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-                    w.dstSet = dset;
-                    w.dstBinding = rr.baseRegisterIndex + d + baseOff;
+                    w.dstSet = dsetRes;
+                    w.dstBinding = desc.resourcesBaseRegisterIndex + d + baseOff;
                     w.descriptorCount = 1;
                     w.descriptorType = isUav ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
                     w.pImageInfo = &imgInfos.back();
@@ -547,7 +582,14 @@ public:
                                      uint32_t(barriers.size()), barriers.empty() ? nullptr : barriers.data());
 
             vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pe.pipeline);
-            vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pe.pipeLayout, 0, 1, &dset, 0, nullptr);
+            if (pe.separateSets) {
+                VkDescriptorSet bindSets[2] = {};
+                bindSets[pe.cbSpace & 1u] = dsetCb;
+                bindSets[pe.resSpace & 1u] = dsetRes;
+                vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pe.pipeLayout, 0, 2, bindSets, 0, nullptr);
+            } else {
+                vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pe.pipeLayout, 0, 1, &dsetRes, 0, nullptr);
+            }
             vk->vkCmdDispatch(cmd, dd.gridWidth, dd.gridHeight, 1);
         }
 
@@ -566,7 +608,8 @@ public:
             for (auto& pe : pipelines) {
                 if (pe.pipeline)   vk->vkDestroyPipeline(device, pe.pipeline, nullptr);
                 if (pe.pipeLayout) vk->vkDestroyPipelineLayout(device, pe.pipeLayout, nullptr);
-                if (pe.descLayout) vk->vkDestroyDescriptorSetLayout(device, pe.descLayout, nullptr);
+                if (pe.descLayoutCb)  vk->vkDestroyDescriptorSetLayout(device, pe.descLayoutCb, nullptr);
+                if (pe.descLayoutRes) vk->vkDestroyDescriptorSetLayout(device, pe.descLayoutRes, nullptr);
             }
             pipelines.clear();
             for (auto& t : permanentPool) destroyPoolTex(t);

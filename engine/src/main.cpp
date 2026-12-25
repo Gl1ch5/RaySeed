@@ -595,6 +595,8 @@ int main(int argc, char** argv) {
                 std::cout << "[RaySeed] Saved headless BMP (" << bmp.size() << " bytes) -> " << cli.outBmp << "\n";
             }
         }
+        if (renderer.device) renderer.vk.vkDeviceWaitIdle(renderer.device);
+        addonHost.shutdown();
         renderer.shutdown();
         return ok ? 0 : 1;
     }
@@ -901,6 +903,8 @@ int main(int argc, char** argv) {
 #ifndef RAYSEED_SHIPPING
     server.stop();
 #endif
+    if (renderer.device) renderer.vk.vkDeviceWaitIdle(renderer.device);
+    addonHost.shutdown();
     renderer.shutdown();
     return 0;
 }

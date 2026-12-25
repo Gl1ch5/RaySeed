@@ -18,7 +18,7 @@ if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
 }
 if (-not (Get-Command dxc -ErrorAction SilentlyContinue)) {
     Write-Host "[RaySeed NRD] ERROR: DirectX Shader Compiler (dxc.exe) not found in PATH." -ForegroundColor Red
-    Write-Host "[RaySeed NRD] NRD requires dxc to compile embedded SPIR-V shaders (-DNRD_EMBEDS_SPIRV_SHADERS=ON)."
+    Write-Host "[RaySeed NRD] NRD requires dxc to compile embedded SPIR-V shaders (-DNRD_EMBEDS_SPIRV_SHADERS=ON -DNRD_SUPPORTS_QUAD_INTRINSICS=OFF)."
     Write-Host "[RaySeed NRD] Install the Vulkan SDK (includes dxc.exe) or DirectXShaderCompiler and add it to PATH."
     exit 1
 }
@@ -37,7 +37,7 @@ $CmakeArgs = @(
     "-S", $NrdDir,
     "-B", $BuildDir,
     "-DCMAKE_BUILD_TYPE=Release",
-    "-DNRD_EMBEDS_SPIRV_SHADERS=ON",
+    "-DNRD_EMBEDS_SPIRV_SHADERS=ON -DNRD_SUPPORTS_QUAD_INTRINSICS=OFF",
     "-DNRD_EMBEDS_DXIL_SHADERS=OFF",
     "-DNRD_EMBEDS_DXBC_SHADERS=OFF"
 )
