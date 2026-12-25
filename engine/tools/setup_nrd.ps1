@@ -132,6 +132,7 @@ if (-not (Test-Path (Join-Path $NrdDir ".git"))) {
 }
 
 $BuildDir = Join-Path $NrdDir "build"
+$DxcPath = (Get-Command dxc).Source -replace '\\', '/'
 $CmakeArgs = @(
     "-S", $NrdDir,
     "-B", $BuildDir,
@@ -139,7 +140,8 @@ $CmakeArgs = @(
     "-DNRD_EMBEDS_SPIRV_SHADERS=ON",
     "-DNRD_SUPPORTS_QUAD_INTRINSICS=OFF",
     "-DNRD_EMBEDS_DXIL_SHADERS=OFF",
-    "-DNRD_EMBEDS_DXBC_SHADERS=OFF"
+    "-DNRD_EMBEDS_DXBC_SHADERS=OFF",
+    "-DSHADERMAKE_DXC_VK_PATH=$DxcPath"
 )
 if ($Generator) {
     $CmakeArgs += @("-G", $Generator)

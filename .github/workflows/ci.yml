@@ -171,26 +171,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          if (-not (Get-Command dxc -ErrorAction SilentlyContinue)) {
-            $kitDxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe" -ErrorAction SilentlyContinue |
-              Sort-Object FullName -Descending | Select-Object -First 1
-            if ($kitDxc) {
-              $dxcDir = Split-Path -Parent $kitDxc.FullName
-              Write-Host "Using Windows SDK dxc: $($kitDxc.FullName)"
-              Add-Content -Path $env:GITHUB_PATH -Value $dxcDir
-              $env:PATH = "$dxcDir;$env:PATH"
-            } else {
-              Write-Host "Downloading DirectXShaderCompiler (dxc) for Windows..."
-              $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/microsoft/DirectXShaderCompiler/releases/latest"
-              $asset = $rel.assets | Where-Object { $_.name -match "dxc_.*\.zip$" } | Select-Object -First 1
-              Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "$env:TEMP\dxc.zip" -UseBasicParsing
-              Expand-Archive -Path "$env:TEMP\dxc.zip" -DestinationPath "$env:TEMP\dxc" -Force
-              $dxcExe = Get-ChildItem "$env:TEMP\dxc" -Recurse -Filter "dxc.exe" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
-              $dxcDir = Split-Path -Parent $dxcExe.FullName
-              Add-Content -Path $env:GITHUB_PATH -Value $dxcDir
-              $env:PATH = "$dxcDir;$env:PATH"
-            }
-          }
+          Write-Host "Downloading SPIR-V-enabled DirectXShaderCompiler (dxc) for Windows..."
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/microsoft/DirectXShaderCompiler/releases/latest"
+          $asset = $rel.assets | Where-Object { $_.name -match "dxc_.*\.zip$" } | Select-Object -First 1
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "$env:TEMP\dxc.zip" -UseBasicParsing
+          Expand-Archive -Path "$env:TEMP\dxc.zip" -DestinationPath "$env:TEMP\dxc" -Force
+          $dxcExe = Get-ChildItem "$env:TEMP\dxc" -Recurse -Filter "dxc.exe" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+          $dxcDir = Split-Path -Parent $dxcExe.FullName
+          Add-Content -Path $env:GITHUB_PATH -Value $dxcDir
+          $env:PATH = "$dxcDir;$env:PATH"
           dxc --version
           & engine\tools\setup_nrd.ps1 -FromSource -PackageZip "engine\external\nrd-prebuilt\NRD-4.18.1-win64.zip"
           if (-not (Test-Path "engine\external\nrd-prebuilt\NRD-4.18.1-win64.zip")) {
