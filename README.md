@@ -31,7 +31,7 @@ Clone https://github.com/Gl1ch5/RaySeed.git into a new folder called RaySeed (if
 
 ### What's Inside
 - **Clean separation:**
-  - `engine/bin/` is git-ignored to keep the repository lightweight (run `Build.bat` to compile `RaySeed.exe`; optional NVIDIA Streamline/DLSS-RR DLLs drop into `engine/bin/`, otherwise the engine cleanly uses the built-in SVGF denoiser).
+  - `engine/bin/` bundles all NVIDIA Streamline & DLSS-RR runtime DLLs right inside the repo so hardware ray reconstruction works out of the box (`RaySeed.exe` itself is git-ignored and compiled by `Build.bat`).
   - `project/` — your game workspace! Starts cleanly with:
     - `project/noclip_starter/` — strictly **1 clean UE5-style prototype platform** + free noclip fly camera in an HDR sky.
     - `project/prototype_showcase/` — UE5.2-inspired test arena showing all 6 prototype PBR colorways.
@@ -82,7 +82,7 @@ Build.bat
 
 ### Что внутри
 - **Аккуратное разделение:**
-  - `engine/bin/` — скомпилированный `RaySeed.exe` (в `.gitignore`, собирается через `Build.bat`; опциональные DLL NVIDIA Streamline/DLSS-RR кладутся рядом в `engine/bin/`, без них автоматически работает встроенный SVGF-денойзер).
+  - `engine/bin/` — все runtime-DLL NVIDIA Streamline и DLSS-RR уже вшиты в репозиторий и работают «из коробки» (сам `RaySeed.exe` в `.gitignore` и собирается через `Build.bat`).
   - `project/` — папка твоего игрового проекта! Сразу лежат:
     - `project/noclip_starter/` — **одна чистая платформа** в стиле UE5 + свободная noclip-камера в HDR-небе.
     - `project/prototype_showcase/` — тестовая арена в духе UE 5.2 со всеми 6 цветами прототип-материалов.

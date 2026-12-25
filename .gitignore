@@ -1,6 +1,7 @@
-# Build intermediates, binaries & caches (keep repo lightweight; Build.bat regenerates/fetches them)
+# Build intermediates, binaries & caches (keep DLLs bundled so DLSS-RR works out of the box)
 engine/build/
-engine/bin/
+engine/bin/*
+!engine/bin/*.dll
 engine/tools/zig/
 engine/tools/glslang.exe
 engine/tools/_download_tmp/
