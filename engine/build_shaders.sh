@@ -30,9 +30,27 @@ else
 fi
 
 NRD_FLAGS=()
-if [ -f "$SCRIPT_DIR/external/nrd/Shaders/Include/NRD.hlsli" ]; then
-    NRD_FLAGS+=("-DRAYSEED_USE_NRD_HLSLI" "-Iexternal/nrd/Shaders/Include")
-    echo "[RaySeed] NRD.hlsli detected — compiling shaders with NRD_GLSL packing."
+NRD_HLSLI_DIR=""
+if [ -f "$SCRIPT_DIR/external/nrd/Shaders/NRD.hlsli" ]; then
+    NRD_HLSLI_DIR="external/nrd/Shaders"
+elif [ -f "$SCRIPT_DIR/external/nrd/Shaders/Include/NRD.hlsli" ]; then
+    NRD_HLSLI_DIR="external/nrd/Shaders/Include"
+fi
+NRD_CFG_DIR=""
+for cand in     "external/nrd/Shaders"     "external/nrd/build/Shaders"     "external/nrd/build"     "external/nrd/Shaders/Include"; do
+    if [ -f "$SCRIPT_DIR/$cand/NRDConfig.hlsli" ]; then
+        NRD_CFG_DIR="$cand"
+        break
+    fi
+done
+if [ -n "$NRD_HLSLI_DIR" ] && [ -n "$NRD_CFG_DIR" ]; then
+    NRD_FLAGS+=("-DRAYSEED_USE_NRD_HLSLI" "-I$NRD_HLSLI_DIR")
+    if [ "$NRD_CFG_DIR" != "$NRD_HLSLI_DIR" ]; then
+        NRD_FLAGS+=("-I$NRD_CFG_DIR")
+    fi
+    echo "[RaySeed] NRD_GLSL: ENABLED (NRD.hlsli=$NRD_HLSLI_DIR, NRDConfig.hlsli=$NRD_CFG_DIR)"
+else
+    echo "[RaySeed] NRD_GLSL: DISABLED (using built-in GLSL fallback; build NRD SDK to enable official NRD.hlsli)"
 fi
 
 mkdir -p "$SCRIPT_DIR/shaders/rt"

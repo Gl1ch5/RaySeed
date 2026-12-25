@@ -100,8 +100,15 @@ public:
     std::atomic<float> gpuMsGBuffer{0.0f}, gpuMsPathTrace{0.0f}, gpuMsReconstruct{0.0f};
     std::atomic<float> gpuMsAutoExp{0.0f}, gpuMsPost{0.0f}, gpuMsTotal{0.0f};
     std::atomic<uint32_t> renderW{1280}, renderH{720}, displayW{1280}, displayH{720};
-    std::atomic<int> dlssMode{1}, reflexMode{2}, reconstructMode{int(ReconstructMode::Svgf)}, rrPreset{0}, ptSpp{1}, ptBounces{2};
+    std::atomic<int> dlssMode{1}, reflexMode{2}, reconstructMode{int(ReconstructMode::Svgf)}, effectiveReconstructMode{int(ReconstructMode::Svgf)}, fallbackReasonCode{0}, rrPreset{0}, ptSpp{1}, ptBounces{2};
+    std::atomic<bool> paused{false};
     std::atomic<bool> reflexSupported{false}, dlssRRSupported{false}, nrdSupported{false}, fsrSupported{false}, hwRtSupported{false};
+
+    static const char* fallbackReasonFromCode(int code) {
+        if (code == 1) return "nrd_unavailable";
+        if (code == 2) return "dlss_rr_unavailable";
+        return "";
+    }
 
     std::atomic<bool> reloadShadersRequested{false};
     std::atomic<int> requestedDlssMode{-1};
@@ -381,7 +388,7 @@ private:
                 } else {
                     e.toneMapMode = std::clamp(cmd["toneMapMode"].asInt(e.toneMapMode), 0, 3);
                 }
-                self->scene->lutDirty = true;
+                self->scene->colorGradingDirty = true;
             }
             if (cmd.has("skyMode")) {
                 if (cmd["skyMode"].type == Json::Type::String) {
@@ -396,13 +403,20 @@ private:
             if (cmd.has("sunAzimuth"))   { e.sunAzimuth   = cmd["sunAzimuth"].asFloat(e.sunAzimuth); sunAnglesChanged = true; }
             if (sunAnglesChanged && !cmd.has("sunDir")) e.updateSunDirFromAngles();
             if (cmd.has("turbidity")) e.turbidity = std::clamp(cmd["turbidity"].asFloat(e.turbidity), 1.0f, 10.0f);
-            if (cmd.has("lutName")) { e.lutName = cmd["lutName"].asStr("None"); self->scene->lutDirty = true; }
-            if (cmd.has("lutIntensity")) { e.lutIntensity = std::clamp(cmd["lutIntensity"].asFloat(e.lutIntensity), 0.0f, 1.0f); self->scene->lutDirty = true; }
+            if (cmd.has("lutName")) {
+                std::string nl = cmd["lutName"].asStr("None");
+                if (nl != e.lutName) { e.lutName = nl; self->scene->lutDirty = true; }
+            }
+            if (cmd.has("lutIntensity")) {
+                e.lutIntensity = std::clamp(cmd["lutIntensity"].asFloat(e.lutIntensity), 0.0f, 1.0f);
+                self->scene->colorGradingDirty = true;
+            }
             self->scene->resetHistory = true;
             return ok.dump();
         }
         if (act == "step") {
             std::lock_guard<std::mutex> stepLk(self->stepReqMtx);
+            self->paused.store(true);
             float dt = std::clamp(cmd["dt"].asFloat(0.016f), 0.0001f, 0.25f);
             int frames = std::clamp(cmd["frames"].asInt(1), 1, 600);
             uint64_t reqId = self->stepRequestId.fetch_add(1) + 1;
@@ -455,7 +469,14 @@ private:
                 err["error"] = Json("Scene exceeds MAX_OBJECTS (" + std::to_string(MAX_OBJECTS) + ")");
                 return err.dump();
             }
-            ObjectDef o = self->scene->parseObjectJson(cmd);
+            ObjectDef o;
+            std::string oerr;
+            if (!self->scene->tryParseObjectJson(cmd, o, &oerr)) {
+                Json err = Json::object();
+                err["ok"] = Json(false);
+                err["error"] = Json(oerr.empty() ? "Invalid object specification" : oerr);
+                return err.dump();
+            }
             if (o.name.empty()) o.name = "obj_" + std::to_string(self->scene->objects.size());
             self->scene->objects.push_back(o);
             self->scene->geometryDirty = true; self->scene->dirty = true; self->scene->resetHistory = true;
@@ -472,7 +493,7 @@ private:
         }
         if (self->addonHost) {
             std::string addonResp;
-            if (self->addonHost->dispatchHttpCommand(act, body, addonResp)) {
+            if (self->addonHost->enqueueHttpCommand(act, body, addonResp)) {
                 return addonResp;
             }
         }
@@ -531,8 +552,13 @@ private:
             st["nrdSupported"] = Json(nrdSupported.load());
             st["fsrSupported"] = Json(fsrSupported.load());
             ReconstructMode curRm = ReconstructMode(reconstructMode.load());
+            ReconstructMode effRm = ReconstructMode(effectiveReconstructMode.load());
             st["reconstructMode"] = Json(int(curRm));
             st["reconstructModeName"] = Json(reconstructModeId(curRm));
+            st["requestedReconstructMode"] = Json(reconstructModeId(curRm));
+            st["effectiveReconstructMode"] = Json(reconstructModeId(effRm));
+            st["fallbackReason"] = Json(fallbackReasonFromCode(fallbackReasonCode.load()));
+            st["paused"] = Json(paused.load());
             st["ptSpp"] = Json(ptSpp.load());
             st["ptBounces"] = Json(ptBounces.load());
             Json timings = Json::object();

@@ -570,7 +570,7 @@ public:
             inst.transform.matrix[1][0] = r10 * sc.x; inst.transform.matrix[1][1] = r11 * sc.y; inst.transform.matrix[1][2] = r12 * sc.z; inst.transform.matrix[1][3] = pos.y;
             inst.transform.matrix[2][0] = r20 * sc.x; inst.transform.matrix[2][1] = r21 * sc.y; inst.transform.matrix[2][2] = r22 * sc.z; inst.transform.matrix[2][3] = pos.z;
             if (pType == 3) {
-                int mSlot = int(o.size_param.w + 0.5f);
+                int mSlot = (o.size_param.w < 0.0f) ? -1 : int(o.size_param.w + 0.5f);
                 if (mSlot < 0 || mSlot >= MAX_VEH_SLOTS || !vehSlots[mSlot].active) continue;
                 inst.instanceCustomIndex = VEH_FLAG_BIT | (i & 0x007FFFFFu);
                 inst.accelerationStructureReference = vehSlots[mSlot].blasAddr;

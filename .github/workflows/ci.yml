@@ -45,8 +45,18 @@ jobs:
           env["RAYSEED_NO_TELEMETRY"] = "1"
           env["RAYSEED_PORT"] = "17777"
           env["ASAN_OPTIONS"] = "detect_leaks=0"
+          def post_cmd(payload):
+              req = urllib.request.Request(
+                  "http://127.0.0.1:17777/api/command",
+                  data=json.dumps(payload).encode(),
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              with urllib.request.urlopen(req, timeout=10) as r:
+                  return json.loads(r.read().decode())
+
           proc = subprocess.Popen(
-              ["./engine/bin/RaySeed", "--headless", "--sw", "--width", "160", "--height", "90", "--frames", "0",
+              ["./engine/bin/RaySeed", "--headless", "--sw", "--paused", "--width", "160", "--height", "90", "--frames", "0",
                "--scene", "project/noclip_starter/scene.json"],
               env=env
           )
@@ -61,14 +71,20 @@ jobs:
                   except Exception:
                       pass
               assert state is not None, "AgentServer did not start"
-              req = urllib.request.Request(
-                  "http://127.0.0.1:17777/api/command",
-                  data=json.dumps({"action": "setReconstructMode", "mode": "nrd_reblur"}).encode(),
-                  headers={"Content-Type": "application/json"},
-                  method="POST",
-              )
-              with urllib.request.urlopen(req, timeout=5) as r:
-                  assert json.loads(r.read().decode()).get("ok") is True
+              assert state.get("paused") is True, f"Expected paused=True, got {state}"
+              # Request NRD without SDK -> must report honest fallback
+              assert post_cmd({"action": "setReconstructMode", "mode": "nrd_reblur"}).get("ok") is True
+              assert post_cmd({"action": "step", "dt": 0.016, "frames": 1}).get("ok") is True
+              with urllib.request.urlopen("http://127.0.0.1:17777/api/state", timeout=2) as r:
+                  st2 = json.loads(r.read().decode())
+              assert st2.get("requestedReconstructMode") == "nrd_reblur", st2
+              assert st2.get("effectiveReconstructMode") == "svgf", st2
+              assert st2.get("fallbackReason") == "nrd_unavailable", st2
+              # Queued main-thread addon HTTP command
+              assert post_cmd({"action": "setVignette", "strength": 0.35}).get("ok") is True
+              # Bad .glb spawn must be rejected cleanly
+              bad_spawn = post_cmd({"action": "spawn", "name": "bad_glb", "mesh": "nonexistent_mesh_404.glb"})
+              assert bad_spawn.get("ok") is False, bad_spawn
               with urllib.request.urlopen("http://127.0.0.1:17777/api/screenshot", timeout=10) as r:
                   bmp = r.read()
               assert bmp[:2] == b"BM" and len(bmp) > 54
@@ -113,15 +129,18 @@ jobs:
 
       - name: Compile shaders with NRD.hlsli & build RaySeed --nrd
         run: |
-          ./engine/build_shaders.sh
+          ./engine/build_shaders.sh | tee /tmp/build_shaders.log
+          grep -q "NRD_GLSL: ENABLED" /tmp/build_shaders.log
           ./build.sh --nrd --release
 
       - name: Render with NRD REBLUR & RELAX on Lavapipe
         run: |
           ./engine/bin/RaySeed --headless --sw --width 320 --height 180 --frames 2 \
-            --reconstruct nrd_reblur --scene project/noclip_starter/scene.json --out /tmp/nrd_reblur.bmp
+            --reconstruct nrd_reblur --scene project/noclip_starter/scene.json --out /tmp/nrd_reblur.bmp | tee /tmp/nrd_reblur.log
+          grep -q "effectiveReconstruct=nrd_reblur" /tmp/nrd_reblur.log
           ./engine/bin/RaySeed --headless --sw --width 320 --height 180 --frames 2 \
-            --reconstruct nrd_relax --scene project/noclip_starter/scene.json --out /tmp/nrd_relax.bmp
+            --reconstruct nrd_relax --scene project/noclip_starter/scene.json --out /tmp/nrd_relax.bmp | tee /tmp/nrd_relax.log
+          grep -q "effectiveReconstruct=nrd_relax" /tmp/nrd_relax.log
           python3 - << 'EOF'
           from pathlib import Path
           for name in ["/tmp/nrd_reblur.bmp", "/tmp/nrd_relax.bmp"]:
@@ -150,7 +169,11 @@ jobs:
         run: |
           set RAYSEED_NO_TELEMETRY=1
           call Export.bat project\noclip_starter dist\CI_Test
-          if not exist dist\CI_Test\RaySeed.exe if not exist dist\CI_Test\noclip_starter.exe dir dist\CI_Test
+          if not exist dist\CI_Test\NoclipStarter.exe (
+            echo [CI] ERROR: Expected dist\CI_Test\NoclipStarter.exe not found!
+            dir dist\CI_Test
+            exit /b 1
+          )
 
       - name: Upload Windows Dev Artifact
         uses: actions/upload-artifact@v4

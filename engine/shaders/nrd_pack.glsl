@@ -18,7 +18,7 @@
       if (useRelax) {
           return RELAX_FrontEnd_PackRadianceAndHitDist(radiance, hitT, true);
       }
-      float normHit = REBLUR_FrontEnd_GetNormHitDist(hitT, viewZ, vec4(3.0, 0.1, 20.0, -25.0), roughness);
+      float normHit = REBLUR_FrontEnd_GetNormHitDist(hitT, viewZ, vec3(3.0, 0.1, 20.0), roughness);
       return REBLUR_FrontEnd_PackRadianceAndNormHitDist(radiance, normHit, true);
   }
 

@@ -738,6 +738,26 @@ public:
         std::cout << "[RaySeed] Reconstruct switched to: " << reconstructModeName(reconstructMode) << fb << "\n";
     }
 
+    ReconstructMode effectiveReconstructMode() const {
+        if (reconstructMode == ReconstructMode::DlssRR && !sl.isDlssRRActive()) {
+            return ReconstructMode::Svgf;
+        }
+        if ((reconstructMode == ReconstructMode::NrdReblur || reconstructMode == ReconstructMode::NrdRelax) && !nrd.isAvailable()) {
+            return ReconstructMode::Svgf;
+        }
+        return reconstructMode;
+    }
+
+    const char* reconstructFallbackReason() const {
+        if (reconstructMode == ReconstructMode::DlssRR && !sl.isDlssRRActive()) {
+            return "dlss_rr_unavailable";
+        }
+        if ((reconstructMode == ReconstructMode::NrdReblur || reconstructMode == ReconstructMode::NrdRelax) && !nrd.isAvailable()) {
+            return "nrd_unavailable";
+        }
+        return "";
+    }
+
     void setRrPreset(RrPreset preset) {
         if (rrPreset == preset) return;
         rrPreset = preset;
@@ -1802,6 +1822,8 @@ public:
         bool needLut = false;
         std::string hdriToLoad;
         std::string lutToLoad;
+        bool needColorGrading = false;
+        bool needMotionOnly = false;
         float lutIntToSet = colorGrading.lutIntensity;
         int tmToSet = int(colorGrading.toneMapMode);
         outReset = false;
@@ -1810,12 +1832,17 @@ public:
             needGeomUpload = scene.geometryDirty || scene.dirty || !hasUploadedGeometryOnce;
             needLightsOnly = scene.lightsDirty;
             needMeshes = scene.meshesDirty;
+            needMotionOnly = (!needGeomUpload && scene.hasActiveMotion);
             if (scene.lutDirty) {
                 needLut = true;
                 lutToLoad = scene.env.lutName;
+                scene.lutDirty = false;
+            }
+            if (scene.colorGradingDirty || needLut) {
+                needColorGrading = true;
                 lutIntToSet = scene.env.lutIntensity;
                 tmToSet = scene.env.toneMapMode;
-                scene.lutDirty = false;
+                scene.colorGradingDirty = false;
             }
             if (scene.hdriDirty || scene.env.hdriPath != loadedHdriPath) {
                 needHdri = true;
@@ -1841,6 +1868,8 @@ public:
         if (needLut) {
             int lidx = findLutIndexByName(lutToLoad);
             loadLut3D(lidx);
+        }
+        if (needColorGrading) {
             colorGrading.lutIntensity = lutIntToSet;
             if (tmToSet >= 0 && tmToSet <= 3) colorGrading.toneMapMode = static_cast<ToneMapMode>(tmToSet);
         }
@@ -1871,6 +1900,12 @@ public:
             lastObjCount = uint32_t(oc);
             lastLightCount = uint32_t(lc);
             hasUploadedGeometryOnce = true;
+        } else if (needMotionOnly) {
+            std::vector<Mat4> objMotions;
+            if (scene.packObjMotionsOnly(objMotions) && !objMotions.empty()) {
+                size_t omc = std::min(objMotions.size(), MAX_OBJECTS);
+                std::memcpy(objMotionBuf.mapped, objMotions.data(), omc * sizeof(Mat4));
+            }
         }
         if (needLightsOnly && !needGeomUpload) {
             scene.packGpuLights(lts);
@@ -2286,7 +2321,7 @@ public:
         // Pass 6: Mini-ReShade Tone Mapping + 3D LUT + Direct Vulkan PS1-Era HUD Overlay
         vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipePost);
         vk.vkCmdDispatch(cmdBuf, dgx, dgy, 1);
-        runAddonStage(RS_STAGE_POST_TONEMAP);
+        if (curDebugMode == 0) runAddonStage(RS_STAGE_POST_TONEMAP);
         runAddonStage(RS_STAGE_PRE_IMGUI);
         writeTs(5);
 

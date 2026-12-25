@@ -1,9 +1,13 @@
 #pragma once
 #include "../include/rayseed_api.h"
 #include "scene.hpp"
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -99,6 +103,67 @@ public:
         }
     }
 
+    struct PendingHttpCmd {
+        std::string cmd;
+        std::string argsJson;
+        std::string resp;
+        bool handled = false;
+        bool done = false;
+        std::mutex mtx;
+        std::condition_variable cv;
+    };
+
+    std::mutex httpQueueMtx;
+    std::deque<std::shared_ptr<PendingHttpCmd>> httpQueue;
+
+    bool hasHttpCommand(const std::string& cmd) const {
+        for (const auto& h : httpCmds) {
+            if (h.name == cmd && h.fn) return true;
+        }
+        return false;
+    }
+
+    // Thread-safe entry point called by AgentServer HTTP worker threads.
+    // Queues the command for execution on the main thread before on_update/render.
+    bool enqueueHttpCommand(const std::string& cmd, const std::string& argsJson, std::string& outResp, int timeoutMs = 5000) {
+        if (!hasHttpCommand(cmd)) return false;
+        auto req = std::make_shared<PendingHttpCmd>();
+        req->cmd = cmd;
+        req->argsJson = argsJson;
+        {
+            std::lock_guard<std::mutex> qlk(httpQueueMtx);
+            httpQueue.push_back(req);
+        }
+        std::unique_lock<std::mutex> rlk(req->mtx);
+        bool finished = req->cv.wait_for(rlk, std::chrono::milliseconds(timeoutMs), [&]() { return req->done; });
+        if (!finished) {
+            outResp = "{\"ok\":false,\"error\":\"addon command timeout\"}";
+            return true;
+        }
+        outResp = req->resp;
+        return req->handled;
+    }
+
+    // Must be called on the main thread before on_update() and rendering.
+    void drainHttpCommands() {
+        std::deque<std::shared_ptr<PendingHttpCmd>> batch;
+        {
+            std::lock_guard<std::mutex> qlk(httpQueueMtx);
+            batch.swap(httpQueue);
+        }
+        for (auto& req : batch) {
+            std::string resp;
+            bool handled = dispatchHttpCommand(req->cmd, req->argsJson, resp);
+            {
+                std::lock_guard<std::mutex> rlk(req->mtx);
+                req->handled = handled;
+                req->resp = std::move(resp);
+                req->done = true;
+            }
+            req->cv.notify_one();
+        }
+    }
+
     bool dispatchHttpCommand(const std::string& cmd, const std::string& argsJson, std::string& outResp) {
         for (const auto& h : httpCmds) {
             if (h.name == cmd && h.fn) {
@@ -135,7 +200,9 @@ private:
             Json j = Json::parse(json_str);
             std::lock_guard<std::mutex> lk(self->scene->mtx);
             if (self->scene->objects.size() >= MAX_OBJECTS) return 0;
-            ObjectDef o = self->scene->parseObjectJson(j);
+            ObjectDef o;
+            std::string oerr;
+            if (!self->scene->tryParseObjectJson(j, o, &oerr)) return 0;
             uint32_t id = o.id;
             self->scene->objects.push_back(std::move(o));
             self->scene->dirty = true;

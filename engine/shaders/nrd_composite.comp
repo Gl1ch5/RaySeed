@@ -48,8 +48,15 @@ void main() {
     vec3 diffFactor, specFactor;
     rsNrdMaterialFactors(N, V, albedo, metallic, rough, diffFactor, specFactor);
 
-    // Direct emissive is added back untouched so glowing panels stay razor-sharp
-    vec3 hdr = diffFactor * diffRad + specFactor * specRad + emissive;
+    // Match pathtrace.comp clearcoat attenuation on direct emissive
+    float emAtten = 1.0;
+    if (emCoat.a > 1.5) {
+        float coatStr = clamp(emCoat.a - 2.0, 0.0, 1.0);
+        float NdotV = clamp(dot(N, V), 0.0, 1.0);
+        float coatF = (0.04 + 0.96 * pow(1.0 - NdotV, 5.0)) * coatStr;
+        emAtten = 1.0 - coatF * 0.5;
+    }
+    vec3 hdr = diffFactor * diffRad + specFactor * specRad + emissive * emAtten;
 
     float hazeD = ubo.worldParams.w;
     if (hazeD > 0.0 && linearDist > 40.0) {

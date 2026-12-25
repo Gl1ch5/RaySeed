@@ -40,6 +40,8 @@ cat > "$TMP_DIR/unit_tests.cpp" << 'EOF'
 #include "scene.hpp"
 #include <cassert>
 #include <cmath>
+#include <cstring>
+#include <fstream>
 #include <iostream>
 #include <vector>
 
@@ -92,6 +94,126 @@ int main() {
     objs.clear(); mats.clear(); lts.clear(); bvh.clear();
     sc2.packGpuBuffers(objs, mats, lts, bvh, cam, env);
     assert(!objs.empty() && !bvh.empty());
+
+    // Audit regression tests:
+    // (a) Invalid .glb spawn must be rejected before incrementing nextObjectId or objects.size()
+    {
+        size_t beforeCount = sc.objects.size();
+        uint32_t beforeNextId = sc.nextObjectId;
+        Json badSpawn = Json::parse(R"({"name":"broken_glb","mesh":"/tmp/rayseed_does_not_exist_404.glb"})");
+        ObjectDef badObj;
+        std::string badErr;
+        bool okSpawn = sc.tryParseObjectJson(badSpawn, badObj, &badErr);
+        assert(!okSpawn && !badErr.empty());
+        assert(sc.objects.size() == beforeCount);
+        assert(sc.nextObjectId == beforeNextId);
+    }
+
+    // (b) 2-scene glTF: loader must load ONLY active scene (scene 1), ignoring scene 0
+    // (c) Non-uniform scale (2, 1, 1): transformed normal must remain orthogonal to transformed tangent (|dot(N,T)| < 0.001)
+    {
+        const std::string binPath = "/tmp/rayseed_audit_test.bin";
+        const std::string gltfPath = "/tmp/rayseed_audit_test.gltf";
+        // Single triangle on diagonal plane x + y = 0 -> local tangent T=(1,-1,0), local normal N=(1/sqrt2, 1/sqrt2, 0)
+        float invSqrt2 = 0.70710678f;
+        float verts[9] = {
+            0.0f, 0.0f, 0.0f,
+            1.0f, -1.0f, 0.0f,
+            0.0f, 0.0f, 1.0f
+        };
+        float norms[9] = {
+            invSqrt2, invSqrt2, 0.0f,
+            invSqrt2, invSqrt2, 0.0f,
+            invSqrt2, invSqrt2, 0.0f
+        };
+        std::ofstream bf(binPath, std::ios::binary);
+        bf.write(reinterpret_cast<const char*>(verts), sizeof(verts));
+        bf.write(reinterpret_cast<const char*>(norms), sizeof(norms));
+        bf.close();
+
+        std::ofstream gf(gltfPath);
+        gf << R"({
+          "asset": {"version": "2.0"},
+          "scene": 1,
+          "scenes": [
+            {"nodes": [0]},
+            {"nodes": [1]}
+          ],
+          "nodes": [
+            {"mesh": 0, "translation": [100, 0, 0]},
+            {"mesh": 0, "scale": [2, 1, 1]}
+          ],
+          "meshes": [
+            {"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}}]}
+          ],
+          "buffers": [{"uri": "rayseed_audit_test.bin", "byteLength": 72}],
+          "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 36, "byteLength": 36}
+          ],
+          "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, -1, 0], "max": [1, 0, 1]},
+            {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"}
+          ]
+        })";
+        gf.close();
+
+        GltfMeshData gd;
+        std::string gerr;
+        bool glOk = loadGltfMeshFile(gltfPath, gd, &gerr);
+        assert(glOk && gerr.empty());
+        // Active scene 1 has exactly 1 triangle (3 verts), NOT 2 triangles from both scenes
+        assert(gd.positions.size() == 3 && gd.indices.size() == 3);
+        Vec3 p0(gd.positions[0].x, gd.positions[0].y, gd.positions[0].z);
+        Vec3 p1(gd.positions[1].x, gd.positions[1].y, gd.positions[1].z);
+        Vec3 n0(gd.normals[0].x, gd.normals[0].y, gd.normals[0].z);
+        // Must not be at x=100 (scene 0)
+        assert(std::fabs(p0.x) < 1e-4f);
+        // Transformed tangent T = p1 - p0 = (2, -1, 0); transformed normal must be orthogonal to T
+        Vec3 t = normalize(p1 - p0);
+        assert(std::fabs(dot(n0, t)) < 0.001f);
+        assert(std::fabs(length(n0) - 1.0f) < 1e-4f);
+        std::remove(binPath.c_str());
+        std::remove(gltfPath.c_str());
+    }
+
+    // (d) 3rd-frame motion vector reset (A -> B -> B): after stopping, packObjMotionsOnly resets prevFromCurr to identity
+    {
+        Scene msc;
+        ObjectDef box;
+        box.id = msc.nextObjectId++;
+        box.name = "mover";
+        box.type = "box";
+        box.position = {0.0f, 0.0f, 0.0f};
+        box.prevPosition = {0.0f, 0.0f, 0.0f};
+        box.hasPrevTransform = true;
+        msc.objects.push_back(box);
+
+        std::vector<GpuObject> mobjs;
+        std::vector<GpuMaterial> mmats;
+        std::vector<GpuLight> mlts;
+        std::vector<GpuBvhNode> mbvh;
+        std::vector<Mat4> motions;
+        CameraDef mcam{};
+        EnvironmentDef menv{};
+
+        // Frame 1 (at A): static -> identity
+        msc.packGpuBuffers(mobjs, mmats, mlts, mbvh, mcam, menv, &motions);
+        assert(motions.size() == 1 && !msc.hasActiveMotion);
+
+        // Frame 2 (moves A -> B): non-identity motion, hasActiveMotion = true
+        msc.objects[0].position = {3.0f, 0.0f, 0.0f};
+        msc.packGpuBuffers(mobjs, mmats, mlts, mbvh, mcam, menv, &motions);
+        assert(motions.size() == 1 && msc.hasActiveMotion);
+        assert(std::fabs(motions[0].m[12] - (-3.0f)) < 1e-4f);
+
+        // Frame 3 (stays at B, no BVH rebuild): packObjMotionsOnly resets motion to identity & clears hasActiveMotion
+        std::vector<Mat4> motionsReset;
+        bool updated = msc.packObjMotionsOnly(motionsReset);
+        assert(updated && motionsReset.size() == 1 && !msc.hasActiveMotion);
+        assert(std::fabs(motionsReset[0].m[12]) < 1e-5f);
+        assert(std::fabs(motionsReset[0].m[0] - 1.0f) < 1e-5f);
+    }
 
     std::cout << "  OK: All C++ unit tests passed (objects=" << objs.size()
               << ", bvh_nodes=" << bvh.size() << ").\n";

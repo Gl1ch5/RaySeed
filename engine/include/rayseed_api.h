@@ -67,6 +67,7 @@ typedef struct RaySeedAPI {
     /* Lifecycle, UI, HTTP & Render Pass hooks */
     void        (*on_update)(RaySeedUpdateFn fn, void* ud);
     void        (*on_imgui)(RaySeedImguiFn fn, void* ud);
+    /* HTTP command handler; queued by AgentServer and always invoked on the main thread before on_update/render */
     void        (*on_http_command)(const char* cmd_name, RaySeedHttpCmdFn fn, void* ud);
     void        (*register_pass)(RaySeedRenderStage stage, RaySeedPassFn fn, void* ud);
 

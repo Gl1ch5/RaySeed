@@ -76,10 +76,21 @@ LDFLAGS=(-ldl -lpthread)
 if [ "$RELEASE" -eq 1 ]; then
     CXXFLAGS+=(-O3 -DNDEBUG)
 elif [ "$SANITIZE" -eq 1 ]; then
-    CXXFLAGS+=(-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined)
-    LDFLAGS+=(-fsanitize=address,undefined)
+    CXXFLAGS+=(-O1)
 else
     CXXFLAGS+=(-O2)
+fi
+if [ "$SANITIZE" -eq 1 ]; then
+    CXXFLAGS+=(-g -fno-omit-frame-pointer -fsanitize=address,undefined)
+    LDFLAGS+=(-fsanitize=address,undefined)
+fi
+
+# Auto-generate procedural PBR texture pack if missing and Python+Pillow are available
+if [ ! -f "$ROOT_DIR/engine/assets/pbr/pbr_pack.bin" ] && [ -f "$ROOT_DIR/engine/assets/pbr/build_pbr_pack.py" ]; then
+    if command -v python3 >/dev/null 2>&1 && python3 -c "import PIL" >/dev/null 2>&1; then
+        echo "[RaySeed] Generating engine/assets/pbr/pbr_pack.bin..."
+        python3 "$ROOT_DIR/engine/assets/pbr/build_pbr_pack.py"
+    fi
 fi
 
 # Optional NVIDIA NRD linking (if built in engine/external/nrd)

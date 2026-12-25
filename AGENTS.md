@@ -52,15 +52,15 @@ project/                   <- Game workspace (game.json + noclip_starter + proto
 Follow [`docs/OBSIDIAN_MONO.md`](docs/OBSIDIAN_MONO.md): strict monochrome (`S = 0%`), zero emojis, frameless viewport HUD, concrete action labels.
 
 ## Agent HTTP API (`http://127.0.0.1:7777`, disabled in `RAYSEED_SHIPPING`)
-- `GET /api/state` — `fps`, `frameMs`, `frameId`, `renderW`, `renderH`, `displayW`, `displayH`, `dlssMode`, `reflexMode`, `hwRt`, `dlssRR`, `reconstructMode`, `ptSpp`, `ptBounces`, `gpuPassTimingsMs`, camera & scene status.
+- `GET /api/state` — `fps`, `frameMs`, `frameId`, `renderW`, `renderH`, `displayW`, `displayH`, `dlssMode`, `reflexMode`, `hwRt`, `dlssRR`, `reconstructMode`, `requestedReconstructMode`, `effectiveReconstructMode`, `fallbackReason`, `paused`, `ptSpp`, `ptBounces`, `gpuPassTimingsMs`, camera & scene status.
 - `GET /api/objects` — scene object list.
 - `GET /api/screenshot` — 24-bit BMP (`?pass=0..7` or `?pass=final|normals|albedo|roughness|depth|motion`, synchronized via `requestId`).
 - `POST /api/command` — actions:
-  - `setCamera`, `spawn`, `remove`, `reloadShaders`, `setDlss`, `setReconstructMode` (`{"action":"setReconstructMode","mode":"nrd_reblur"}`), `setSpp`, `setBounces`, `setDebug`, `setScene`
+  - `setCamera`, `spawn`, `remove`, `reloadShaders`, `setDlss`, `setReconstructMode` (`{"action":"setReconstructMode","mode":"nrd_reblur"}`), `setSpp`, `setBounces`, `setDebug`
   - `setEnv`: `infiniteGround`, `groundMaterial`, `sunIntensity`, `sunDir`, `exposure`, `hdriYaw`, `giStrength`, `reflStrength`, `sunSpecScale`, `hdriExposure`, `hazeDensity`, `bloomStrength`, `toneMapMode`, `skyMode` (`"hdri"` | `"procedural"`), `sunElevation`, `sunAzimuth`, `turbidity`, `lutName`, `lutIntensity`
-  - `step`: `{"action":"step","dt":0.016,"frames":10}` — deterministic frame stepping
+  - `step`: `{"action":"step","dt":0.016,"frames":10}` — deterministic frame stepping (auto-pauses simulation; use `--paused` CLI flag to start paused)
   - `injectInput`: `{"action":"injectInput","key":"W","pressed":true,"mouseDx":10,"mouseDy":0}` — synthetic input
-  - Any addon command registered via `api->on_http_command(...)` (e.g. `setVignette`).
+  - Any addon command registered via `api->on_http_command(...)` (e.g. `setVignette`) — queued by `AgentServer` and always executed on the main thread before `on_update`/render.
 
 ## Controls (Dev Build)
 - **LMB / RMB / Esc:** lock / release mouse

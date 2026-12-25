@@ -310,9 +310,15 @@ void main() {
         float coatF = (0.04 + 0.96 * pow(1.0 - NdotV, 5.0)) * coatStr;
         float cHit = MAX_DIST;
         vec3 coatRefl = traceIndirectPath(p + N * 0.012, reflect(-V, N), min(maxBounces, 2), seed, cHit) * ubo.skyHorizon_reflStr.w;
-        hdr = hdr * (1.0 - coatF * 0.5) + coatRefl * coatF;
+        float coatAtten = 1.0 - coatF * 0.5;
+        hdr = hdr * coatAtten + coatRefl * coatF;
+        vec3 nrdDiffF, nrdSpecF;
+        rsNrdMaterialFactors(N, V, albedo, metallic, rough, nrdDiffF, nrdSpecF);
+        diffDemod *= coatAtten;
+        specDemod = specDemod * coatAtten + (coatRefl * coatF) / max(nrdSpecF, vec3(0.02));
         specHitDist = mix(specHitDist, cHit, 0.5);
         if (specSamples > 0.5) nrdSpecHitT = mix(nrdSpecHitT, max(cHit, 0.0), 0.5);
+        else nrdSpecHitT = max(cHit, 0.0);
     }
 
     // Subtle aerial perspective haze when enabled

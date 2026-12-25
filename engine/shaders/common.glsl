@@ -341,10 +341,11 @@ bool intersectCylinderY(vec3 ro, vec3 rd, vec3 center, float rad, float halfH, f
     return true;
 }
 
-bool intersectMeshLocal(vec3 lro, vec3 lrd, int triOff, int triCount, float tMax, out float tHit, out vec3 nHit) {
+bool intersectMeshLocal(vec3 lro, vec3 lrd, int triOff, int triCount, float tMax, out float tHit, out vec3 nHit, out int hitMatId) {
     bool hit = false;
     float bestT = tMax;
     vec3 bestN = vec3(0.0, 1.0, 0.0);
+    int bestMat = -1;
     for (int t = 0; t < triCount; ++t) {
         int base = (triOff + t) * 3;
         uint i0 = meshIndices[base + 0];
@@ -375,12 +376,14 @@ bool intersectMeshLocal(vec3 lro, vec3 lrd, int triOff, int triCount, float tMax
             vec3 nn = n0 * w + n1 * u + n2 * v;
             float nl = length(nn);
             bestN = (nl > 1e-5) ? (nn / nl) : normalize(cross(e1, e2));
+            bestMat = int(floor(meshNormals[i0].w + 0.5));
             hit = true;
         }
     }
     if (!hit) return false;
     tHit = bestT;
     nHit = bestN;
+    hitMatId = bestMat;
     return true;
 }
 
@@ -408,7 +411,8 @@ HitInfo traceSceneEx(vec3 ro, vec3 rd, float maxT, bool skipGlass) {
 
         GpuObject o = objects[objIdx];
         best.objId = objIdx;
-        best.matId = safeMatId(int(o.rot_matId.w + 0.5));
+        int instMat = int(floor(o.rot_matId.w + 0.5));
+        best.matId = safeMatId(instMat);
         int pType = int(o.pos_type.w + 0.5);
         vec3 localN;
         if (isMesh || pType == 3) {
@@ -423,6 +427,10 @@ HitInfo traceSceneEx(vec3 ro, vec3 rd, float maxT, bool skipGlass) {
             vec3 nn = n0 * b0 + n1 * bary.x + n2 * bary.y;
             float nl = length(nn);
             localN = (nl > 1e-5) ? (nn / nl) : vec3(0.0, 1.0, 0.0);
+            if (instMat < 0) {
+                int primMat = int(floor(meshNormals[i0].w + 0.5));
+                if (primMat >= 0) best.matId = safeMatId(primMat);
+            }
         } else {
             int triBase = (pType == 0) ? 0 : ((pType == 1) ? 12 : 972);
             int baseIdx = (triBase + primIdx) * 3;
@@ -496,8 +504,9 @@ HitInfo traceSceneEx(vec3 ro, vec3 rd, float maxT, bool skipGlass) {
                 for (int k = 0; k < primCount; ++k) {
                     int i = firstPrim + k;
                     GpuObject o = objects[i];
-                    int mid = safeMatId(int(o.rot_matId.w + 0.5));
-                    if (skipGlass && materials[mid].pbr_params.z > 0.5) continue;
+                    int instMat = int(floor(o.rot_matId.w + 0.5));
+                    int mid = safeMatId(instMat);
+                    if (skipGlass && instMat >= 0 && materials[mid].pbr_params.z > 0.5) continue;
 
                     int pType = int(o.pos_type.w + 0.5);
                     vec3 pos = o.pos_type.xyz;
@@ -541,8 +550,12 @@ HitInfo traceSceneEx(vec3 ro, vec3 rd, float maxT, bool skipGlass) {
                             vec3 invSc = 1.0 / max(abs(sz), vec3(1e-5));
                             vec3 lro = (invM * (ro - pos)) * invSc;
                             vec3 lrd = (invM * rd) * invSc;
-                            ok = intersectMeshLocal(lro, lrd, triOff, triCnt, best.t, tHit, nHit);
-                            if (ok) nHit = normalize(m * (nHit * invSc));
+                            int meshMatId = -1;
+                            ok = intersectMeshLocal(lro, lrd, triOff, triCnt, best.t, tHit, nHit, meshMatId);
+                            if (ok) {
+                                nHit = normalize(m * (nHit * invSc));
+                                if (instMat < 0 && meshMatId >= 0) mid = safeMatId(meshMatId);
+                            }
                         }
                     }
                     if (ok && tHit < best.t) {
@@ -645,7 +658,8 @@ bool traceShadow(vec3 ro, vec3 rd, float maxT) {
                         vec3 invSc = 1.0 / max(abs(sz), vec3(1e-5));
                         vec3 lro = (invM * (ro - pos)) * invSc;
                         vec3 lrd = (invM * rd) * invSc;
-                        ok = intersectMeshLocal(lro, lrd, triOff, triCnt, maxT, tHit, nHit);
+                        int dummyMat = -1;
+                        ok = intersectMeshLocal(lro, lrd, triOff, triCnt, maxT, tHit, nHit, dummyMat);
                     }
                 }
                 if (ok) return true;

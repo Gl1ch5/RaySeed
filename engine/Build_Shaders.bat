@@ -26,8 +26,19 @@ exit /b 1
 powershell -NoProfile -ExecutionPolicy Bypass -File "tools\scan_addons.ps1" -RootDir ".." -Glslang "%GLSL%" || exit /b 1
 
 set "NRD_GLSL_FLAGS="
-if exist "external\nrd\Shaders\Include\NRD.hlsli" (
-    set "NRD_GLSL_FLAGS=-DRAYSEED_USE_NRD_HLSLI -Iexternal/nrd/Shaders/Include"
+set "NRD_HLSLI_DIR="
+set "NRD_CFG_DIR="
+if exist "external\nrd\Shaders\NRD.hlsli" set "NRD_HLSLI_DIR=external/nrd/Shaders"
+if not defined NRD_HLSLI_DIR if exist "external\nrd\Shaders\Include\NRD.hlsli" set "NRD_HLSLI_DIR=external/nrd/Shaders/Include"
+if exist "external\nrd\Shaders\NRDConfig.hlsli" set "NRD_CFG_DIR=external/nrd/Shaders"
+if not defined NRD_CFG_DIR if exist "external\nrd\build\Shaders\NRDConfig.hlsli" set "NRD_CFG_DIR=external/nrd/build/Shaders"
+if not defined NRD_CFG_DIR if exist "external\nrd\build\NRDConfig.hlsli" set "NRD_CFG_DIR=external/nrd/build"
+if not defined NRD_CFG_DIR if exist "external\nrd\Shaders\Include\NRDConfig.hlsli" set "NRD_CFG_DIR=external/nrd/Shaders/Include"
+if defined NRD_HLSLI_DIR if defined NRD_CFG_DIR (
+    set "NRD_GLSL_FLAGS=-DRAYSEED_USE_NRD_HLSLI -I%NRD_HLSLI_DIR% -I%NRD_CFG_DIR%"
+    echo [RaySeed] NRD_GLSL: ENABLED ^(%NRD_HLSLI_DIR%^)
+) else (
+    echo [RaySeed] NRD_GLSL: DISABLED ^(built-in GLSL fallback^)
 )
 if not exist "shaders\rt" mkdir "shaders\rt"
 echo [RaySeed] Compiling SW-BVH + HW-RT shaders (%GLSL%)...

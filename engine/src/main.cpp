@@ -391,6 +391,7 @@ struct CliOptions {
     std::string reconstructOverride;
     bool forceSw = false;
     bool validation = false;
+    bool paused = false;
     bool showHelp = false;
 };
 
@@ -409,6 +410,8 @@ static CliOptions parseCli(int argc, char** argv) {
             o.forceSw = true;
         } else if (a == "--validation") {
             o.validation = true;
+        } else if (a == "--paused") {
+            o.paused = true;
         } else if (a == "--help" || a == "-h") {
             o.showHelp = true;
         } else if (a == "--width") {
@@ -466,6 +469,7 @@ int main(int argc, char** argv) {
                   << "  --scene <path.json>   Scene JSON path\n"
                   << "  --sw                  Force software Linear BVH (recommended for Lavapipe)\n"
                   << "  --validation          Enable VK_LAYER_KHRONOS_validation if installed\n"
+                  << "  --paused              Start in paused deterministic mode (advance via HTTP step)\n"
                   << "  --reconstruct <mode>  raw | svgf | nrd_reblur | nrd_relax | dlss_rr\n";
         return 0;
     }
@@ -572,6 +576,7 @@ int main(int argc, char** argv) {
                   << " | frames=" << cli.frames
                   << " | backend=" << (renderer.hwRtSupported ? "HW_RT" : "SW_BVH")
                   << " | reconstruct=" << reconstructModeName(renderer.reconstructMode)
+                  << " | effectiveReconstruct=" << reconstructModeId(renderer.effectiveReconstructMode())
                   << " | scene=" << scenePath << "\n";
         const float dt = 1.0f / 60.0f;
         bool ok = true;
@@ -613,9 +618,19 @@ int main(int argc, char** argv) {
     server.hwRtSupported = renderer.hwRtSupported;
     server.dlssRRSupported = renderer.sl.dlssRRSupported;
     server.reflexSupported = renderer.sl.reflexSupported;
+    auto syncReconstructToServer = [&]() {
+        server.reconstructMode = int(renderer.reconstructMode);
+        server.effectiveReconstructMode = int(renderer.effectiveReconstructMode());
+        const char* reason = renderer.reconstructFallbackReason();
+        int rcode = 0;
+        if (std::strcmp(reason, "nrd_unavailable") == 0) rcode = 1;
+        else if (std::strcmp(reason, "dlss_rr_unavailable") == 0) rcode = 2;
+        server.fallbackReasonCode = rcode;
+    };
     server.nrdSupported = renderer.nrd.isAvailable();
     server.fsrSupported = renderer.upscaler.isFsrAvailable();
-    server.reconstructMode = int(renderer.reconstructMode);
+    server.paused = cli.paused;
+    syncReconstructToServer();
     server.renderW = renderer.renderW;
     server.renderH = renderer.renderH;
     server.displayW = renderer.displayW;
@@ -637,6 +652,7 @@ int main(int argc, char** argv) {
 
     auto tStart = std::chrono::steady_clock::now();
     auto tPrev = tStart;
+    float simTime = 0.0f;
     float fpsAccum = 0.0f, smoothFps = 60.0f, smoothMs = 16.6f, hudTimer = 1.0f;
     int fpsFrames = 0;
     uint32_t slFrameIdx = 1;
@@ -672,7 +688,7 @@ int main(int argc, char** argv) {
         float wallDt = std::max(std::chrono::duration<float>(tNow - tPrev).count(), 1e-6f);
         float simDt = std::clamp(wallDt, 0.001f, 0.05f);
         tPrev = tNow;
-        float elapsed = std::chrono::duration<float>(tNow - tStart).count();
+        (void)tStart;
 
 #ifndef RAYSEED_SHIPPING
 #ifdef _WIN32
@@ -692,7 +708,7 @@ int main(int argc, char** argv) {
         int reqRc = server.requestedReconstructMode.exchange(-1);
         if (reqRc >= 0) {
             renderer.setReconstructMode(ReconstructMode(reqRc));
-            server.reconstructMode = int(renderer.reconstructMode);
+            syncReconstructToServer();
         }
         int reqSpp = server.requestedPtSpp.exchange(-1);
         if (reqSpp > 0) renderer.setPtSpp(reqSpp);
@@ -714,7 +730,9 @@ int main(int argc, char** argv) {
         if (g_setDebugMode >= 0) { std::lock_guard<std::mutex> lk(scene.mtx); scene.env.debugMode = g_setDebugMode; g_setDebugMode = -1; }
         if (g_toggleHud) { g_toggleHud = false; hudState.hudVisible = !hudState.hudVisible; hudTimer = 1.0f; }
 
+        addonHost.drainHttpCommands();
         bool steppingActive = (server.stepFramesRemaining.load() > 0);
+        bool isPaused = server.paused.load();
         if (steppingActive) {
             simDt = server.stepDt.load();
         }
@@ -774,8 +792,20 @@ int main(int argc, char** argv) {
             ni.sprint   = ni.sprint   || synKeys[RS_KEY_SHIFT];
 #endif
         }
-        cam.update(simDt, ni, scene);
-        addonHost.dispatchUpdate(simDt);
+#ifndef RAYSEED_SHIPPING
+        bool advanceSim = (!isPaused || steppingActive);
+#else
+        bool advanceSim = true;
+#endif
+        if (advanceSim) {
+            simTime += simDt;
+            cam.update(simDt, ni, scene);
+            addonHost.dispatchUpdate(simDt);
+        } else {
+            // Still sync camera override while paused without advancing physics/addons
+            NoclipInput zeroNi{};
+            cam.update(0.0f, zeroNi, scene);
+        }
 
         bool drawImGui = false;
 #if defined(_WIN32) && defined(AETHER_ENABLE_IMGUI)
@@ -810,6 +840,10 @@ int main(int argc, char** argv) {
         bool wantShot = server.screenshotRequested.exchange(false);
         uint64_t shotReqId = wantShot ? server.screenshotRequestId.load() : 0;
         int passOverride = wantShot ? server.screenshotPassOverride.load() : -1;
+        if (!advanceSim && !wantShot && cli.headless) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            continue;
+        }
 #else
         bool wantShot = false;
         int passOverride = -1;
@@ -834,7 +868,7 @@ int main(int argc, char** argv) {
                 scene.env.debugMode = std::clamp(passOverride, 0, 7);
                 dbgGuard.active = true;
             }
-            frameOk = renderer.renderFrame(scene, &hud, elapsed, wantShot, drawImGui, simDt, &addonHost);
+            frameOk = renderer.renderFrame(scene, &hud, simTime, wantShot, drawImGui, advanceSim ? simDt : 0.0f, &addonHost);
 #ifndef RAYSEED_SHIPPING
             if (frameOk && wantShot) {
                 std::vector<uint8_t> rgba(size_t(renderer.displayW) * renderer.displayH * 4);
@@ -882,7 +916,7 @@ int main(int argc, char** argv) {
             server.displayH = renderer.displayH;
             server.dlssMode = int(renderer.sl.dlssMode);
             server.reflexMode = int(renderer.sl.reflexMode);
-            server.reconstructMode = int(renderer.reconstructMode);
+            syncReconstructToServer();
             server.ptSpp = renderer.ptSpp;
             server.ptBounces = renderer.ptBounces;
             server.gpuTimingsValid  = renderer.gpuTimingsValid;

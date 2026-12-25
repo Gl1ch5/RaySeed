@@ -74,7 +74,21 @@ inline bool loadGltfMeshFile(const std::string& path, GltfMeshData& out, std::st
 
     auto appendMeshWithMatrix = [&](const cgltf_mesh* mesh, const float m[16]) {
         if (!mesh) return;
-        // Normal matrix = inverse-transpose of upper-left 3x3 (approx: upper 3x3 normalized for uniform/rigid)
+        // Exact inverse-transpose of upper-left 3x3 (column-major cgltf matrix)
+        const float c00 =  (m[5] * m[10] - m[9] * m[6]);
+        const float c01 = -(m[1] * m[10] - m[9] * m[2]);
+        const float c02 =  (m[1] * m[6]  - m[5] * m[2]);
+        const float c10 = -(m[4] * m[10] - m[8] * m[6]);
+        const float c11 =  (m[0] * m[10] - m[8] * m[2]);
+        const float c12 = -(m[0] * m[6]  - m[4] * m[2]);
+        const float c20 =  (m[4] * m[9]  - m[8] * m[5]);
+        const float c21 = -(m[0] * m[9]  - m[8] * m[1]);
+        const float c22 =  (m[0] * m[5]  - m[4] * m[1]);
+        const float det = m[0] * c00 + m[4] * c01 + m[8] * c02;
+        const bool singular = (std::fabs(det) < 1e-12f);
+        const bool mirrored = (det < 0.0f);
+        const float invDet = singular ? 0.0f : (1.0f / det);
+
         auto xformPoint = [&](const Vec3& p) -> Vec3 {
             return Vec3(
                 m[0] * p.x + m[4] * p.y + m[8]  * p.z + m[12],
@@ -82,11 +96,12 @@ inline bool loadGltfMeshFile(const std::string& path, GltfMeshData& out, std::st
                 m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14]
             );
         };
-        auto xformDir = [&](const Vec3& n) -> Vec3 {
+        auto xformNormal = [&](const Vec3& n) -> Vec3 {
+            if (singular) return Vec3(0, 1, 0);
             Vec3 r(
-                m[0] * n.x + m[4] * n.y + m[8]  * n.z,
-                m[1] * n.x + m[5] * n.y + m[9]  * n.z,
-                m[2] * n.x + m[6] * n.y + m[10] * n.z
+                (c00 * n.x + c01 * n.y + c02 * n.z) * invDet,
+                (c10 * n.x + c11 * n.y + c12 * n.z) * invDet,
+                (c20 * n.x + c21 * n.y + c22 * n.z) * invDet
             );
             float l = length(r);
             return (l > 1e-6f) ? (r / l) : Vec3(0, 1, 0);
@@ -134,7 +149,7 @@ inline bool loadGltfMeshFile(const std::string& path, GltfMeshData& out, std::st
                 if (nrmAcc && vi < nrmAcc->count) {
                     float n[3] = {0, 1, 0};
                     cgltf_accessor_read_float(nrmAcc, vi, n, 3);
-                    wn = xformDir(Vec3(n[0], n[1], n[2]));
+                    wn = xformNormal(Vec3(n[0], n[1], n[2]));
                 }
                 out.normals[baseVert + vi] = Vec4(wn, float(localMatIdx));
 
@@ -160,6 +175,13 @@ inline bool loadGltfMeshFile(const std::string& path, GltfMeshData& out, std::st
                 for (size_t ii = 0; ii < ic; ++ii) out.indices.push_back(baseVert + uint32_t(ii));
             }
 
+            // Flip triangle winding under negative-determinant (mirrored) transforms
+            if (mirrored) {
+                for (size_t ii = startIdx; ii + 2 < out.indices.size(); ii += 3) {
+                    std::swap(out.indices[ii + 1], out.indices[ii + 2]);
+                }
+            }
+
             // Compute flat face normals if mesh lacked vertex normals
             if (!nrmAcc) {
                 for (size_t ii = startIdx; ii + 2 < out.indices.size(); ii += 3) {
@@ -178,15 +200,37 @@ inline bool loadGltfMeshFile(const std::string& path, GltfMeshData& out, std::st
     };
 
     bool hadNodes = false;
-    for (cgltf_size ni = 0; ni < data->nodes_count; ++ni) {
-        const cgltf_node* node = &data->nodes[ni];
-        if (!node->mesh) continue;
-        hadNodes = true;
-        float worldM[16];
-        cgltf_node_transform_world(node, worldM);
-        appendMeshWithMatrix(node->mesh, worldM);
+    auto traverseNode = [&](auto& self, const cgltf_node* node) -> void {
+        if (!node) return;
+        if (node->mesh) {
+            hadNodes = true;
+            float worldM[16];
+            cgltf_node_transform_world(node, worldM);
+            appendMeshWithMatrix(node->mesh, worldM);
+        }
+        for (cgltf_size ci = 0; ci < node->children_count; ++ci) {
+            self(self, node->children[ci]);
+        }
+    };
+
+    const cgltf_scene* activeScene = data->scene
+        ? data->scene
+        : (data->scenes_count > 0 ? &data->scenes[0] : nullptr);
+    if (activeScene) {
+        for (cgltf_size ni = 0; ni < activeScene->nodes_count; ++ni) {
+            traverseNode(traverseNode, activeScene->nodes[ni]);
+        }
+    } else {
+        for (cgltf_size ni = 0; ni < data->nodes_count; ++ni) {
+            const cgltf_node* node = &data->nodes[ni];
+            if (!node->mesh) continue;
+            hadNodes = true;
+            float worldM[16];
+            cgltf_node_transform_world(node, worldM);
+            appendMeshWithMatrix(node->mesh, worldM);
+        }
     }
-    if (!hadNodes) {
+    if (!hadNodes && !activeScene) {
         const float ident[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
         for (cgltf_size mi = 0; mi < data->meshes_count; ++mi) {
             appendMeshWithMatrix(&data->meshes[mi], ident);

@@ -44,6 +44,7 @@ struct ObjectDef {
     Vec3 prevRotation{0, 0, 0};
     bool hasPrevTransform = false;
     std::string material = "default";
+    bool hasMaterialOverride = false;
     bool solid = true;
 };
 
@@ -143,8 +144,11 @@ public:
     bool hdriDirty = true;
     bool meshesDirty = false;
     bool lutDirty = false;
+    bool colorGradingDirty = false;
+    bool hasActiveMotion = false;
     bool resetHistory = true;
     uint32_t nextObjectId = 1;
+    std::vector<uint32_t> bvhObjectOrder;
     std::unordered_map<std::string, std::string> addonConfigs;
     std::vector<LoadedMeshAsset> meshAssets;
     std::vector<Vec4> meshVerts;
@@ -214,16 +218,25 @@ public:
         return slot;
     }
 
-    ObjectDef parseObjectJson(const Json& jo) {
+    bool tryParseObjectJson(const Json& jo, ObjectDef& outObj, std::string* errOut = nullptr) {
         ObjectDef o;
-        o.id = nextObjectId++;
-        o.name = jo["name"].asStr("obj_" + std::to_string(o.id));
         o.type = jo["type"].asStr("box");
         o.meshPath = jo["mesh"].asStr("");
-        if (!o.meshPath.empty()) {
+        if (!o.meshPath.empty() || o.type == "mesh") {
+            if (o.meshPath.empty()) {
+                if (errOut) *errOut = "mesh object requires non-empty 'mesh' path";
+                return false;
+            }
+            int slot = ensureMeshLoaded(o.meshPath);
+            if (slot < 0) {
+                if (errOut) *errOut = "Failed to load glTF/GLB mesh: " + o.meshPath;
+                return false;
+            }
             o.type = "mesh";
-            o.meshSlot = ensureMeshLoaded(o.meshPath);
+            o.meshSlot = slot;
         }
+        o.id = nextObjectId++;
+        o.name = jo["name"].asStr("obj_" + std::to_string(o.id));
         o.position = jsonToVec3(jo["position"], o.position);
         o.size = jsonToVec3(jo["size"], o.type == "mesh" ? Vec3(1, 1, 1) : o.size);
         o.rotation = jsonToVec3(jo["rotation"], o.rotation);
@@ -231,9 +244,12 @@ public:
         o.prevSize = o.size;
         o.prevRotation = o.rotation;
         o.hasPrevTransform = true;
-        o.material = jo["material"].asStr("default");
+        std::string matStr = jo.has("material") ? jo["material"].asStr("") : "";
+        o.hasMaterialOverride = !matStr.empty();
+        o.material = o.hasMaterialOverride ? matStr : "default";
         o.solid = jo["solid"].asBool(true);
-        return o;
+        outObj = std::move(o);
+        return true;
     }
 
     static int detailToInt(const std::string& s) {
@@ -314,12 +330,12 @@ public:
             if (e.has("sunAzimuth"))   { env.sunAzimuth   = e["sunAzimuth"].asFloat(env.sunAzimuth);     hadAngles = true; }
             if (e.has("turbidity"))    { env.turbidity    = e["turbidity"].asFloat(env.turbidity); }
             if (hadAngles && !e.has("sunDir")) env.updateSunDirFromAngles();
-            if (e.has("toneMapMode"))  { env.toneMapMode  = e["toneMapMode"].asInt(env.toneMapMode); }
+            if (e.has("toneMapMode"))  { env.toneMapMode  = e["toneMapMode"].asInt(env.toneMapMode); colorGradingDirty = true; }
             if (e.has("lutName")) {
                 std::string nl = e["lutName"].asStr("");
                 if (nl != env.lutName) { env.lutName = nl; lutDirty = true; }
             }
-            if (e.has("lutIntensity")) { env.lutIntensity = e["lutIntensity"].asFloat(env.lutIntensity); }
+            if (e.has("lutIntensity")) { env.lutIntensity = e["lutIntensity"].asFloat(env.lutIntensity); colorGradingDirty = true; }
         }
         addonConfigs.clear();
         if (root.has("addons") && root["addons"].isObject()) {
@@ -356,7 +372,13 @@ public:
         objects.clear();
         if (root["objects"].isArray()) {
             for (const auto& jo : root["objects"].aval) {
-                objects.push_back(parseObjectJson(jo));
+                ObjectDef o;
+                std::string oerr;
+                if (tryParseObjectJson(jo, o, &oerr)) {
+                    objects.push_back(std::move(o));
+                } else {
+                    std::cerr << "[RaySeed] Skipping invalid scene object: " << oerr << "\n";
+                }
             }
         }
 
@@ -414,7 +436,7 @@ public:
         } else if (pType == 1) {
             halfExt = Vec3(sz.x, sz.x, sz.x);
         } else if (pType == 3 && meshes) {
-            int slot = int(o.size_param.w + 0.5f);
+            int slot = (o.size_param.w < 0.0f) ? -1 : int(o.size_param.w + 0.5f);
             if (slot >= 0 && slot < int(meshes->size())) {
                 const auto& ma = (*meshes)[slot];
                 Vec3 localCenter = (ma.aabbMin + ma.aabbMax) * 0.5f;
@@ -441,7 +463,7 @@ public:
         outMax = {pos.x + halfExt.x + eps, pos.y + halfExt.y + eps, pos.z + halfExt.z + eps};
     }
 
-    static void buildLinearBvh(std::vector<GpuObject>& objs, std::vector<GpuBvhNode>& nodes, const std::vector<LoadedMeshAsset>* meshes = nullptr, std::vector<Mat4>* motions = nullptr) {
+    static void buildLinearBvh(std::vector<GpuObject>& objs, std::vector<GpuBvhNode>& nodes, const std::vector<LoadedMeshAsset>* meshes = nullptr, std::vector<Mat4>* motions = nullptr, std::vector<uint32_t>* objIds = nullptr) {
         nodes.clear();
         int n = int(objs.size());
         if (n == 0) {
@@ -451,11 +473,12 @@ public:
             nodes.push_back(empty);
             return;
         }
-        struct PrimInfo { Vec3 bMin, bMax, centroid; GpuObject obj; Mat4 motion; };
+        struct PrimInfo { Vec3 bMin, bMax, centroid; GpuObject obj; Mat4 motion; uint32_t objId = 0; };
         std::vector<PrimInfo> prims(n);
         for (int i = 0; i < n; ++i) {
             prims[i].obj = objs[i];
             prims[i].motion = (motions && i < int(motions->size())) ? (*motions)[i] : Mat4{};
+            prims[i].objId = (objIds && i < int(objIds->size())) ? (*objIds)[i] : 0u;
             computeObjectAabb(objs[i], prims[i].bMin, prims[i].bMax, meshes);
             prims[i].centroid = (prims[i].bMin + prims[i].bMax) * 0.5f;
         }
@@ -566,6 +589,7 @@ public:
         for (int i = 0; i < n; ++i) {
             objs[i] = prims[i].obj;
             if (motions && i < int(motions->size())) (*motions)[i] = prims[i].motion;
+            if (objIds && i < int(objIds->size())) (*objIds)[i] = prims[i].objId;
         }
     }
 
@@ -613,13 +637,17 @@ public:
             return 0;
         };
         size_t objCount = std::min(objects.size(), MAX_OBJECTS);
+        bvhObjectOrder.clear();
+        bvhObjectOrder.reserve(objCount);
+        bool anyMoved = false;
         for (size_t i = 0; i < objCount; ++i) {
             auto& o = objects[i];
             int pType = primTypeToInt(o.type);
             GpuObject go{};
             go.pos_type = Vec4(o.position, float(pType));
             go.size_param = Vec4(o.size, (pType == 3) ? float(o.meshSlot) : 0.0f);
-            go.rot_matId = Vec4(o.rotation, float(findMatIdx(o.material)));
+            float encodedMatId = (pType == 3 && !o.hasMaterialOverride) ? -1.0f : float(findMatIdx(o.material));
+            go.rot_matId = Vec4(o.rotation, encodedMatId);
             if (pType == 3 && o.meshSlot >= 0 && o.meshSlot < int(meshAssets.size())) {
                 const auto& ma = meshAssets[o.meshSlot];
                 go.anim_flags = {float(ma.triOffset), float(ma.triCount), float(ma.vertOffset), o.solid ? 1.0f : 0.0f};
@@ -627,6 +655,7 @@ public:
                 go.anim_flags = {0.0f, 0.0f, 0.0f, o.solid ? 1.0f : 0.0f};
             }
             outObjs.push_back(go);
+            bvhObjectOrder.push_back(o.id);
             if (outMotions) {
                 Mat4 motion{};
                 if (o.hasPrevTransform &&
@@ -639,6 +668,7 @@ public:
                     Mat4 currM = Mat4::trs(o.position, o.rotation, curSc);
                     Mat4 prevM = Mat4::trs(o.prevPosition, o.prevRotation, prevSc);
                     motion = Mat4::mul(prevM, Mat4::inverse(currM));
+                    anyMoved = true;
                 }
                 o.prevPosition = o.position;
                 o.prevRotation = o.rotation;
@@ -647,6 +677,7 @@ public:
                 outMotions->push_back(motion);
             }
         }
+        if (outMotions) hasActiveMotion = anyMoved;
         size_t lightCount = std::min(lights.size(), MAX_LIGHTS);
         for (size_t i = 0; i < lightCount; ++i) {
             const auto& l = lights[i];
@@ -657,7 +688,47 @@ public:
             gl.extra = {std::cos(l.innerAngleDeg * 0.01745329f), std::cos(l.outerAngleDeg * 0.01745329f), 0.0f, 0.0f};
             outLights.push_back(gl);
         }
-        buildLinearBvh(outObjs, outBvh, &meshAssets, outMotions);
+        buildLinearBvh(outObjs, outBvh, &meshAssets, outMotions, &bvhObjectOrder);
+    }
+
+    // Lightweight motion-vector-only refresh (resets prevFromCurr to identity after an object stops moving
+    // without rebuilding the Linear BVH or TLAS).
+    bool packObjMotionsOnly(std::vector<Mat4>& outMotions) {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (!hasActiveMotion || bvhObjectOrder.empty()) return false;
+        std::unordered_map<uint32_t, ObjectDef*> byId;
+        byId.reserve(objects.size());
+        for (auto& o : objects) byId[o.id] = &o;
+        outMotions.clear();
+        outMotions.reserve(bvhObjectOrder.size());
+        bool anyMoved = false;
+        for (uint32_t id : bvhObjectOrder) {
+            Mat4 motion{};
+            auto it = byId.find(id);
+            if (it != byId.end()) {
+                auto& o = *it->second;
+                int pType = primTypeToInt(o.type);
+                if (o.hasPrevTransform &&
+                    (o.position.x != o.prevPosition.x || o.position.y != o.prevPosition.y || o.position.z != o.prevPosition.z ||
+                     o.rotation.x != o.prevRotation.x || o.rotation.y != o.prevRotation.y || o.rotation.z != o.prevRotation.z ||
+                     o.size.x     != o.prevSize.x     || o.size.y     != o.prevSize.y     || o.size.z     != o.prevSize.z)) {
+                    Vec3 curSc = o.size, prevSc = o.prevSize;
+                    if (pType == 1) { curSc = {o.size.x, o.size.x, o.size.x}; prevSc = {o.prevSize.x, o.prevSize.x, o.prevSize.x}; }
+                    else if (pType == 2) { curSc = {o.size.x, o.size.y, o.size.x}; prevSc = {o.prevSize.x, o.prevSize.y, o.prevSize.x}; }
+                    Mat4 currM = Mat4::trs(o.position, o.rotation, curSc);
+                    Mat4 prevM = Mat4::trs(o.prevPosition, o.prevRotation, prevSc);
+                    motion = Mat4::mul(prevM, Mat4::inverse(currM));
+                    anyMoved = true;
+                }
+                o.prevPosition = o.position;
+                o.prevRotation = o.rotation;
+                o.prevSize = o.size;
+                o.hasPrevTransform = true;
+            }
+            outMotions.push_back(motion);
+        }
+        hasActiveMotion = anyMoved;
+        return true;
     }
 };
 

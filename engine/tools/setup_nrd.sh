@@ -22,10 +22,11 @@ if ! command -v dxc >/dev/null 2>&1; then
     exit 1
 fi
 
+NRD_TAG="v4.18.1"
 mkdir -p "$ROOT_DIR/engine/external"
 if [ ! -d "$NRD_DIR/.git" ]; then
-    echo "[RaySeed NRD] Cloning https://github.com/NVIDIA-RTX/NRD -> $NRD_DIR ..."
-    git clone --depth 1 --recursive https://github.com/NVIDIA-RTX/NRD.git "$NRD_DIR"
+    echo "[RaySeed NRD] Cloning https://github.com/NVIDIA-RTX/NRD ($NRD_TAG) -> $NRD_DIR ..."
+    git clone --depth 1 --branch "$NRD_TAG" --recursive https://github.com/NVIDIA-RTX/NRD.git "$NRD_DIR"
 else
     echo "[RaySeed NRD] Existing checkout found at $NRD_DIR"
 fi

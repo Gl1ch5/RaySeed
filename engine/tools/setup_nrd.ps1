@@ -23,10 +23,11 @@ if (-not (Get-Command dxc -ErrorAction SilentlyContinue)) {
     exit 1
 }
 
+$NrdTag = "v4.18.1"
 New-Item -ItemType Directory -Force -Path (Join-Path $RootDir "engine\external") | Out-Null
 if (-not (Test-Path (Join-Path $NrdDir ".git"))) {
-    Write-Host "[RaySeed NRD] Cloning https://github.com/NVIDIA-RTX/NRD -> $NrdDir ..."
-    git clone --depth 1 --recursive https://github.com/NVIDIA-RTX/NRD.git "$NrdDir"
+    Write-Host "[RaySeed NRD] Cloning https://github.com/NVIDIA-RTX/NRD ($NrdTag) -> $NrdDir ..."
+    git clone --depth 1 --branch $NrdTag --recursive https://github.com/NVIDIA-RTX/NRD.git "$NrdDir"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } else {
     Write-Host "[RaySeed NRD] Existing checkout found at $NrdDir"
@@ -37,7 +38,8 @@ $CmakeArgs = @(
     "-S", $NrdDir,
     "-B", $BuildDir,
     "-DCMAKE_BUILD_TYPE=Release",
-    "-DNRD_EMBEDS_SPIRV_SHADERS=ON -DNRD_SUPPORTS_QUAD_INTRINSICS=OFF",
+    "-DNRD_EMBEDS_SPIRV_SHADERS=ON",
+    "-DNRD_SUPPORTS_QUAD_INTRINSICS=OFF",
     "-DNRD_EMBEDS_DXIL_SHADERS=OFF",
     "-DNRD_EMBEDS_DXBC_SHADERS=OFF"
 )
