@@ -194,6 +194,9 @@ private:
         auto* self = instance();
         if (self && fn) self->updates.push_back({fn, ud});
     }
+    static void cbOnShutdown(RaySeedShutdownFn fn, void* ud) {
+        if (auto* h = instance(); h && fn) h->shutdowns.push_back({fn, ud});
+    }
 
     static void cbOnImgui(RaySeedImguiFn fn, void* ud) {
         auto* self = instance();
