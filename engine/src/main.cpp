@@ -8,6 +8,7 @@
 
 #include "agent_server.hpp"
 #include "hud_overlay.hpp"
+#include "rayseed_icon.hpp"
 #include "noclip_camera.hpp"
 #include "scene.hpp"
 #include "vk_renderer.hpp"
@@ -247,11 +248,13 @@ int main(int argc, char** argv) {
     const uint32_t initW = 1280, initH = 720;
     RECT rc{0, 0, LONG(initW), LONG(initH)};
     AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
-    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "RaySeed — Agent-Native Path Tracing Engine",
-                                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "RaySeed - Path Tracing Engine",
+                                WS_OVERLAPPEDWINDOW,
                                 CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
                                 nullptr, nullptr, hInst, nullptr);
     if (!hwnd) return 1;
+    aether::applyRaySeedWindowChrome(hwnd);
+    ShowWindow(hwnd, SW_SHOW);
 
     Scene scene;
     std::string err;
