@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+cd "$ROOT_DIR"
+
+export RAYSEED_NO_TELEMETRY=1
+
+echo "================================================================="
+echo "  RaySeed Linux Headless Auto-Test Suite"
+echo "================================================================="
+
+# 1. Build & validate all Vulkan 1.2 SPIR-V shaders (core + addons)
+echo "[1/5] Compiling and validating shaders..."
+"$ROOT_DIR/engine/build_shaders.sh"
+
+# 2. Build RaySeed native Linux binary with ASan + UBSan
+echo "[2/5] Building RaySeed with --sanitize..."
+"$ROOT_DIR/build.sh" --sanitize
+
+# 3. C11 ABI check on engine/include/rayseed_api.h
+echo "[3/5] Checking C11 ABI compliance of engine/include/rayseed_api.h..."
+CC_BIN="gcc"
+if command -v clang >/dev/null 2>&1; then CC_BIN="clang"; fi
+"$CC_BIN" -x c -std=c11 -Wall -Wextra -Werror -fsyntax-only "$ROOT_DIR/engine/include/rayseed_api.h"
+echo "  OK: rayseed_api.h compiles cleanly as strict C11."
+
+# 4. C++ unit tests (math_types, json_lite, scene + BVH, ReconstructMode)
+echo "[4/5] Running C++ unit tests (math_types, json_lite, scene/BVH)..."
+CXX_BIN="g++"
+if command -v clang++ >/dev/null 2>&1; then CXX_BIN="clang++"; fi
+
+TMP_DIR="$(mktemp -d /tmp/rayseed_test_XXXXXX)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+cat > "$TMP_DIR/unit_tests.cpp" << 'EOF'
+#include "math_types.hpp"
+#include "json_lite.hpp"
+#include "scene.hpp"
+#include <cassert>
+#include <cmath>
+#include <iostream>
+#include <vector>
+
+using namespace aether;
+
+int main() {
+    // math_types: Vec3, Mat4, ReconstructMode
+    Vec3 a(1.0f, 2.0f, 3.0f);
+    Vec3 b(4.0f, 5.0f, 6.0f);
+    assert(std::fabs(dot(a, b) - 32.0f) < 1e-5f);
+    Vec3 n = normalize(Vec3(0.0f, 3.0f, 4.0f));
+    assert(std::fabs(length(n) - 1.0f) < 1e-5f);
+
+    ReconstructMode rm = ReconstructMode::Raw;
+    assert(parseReconstructMode("nrd_reblur", rm) && rm == ReconstructMode::NrdReblur);
+    assert(parseReconstructMode("nrd_relax", rm) && rm == ReconstructMode::NrdRelax);
+    assert(parseReconstructMode("svgf", rm) && rm == ReconstructMode::Svgf);
+    assert(parseReconstructMode("dlss_rr", rm) && rm == ReconstructMode::DlssRR);
+    assert(parseReconstructMode("raw", rm) && rm == ReconstructMode::Raw);
+    assert(!parseReconstructMode("unknown_mode", rm));
+
+    // json_lite
+    Json j = Json::parse(R"({"name":"rayseed","count":3,"ok":true,"arr":[1,2,3]})");
+    assert(j.type == Json::Type::Object);
+    assert(j["name"].asStr() == "rayseed");
+    assert(int(j["count"].asNum()) == 3);
+    assert(j["ok"].asBool() == true);
+    assert(j["arr"].aval.size() == 3);
+
+    // scene + Linear BVH packing
+    Scene sc;
+    std::string err;
+    bool loaded = sc.loadFromFile("project/noclip_starter/scene.json", err);
+    assert(loaded && err.empty());
+    std::vector<GpuObject> objs;
+    std::vector<GpuMaterial> mats;
+    std::vector<GpuLight> lts;
+    std::vector<GpuBvhNode> bvh;
+    CameraDef cam{};
+    EnvironmentDef env{};
+    sc.packGpuBuffers(objs, mats, lts, bvh, cam, env);
+    assert(!objs.empty());
+    assert(!mats.empty());
+    assert(!bvh.empty());
+
+    Scene sc2;
+    err.clear();
+    loaded = sc2.loadFromFile("project/prototype_showcase/scene.json", err);
+    assert(loaded && err.empty());
+    objs.clear(); mats.clear(); lts.clear(); bvh.clear();
+    sc2.packGpuBuffers(objs, mats, lts, bvh, cam, env);
+    assert(!objs.empty() && !bvh.empty());
+
+    std::cout << "  OK: All C++ unit tests passed (objects=" << objs.size()
+              << ", bvh_nodes=" << bvh.size() << ").\n";
+    return 0;
+}
+EOF
+
+"$CXX_BIN" -std=c++17 -O1 -g -fsanitize=address,undefined \
+    -I"$ROOT_DIR/engine/src" -I"$ROOT_DIR/engine/include" -I"$ROOT_DIR/engine/external" \
+    "$TMP_DIR/unit_tests.cpp" -o "$TMP_DIR/unit_tests"
+"$TMP_DIR/unit_tests"
+
+# 5. Headless Vulkan render tests (Lavapipe or any installed Vulkan ICD)
+echo "[5/5] Checking Vulkan ICD for headless render tests..."
+HAS_ICD=0
+if [ -n "${VK_ICD_FILENAMES:-}" ] && [ -f "${VK_ICD_FILENAMES%%:*}" ]; then
+    HAS_ICD=1
+elif compgen -G "/usr/share/vulkan/icd.d/*.json" >/dev/null 2>&1 || compgen -G "/etc/vulkan/icd.d/*.json" >/dev/null 2>&1; then
+    HAS_ICD=1
+fi
+
+if [ "$HAS_ICD" -eq 0 ]; then
+    echo "  SKIP: No Vulkan ICD found (install mesa-vulkan-drivers for Lavapipe)."
+    exit 0
+fi
+
+verify_bmp() {
+    local bmp_path="$1"
+    python3 - "$bmp_path" << 'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if not p.is_file():
+    sys.exit(f"FAIL: BMP missing: {p}")
+data = p.read_bytes()
+if len(data) < 54 or data[:2] != b"BM":
+    sys.exit(f"FAIL: Invalid BMP header in {p} ({len(data)} bytes)")
+w = int.from_bytes(data[18:22], "little")
+h = int.from_bytes(data[22:26], "little")
+pixels = data[54:]
+if len(pixels) < w * h * 3:
+    sys.exit(f"FAIL: Truncated BMP pixel data in {p}")
+nonzero = sum(1 for b in pixels if b > 0)
+if nonzero == 0:
+    sys.exit(f"FAIL: Rendered BMP is completely black: {p}")
+avg = sum(pixels) / len(pixels)
+print(f"  OK: {p.name} ({w}x{h}, {len(data)} bytes, nonzero={100.0*nonzero/len(pixels):.1f}%, avg={avg:.1f})")
+PY
+}
+
+run_scene_test() {
+    local name="$1"
+    local scene_path="$2"
+    local out_bmp="$TMP_DIR/${name}.bmp"
+    local log_file="$TMP_DIR/${name}.log"
+    echo "  Rendering $name (320x180, 2 frames, --headless --sw --validation)..."
+    # Disable LSan during Lavapipe driver runs (Mesa/LLVM keeps static TLS allocations on exit)
+    ASAN_OPTIONS=detect_leaks=0 "$ROOT_DIR/engine/bin/RaySeed" \
+        --headless --sw --validation \
+        --width 320 --height 180 --frames 2 \
+        --scene "$scene_path" --out "$out_bmp" >"$log_file" 2>&1
+    if grep -qi "Validation Error" "$log_file"; then
+        echo "FAIL: Vulkan Validation Error detected in $name:"
+        cat "$log_file"
+        exit 1
+    fi
+    verify_bmp "$out_bmp"
+}
+
+run_scene_test "noclip_starter" "project/noclip_starter/scene.json"
+run_scene_test "prototype_showcase" "project/prototype_showcase/scene.json"
+
+echo "================================================================="
+echo "  ALL LINUX HEADLESS TESTS PASSED!"
+echo "================================================================="

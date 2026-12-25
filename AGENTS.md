@@ -56,7 +56,7 @@ Follow [`docs/OBSIDIAN_MONO.md`](docs/OBSIDIAN_MONO.md): strict monochrome (`S =
 - `GET /api/objects` — scene object list.
 - `GET /api/screenshot` — 24-bit BMP (`?pass=0..7` or `?pass=final|normals|albedo|roughness|depth|motion`, synchronized via `requestId`).
 - `POST /api/command` — actions:
-  - `setCamera`, `spawn`, `remove`, `reloadShaders`, `setDlss`, `setSpp`, `setBounces`, `setDebug`, `setScene`
+  - `setCamera`, `spawn`, `remove`, `reloadShaders`, `setDlss`, `setReconstructMode` (`{"action":"setReconstructMode","mode":"nrd_reblur"}`), `setSpp`, `setBounces`, `setDebug`, `setScene`
   - `setEnv`: `infiniteGround`, `groundMaterial`, `sunIntensity`, `sunDir`, `exposure`, `hdriYaw`, `giStrength`, `reflStrength`, `sunSpecScale`, `hdriExposure`, `hazeDensity`, `bloomStrength`, `toneMapMode`, `skyMode` (`"hdri"` | `"procedural"`), `sunElevation`, `sunAzimuth`, `turbidity`, `lutName`, `lutIntensity`
   - `step`: `{"action":"step","dt":0.016,"frames":10}` — deterministic frame stepping
   - `injectInput`: `{"action":"injectInput","key":"W","pressed":true,"mouseDx":10,"mouseDy":0}` — synthetic input
@@ -67,3 +67,27 @@ Follow [`docs/OBSIDIAN_MONO.md`](docs/OBSIDIAN_MONO.md): strict monochrome (`S =
 - **WASD + Space/E + Ctrl/Q/C + Shift:** noclip flight | **Wheel:** flight speed
 - **F11 / TAB:** Studio Controls (ImGui) | **H:** HUD | **Alt+Enter:** fullscreen | **F5:** hot-reload shaders
 - **F1–F4:** DLSS scale | **F6:** Reflex | **F7:** Reconstruct | **F8:** SPP | **1–8:** AOVs (incl. Depth & Motion Vectors)
+
+## Testing on Linux (Headless / Lavapipe)
+AI agents and CI pipelines can build, unit-test, and render RaySeed natively on Linux without a display or physical GPU (using Mesa Lavapipe software Vulkan ICD):
+
+```bash
+# Full automated verification: shaders + spirv-val, ASan/UBSan build, C11 ABI, C++ unit tests, Lavapipe renders
+RAYSEED_NO_TELEMETRY=1 ./engine/tools/test_linux_headless.sh
+```
+
+Individual commands:
+- **Shaders (Vulkan 1.2 + `spirv-val`):** `./engine/build_shaders.sh`
+- **Native build (`clang++` / `g++` / `zig c++`):** `./build.sh [--sanitize] [--nrd] [--release] [--clean]` -> `engine/bin/RaySeed` (`.o` cache in `engine/build/linux/`)
+- **Headless offscreen render to BMP:**
+  ```bash
+  ASAN_OPTIONS=detect_leaks=0 ./engine/bin/RaySeed --headless --sw --validation \
+    --width 320 --height 180 --frames 2 \
+    --scene project/noclip_starter/scene.json --out /tmp/frame.bmp
+  ```
+- **Headless HTTP API server loop (`--frames 0`):**
+  ```bash
+  RAYSEED_PORT=7777 ./engine/bin/RaySeed --headless --sw --width 320 --height 180 --frames 0
+  ```
+  Serves `/api/state`, `/api/screenshot`, `step`, `injectInput`, and `setReconstructMode` until `SIGINT`/`SIGTERM`.
+- **Optional NVIDIA NRD (`REBLUR` / `RELAX`):** run `./engine/tools/setup_nrd.sh` (requires `cmake` + `dxc`), then `./engine/build_shaders.sh` and `./build.sh --nrd`. Without NRD, the engine cleanly falls back to built-in `SVGF`.

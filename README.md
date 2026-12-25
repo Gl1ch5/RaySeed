@@ -50,3 +50,25 @@ Export.bat project/prototype_showcase --zip
 - **WASD + Space/E + Ctrl/Q/C + Shift:** noclip flight | **Wheel:** speed
 - **F11 / TAB:** Studio Controls (ImGui) | **H:** HUD | **Alt+Enter:** fullscreen | **F5:** hot-reload shaders
 - **F1–F4:** DLSS mode | **F6:** Reflex | **F7:** Reconstruct | **F8:** SPP | **1–8:** AOVs
+
+## Denoisers & Upscalers / Денойзеры и апскейлеры
+
+Auto-selection at startup: **`DLSS_RR`** (Windows RTX) → **`NRD_REBLUR`** (if compiled with `-DRAYSEED_ENABLE_NRD`) → **`SVGF`**.  
+Switch live with **`F7`**, **Studio Controls** (ImGui), or HTTP API `{"action": "setReconstructMode", "mode": "nrd_reblur"}`.
+
+| Mode / Режим | API ID | Platforms / Платформы | GPU / SDK | Notes / Примечания |
+|---|---|---|---|---|
+| **RAW** | `raw` | Windows, Linux | Any Vulkan 1.2+ | Unfiltered stochastic path tracing / Сырой path tracing без фильтрации |
+| **SVGF** | `svgf` | Windows, Linux | Any Vulkan 1.2+ | Built-in temporal + A-Trous fallback, zero external SDK / Встроенный денойзер по умолчанию |
+| **NRD REBLUR** | `nrd_reblur` | Windows, Linux | AMD / Intel / NVIDIA | Optional NVIDIA NRD (`-DRAYSEED_ENABLE_NRD`), anti-firefly + prepass blur |
+| **NRD RELAX** | `nrd_relax` | Windows, Linux | AMD / Intel / NVIDIA | Optional NVIDIA NRD (`-DRAYSEED_ENABLE_NRD`), sharper low-latency alternative |
+| **DLSS RR** | `dlss_rr` | Windows x64 | NVIDIA RTX | Streamline DLSS Ray Reconstruction (bundled DLLs on Windows) |
+
+- **Optional AMD FSR Hook (`engine/src/upscaler_bridge.hpp`):** Dynamically probes signed AMD FSR SDK 2.4 Vulkan DLLs (`amd_fidelityfx_*.dll`) in `engine/bin/` on Windows (FSR 4.1.2 ML with fallback to FSR 3.1.6). Hidden automatically when DLLs are absent.
+- **Building Optional NVIDIA NRD / Сборка опционального NVIDIA NRD** *(requires `git`, `cmake`, and `dxc` from Vulkan SDK)*:
+  - **Windows:** `powershell -ExecutionPolicy Bypass -File engine\tools\setup_nrd.ps1` → `Build.bat --nrd`
+  - **Linux:** `./engine/tools/setup_nrd.sh` → `./engine/build_shaders.sh` → `./build.sh --nrd`
+- **Linux Headless Build & Auto-Test / Сборка и автотест на Linux:**
+  ```bash
+  RAYSEED_NO_TELEMETRY=1 ./engine/tools/test_linux_headless.sh
+  ```

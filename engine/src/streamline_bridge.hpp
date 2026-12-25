@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#ifdef _WIN32
+#if defined(_WIN32) && defined(RAYSEED_ENABLE_STREAMLINE)
   #ifndef WIN32_LEAN_AND_MEAN
     #define WIN32_LEAN_AND_MEAN
   #endif
@@ -21,6 +21,8 @@
   #include "sl_helpers_vk.h"
   #include "sl_pcl.h"
   #include "sl_reflex.h"
+#else
+  #include <vulkan/vulkan.h>
 #endif
 
 namespace aether {
@@ -76,7 +78,16 @@ public:
     uint32_t renderW = 1280;
     uint32_t renderH = 720;
 
-#ifdef _WIN32
+    struct VkResDesc {
+        VkImage image = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        uint32_t width = 0;
+        uint32_t height = 0;
+    };
+
+#if defined(_WIN32) && defined(RAYSEED_ENABLE_STREAMLINE)
     HMODULE slModule = nullptr;
     PFun_slInit* pSlInit = nullptr;
     PFun_slShutdown* pSlShutdown = nullptr;
@@ -219,7 +230,6 @@ public:
             sl::kFeatureReflex,
             sl::kFeaturePCL
         };
-        // Build clean wide-string directory path with pure backslashes (no '/' mixing)
         static std::wstring exeDirW;
         wchar_t modBuf[MAX_PATH] = {};
         DWORD modLen = GetModuleFileNameW(nullptr, modBuf, MAX_PATH);
@@ -279,7 +289,6 @@ public:
         renderH = dispH;
         if (!initialized) return;
 
-        // Official sl::VulkanInfo from Streamline SDK v2.14.16 (sl_helpers_vk.h, kStructVersion3)
         sl::VulkanInfo vkInfo{};
         vkInfo.device = dev;
         vkInfo.instance = inst;
@@ -295,25 +304,12 @@ public:
         vkInfo.graphicsQueueCreateFlags = 0;
         vkInfo.opticalFlowQueueCreateFlags = 0;
 
-        std::cout << "[Streamline] VulkanInfo (v" << vkInfo.structVersion << ", sizeof=" << sizeof(vkInfo)
-                  << ") -> inst=" << inst << " phys=" << phys << " dev=" << dev
-                  << " gfxQ=" << vkInfo.graphicsQueueFamily << ":" << vkInfo.graphicsQueueIndex
-                  << " compQ=" << vkInfo.computeQueueFamily << ":" << vkInfo.computeQueueIndex
-                  << " ofQ=" << vkInfo.opticalFlowQueueFamily << ":" << vkInfo.opticalFlowQueueIndex
-                  << " interposerProxy=" << (usingInterposerProxy ? "YES" : "NO") << "\n";
-
-        // Per Streamline SDK v2.14.16: ONLY call slSetVulkanInfo when using manual hooking
-        // (eUseManualHooking). In interposer mode, sl.interposer.dll already hooked vkCreateDevice.
         if (!usingInterposerProxy) {
             sl::Result vkRes = pSlSetVulkanInfo(vkInfo);
             if (vkRes != sl::Result::eOk) {
                 std::cerr << "[Streamline] slSetVulkanInfo failed: code=" << int(vkRes)
                           << " (" << slResultName(vkRes) << ")\n";
-            } else {
-                std::cout << "[Streamline] slSetVulkanInfo succeeded (code=0, eOk).\n";
             }
-        } else {
-            std::cout << "[Streamline] Interposer proxy active — skipping slSetVulkanInfo (device already hooked via vkCreateDevice).\n";
         }
 
         sl::AdapterInfo adapterInfo{};
@@ -333,10 +329,6 @@ public:
         if (pSlDLSSDSetOptions && pSlDLSSDGetOptimalSettings) {
             rrSup = pSlIsFeatureSupported ? pSlIsFeatureSupported(sl::kFeatureDLSS_RR, adapterInfo) : sl::Result::eOk;
             dlssRRSupported = (rrSup == sl::Result::eOk);
-        } else {
-            std::cerr << "[Streamline] slGetFeatureFunction(DLSS_RR) failed: setOpt=" << int(rGetOpt)
-                      << " (" << slResultName(rGetOpt) << "), getOpt=" << int(rGetSet)
-                      << " (" << slResultName(rGetSet) << ")\n";
         }
 
         fn = nullptr;
@@ -433,15 +425,6 @@ public:
     void markPresentStart()     { if (initialized && pclSupported && currentFrameToken) pSlPCLSetMarker(sl::PCLMarker::ePresentStart, *currentFrameToken); }
     void markPresentEnd()       { if (initialized && pclSupported && currentFrameToken) pSlPCLSetMarker(sl::PCLMarker::ePresentEnd, *currentFrameToken); }
 
-    struct VkResDesc {
-        VkImage image;
-        VkImageView view;
-        VkDeviceMemory mem;
-        VkFormat format;
-        uint32_t width;
-        uint32_t height;
-    };
-
     bool evaluateDlssRR(VkCommandBuffer cmd,
                         const VkResDesc& inColor,
                         const VkResDesc& outColor,
@@ -493,7 +476,7 @@ public:
         sl::Result rOpt = pSlDLSSDSetOptions(viewport, rrOpt);
         if (rOpt != sl::Result::eOk) {
             std::cerr << "[Streamline] slDLSSDSetOptions failed: code=" << int(rOpt)
-                      << " (" << slResultName(rOpt) << ") — falling back to SVGF.\n";
+                      << " (" << slResultName(rOpt) << ") — falling back.\n";
             rrEvalFailedOnce = true;
             return false;
         }
@@ -526,7 +509,7 @@ public:
         sl::Result rConst = pSlSetConstants(consts, *currentFrameToken, viewport);
         if (rConst != sl::Result::eOk) {
             std::cerr << "[Streamline] slSetConstants failed: code=" << int(rConst)
-                      << " (" << slResultName(rConst) << ") — falling back to SVGF.\n";
+                      << " (" << slResultName(rConst) << ") — falling back.\n";
             rrEvalFailedOnce = true;
             return false;
         }
@@ -588,9 +571,7 @@ public:
                 std::cout << "  [" << ti << "] " << tagNames[ti]
                           << " | nativeFormat=" << (res ? res->nativeFormat : 0)
                           << " (" << vkFormatName(res ? res->nativeFormat : 0) << ")"
-                          << " | " << (res ? res->width : 0) << "x" << (res ? res->height : 0)
-                          << " | mips=" << (res ? res->mipLevels : 0)
-                          << " layers=" << (res ? res->arrayLayers : 0) << "\n";
+                          << " | " << (res ? res->width : 0) << "x" << (res ? res->height : 0) << "\n";
             }
             std::cout << "[Streamline] ResourceTag Audit complete: "
                       << (zeroCount == 0 ? "ALL VALID (0 undefined formats)" : "WARNING: UNDEFINED FORMATS DETECTED!") << "\n";
@@ -598,7 +579,7 @@ public:
         sl::Result rTag = pSlSetTagForFrame(*currentFrameToken, viewport, tags, 10, cmd);
         if (rTag != sl::Result::eOk) {
             std::cerr << "[Streamline] slSetTagForFrame failed: code=" << int(rTag)
-                      << " (" << slResultName(rTag) << ") — falling back to SVGF.\n";
+                      << " (" << slResultName(rTag) << ") — falling back.\n";
             rrEvalFailedOnce = true;
             return false;
         }
@@ -607,7 +588,7 @@ public:
         sl::Result rEval = pSlEvaluateFeature(sl::kFeatureDLSS_RR, *currentFrameToken, inputs, 1, cmd);
         if (rEval != sl::Result::eOk) {
             std::cerr << "[Streamline] slEvaluateFeature(DLSS_RR) failed: code=" << int(rEval)
-                      << " (" << slResultName(rEval) << ") — falling back to SVGF.\n";
+                      << " (" << slResultName(rEval) << ") — falling back.\n";
             rrEvalFailedOnce = true;
             return false;
         }
@@ -624,9 +605,16 @@ public:
     bool initPreVulkan() { return false; }
     void* getInterposedVkProcAddr() const { return nullptr; }
     void* getInterposerModule() const { return nullptr; }
-    void initPostVulkan(void*, void*, void*, uint32_t, uint32_t w, uint32_t h, bool = false) { displayW = renderW = w; displayH = renderH = h; }
+    void initPostVulkan(VkInstance, VkPhysicalDevice, VkDevice, uint32_t, uint32_t w, uint32_t h, bool = false) {
+        displayW = renderW = w;
+        displayH = renderH = h;
+    }
     void applyReflexOptions() {}
-    void updateDlssResolution(ReconstructMode = ReconstructMode::Svgf, bool = true) { renderW = displayW; renderH = displayH; pendingReset = true; }
+    void updateDlssResolution(ReconstructMode = ReconstructMode::Svgf, bool = true) {
+        renderW = displayW;
+        renderH = displayH;
+        pendingReset = true;
+    }
     bool isDlssRRActive() const { return false; }
     void beginFrameReflex(uint32_t) {}
     void markSimulationEnd() {}
@@ -634,6 +622,13 @@ public:
     void markRenderSubmitEnd() {}
     void markPresentStart() {}
     void markPresentEnd() {}
+    bool evaluateDlssRR(VkCommandBuffer, const VkResDesc&, const VkResDesc&, const VkResDesc&,
+                        const VkResDesc&, const VkResDesc&, const VkResDesc&, const VkResDesc&,
+                        const VkResDesc&, const VkResDesc&, const VkResDesc&,
+                        const Vec3&, const Vec3&, const Vec3&, const Vec3&,
+                        float, float, float, float, const Mat4&, const Mat4&, bool) {
+        return false;
+    }
     void shutdown() {}
 #endif
 };

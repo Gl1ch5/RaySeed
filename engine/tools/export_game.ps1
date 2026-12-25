@@ -177,8 +177,16 @@ if ($Zig) {
     & $Zig rc $rcPath $ResFile
     if ($LASTEXITCODE -eq 0 -and (Test-Path $ResFile)) { $ResObj = $ResFile }
 
-    $Defs = @("-std=c++17", "-O2", "-DNDEBUG", "-DNOMINMAX", "-DRAYSEED_SHIPPING", "-DVK_USE_PLATFORM_WIN32_KHR", "-D_CRT_SECURE_NO_WARNINGS", "-DRAYSEED_GAME_TITLE=`"$WindowTitle`"")
+    $Defs = @("-std=c++17", "-O2", "-DNDEBUG", "-DNOMINMAX", "-DRAYSEED_SHIPPING", "-DRAYSEED_ENABLE_STREAMLINE", "-DVK_USE_PLATFORM_WIN32_KHR", "-D_CRT_SECURE_NO_WARNINGS", "-DRAYSEED_GAME_TITLE=`"$WindowTitle`"")
     $Incs = @("-Iengine/src", "-Iengine/include", "-Iengine/external", "-Iengine/external/vulkan_include", "-Iengine/external/streamline/include")
+    $NrdLib = ""
+    foreach ($cand in @("engine\external\nrd\_Bin\Release\NRD.lib", "engine\external\nrd\build\Release\NRD.lib", "engine\external\nrd\_Bin\NRD.lib")) {
+        if (Test-Path (Join-Path $RootDir $cand)) { $NrdLib = (Join-Path $RootDir $cand); break }
+    }
+    if ($NrdLib -and (Test-Path (Join-Path $RootDir "engine\external\nrd\Include\NRD.h"))) {
+        $Defs += "-DRAYSEED_ENABLE_NRD"
+        $Incs += "-Iengine/external/nrd/Include"
+    }
 
     Push-Location $RootDir
     $AddonObjs = @()
@@ -206,6 +214,7 @@ if ($Zig) {
     $ExeOut = Join-Path $OutputDir "$SafeName.exe"
     $LinkArgs = @("c++", "-O2", $MainObj) + $AddonObjs
     if ($ResObj) { $LinkArgs += $ResObj }
+    if ($NrdLib) { $LinkArgs += $NrdLib }
     $LinkArgs += @("-o", $ExeOut, "-mwindows", "-luser32", "-lgdi32", "-lws2_32", "-ladvapi32", "-lole32", "-lshell32", "-limm32", "-ldwmapi")
     & $Zig @LinkArgs
     if ($LASTEXITCODE -ne 0) { Pop-Location; exit 1 }
@@ -220,6 +229,13 @@ Write-Host "[RaySeed Export] Packaging runtime assets into $OutputDir..."
 $BinDir = Join-Path $RootDir "engine\bin"
 if (Test-Path $BinDir) {
     Get-ChildItem -Path $BinDir -Filter "*.dll" | Copy-Item -Destination $OutputDir -Force
+}
+foreach ($nrdDll in @("engine\external\nrd\_Bin\Release\NRD.dll", "engine\external\nrd\build\Release\NRD.dll")) {
+    $srcNrdDll = Join-Path $RootDir $nrdDll
+    if ((Test-Path $srcNrdDll) -and (-not (Test-Path (Join-Path $OutputDir "NRD.dll")))) {
+        Copy-Item -Force $srcNrdDll (Join-Path $OutputDir "NRD.dll")
+        break
+    }
 }
 
 $DstShaders = Join-Path $OutputDir "engine\shaders"

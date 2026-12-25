@@ -6,6 +6,8 @@
 #include "scene.hpp"
 #include "addon_host.hpp"
 #include "streamline_bridge.hpp"
+#include "nrd_bridge.hpp"
+#include "upscaler_bridge.hpp"
 #include "vk_loader.hpp"
 #include "rt_accel.hpp"
 #if defined(_WIN32) && defined(AETHER_ENABLE_IMGUI)
@@ -44,10 +46,18 @@ struct GpuBuffer {
     VkDeviceSize size = 0;
 };
 
+struct RendererInitOptions {
+    bool forceSwBvh = false;
+    bool enableValidation = false;
+    bool headless = false;
+};
+
 class VulkanRenderer {
 public:
     VkApi vk;
     StreamlineBridge sl;
+    NrdBridge nrd;
+    UpscalerBridge upscaler;
 
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice physDevice = VK_NULL_HANDLE;
@@ -84,6 +94,9 @@ public:
     bool fenceInFlight = false;
     bool deviceLost = false;
     bool dlssResetPending = true;
+    bool nrdResetPending = true;
+    bool headlessMode = false;
+    bool validationEnabled = false;
 
     // Buffers
     GpuBuffer uboBuf;
@@ -124,6 +137,13 @@ public:
     GpuImage gRrNormals;
     GpuImage gRrRoughness;
     GpuImage gSpecHitDist;
+    // NVIDIA NRD buffers (renderW x renderH)
+    GpuImage gNrdViewZ;
+    GpuImage gNrdNormalRough;
+    GpuImage gNrdDiffIn;
+    GpuImage gNrdSpecIn;
+    GpuImage gNrdDiffOut;
+    GpuImage gNrdSpecOut;
 
     // Display-resolution images (displayW x displayH)
     GpuImage imgHdrOutput; // DLSS SR output
@@ -171,12 +191,17 @@ public:
     VkPipeline pipeGBuffer = VK_NULL_HANDLE;
     VkPipeline pipePathTrace = VK_NULL_HANDLE;
     VkPipeline pipePtDenoise = VK_NULL_HANDLE;
+    VkPipeline pipeNrdComposite = VK_NULL_HANDLE;
     VkPipeline pipeAutoExp = VK_NULL_HANDLE;
     VkPipeline pipePost = VK_NULL_HANDLE;
 
     uint32_t frameIndex = 0;
     int pingPong = 0;
     Mat4 prevViewProj{};
+    Mat4 prevWorldToView{};
+    Mat4 prevViewToClip{};
+    float prevJitterX = 0.0f;
+    float prevJitterY = 0.0f;
 
     static constexpr size_t MAX_OBJECTS = aether::MAX_OBJECTS;
     static constexpr size_t MAX_MATERIALS = aether::MAX_MATERIALS;
@@ -668,6 +693,7 @@ public:
         ok &= loadSpvPipeline(sdir + "/gbuffer.comp.spv",          pipeGBuffer);
         ok &= loadSpvPipeline(sdir + "/pathtrace.comp.spv",        pipePathTrace);
         ok &= loadSpvPipeline(sdir + "/pt_denoise.comp.spv",       pipePtDenoise);
+        ok &= loadSpvPipeline(sdir + "/nrd_composite.comp.spv",    pipeNrdComposite);
         ok &= loadSpvPipeline(sdir + "/auto_exposure.comp.spv",    pipeAutoExp);
         ok &= loadSpvPipeline(sdir + "/postprocess.comp.spv",      pipePost);
         return ok;
@@ -676,12 +702,14 @@ public:
     void syncRenderResolution(bool clearEvalFailure = true) {
         sl.updateDlssResolution(reconstructMode, clearEvalFailure);
         dlssResetPending = true;
+        nrdResetPending = true;
         if (sl.renderW != renderW || sl.renderH != renderH) {
             vk.vkDeviceWaitIdle(device);
             destroyRenderResTargets();
             renderW = sl.renderW;
             renderH = sl.renderH;
             createRenderResTargets();
+            if (nrd.isAvailable()) nrd.resize(renderW, renderH);
             updateAllDescriptorSets();
             frameIndex = 0;
         }
@@ -691,18 +719,23 @@ public:
         if (sl.dlssMode == mode) return;
         sl.dlssMode = mode;
         dlssResetPending = true;
+        nrdResetPending = true;
         syncRenderResolution();
     }
 
     void setReconstructMode(ReconstructMode mode) {
         if (reconstructMode == mode) return;
         reconstructMode = mode;
+        if (mode == ReconstructMode::NrdRelax) nrd.settings.useRelax = true;
+        else if (mode == ReconstructMode::NrdReblur) nrd.settings.useRelax = false;
         dlssResetPending = true;
+        nrdResetPending = true;
         syncRenderResolution();
         frameIndex = 0;
-        std::cout << "[RaySeed] Reconstruct switched to: " << reconstructModeName(reconstructMode)
-                  << (reconstructMode == ReconstructMode::DlssRR && !sl.dlssRRSupported ? " (fallback -> SVGF)" : "")
-                  << "\n";
+        const char* fb = "";
+        if (reconstructMode == ReconstructMode::DlssRR && !sl.dlssRRSupported) fb = " (fallback -> SVGF)";
+        else if ((reconstructMode == ReconstructMode::NrdReblur || reconstructMode == ReconstructMode::NrdRelax) && !nrd.isAvailable()) fb = " (NRD not built -> fallback SVGF)";
+        std::cout << "[RaySeed] Reconstruct switched to: " << reconstructModeName(reconstructMode) << fb << "\n";
     }
 
     void setRrPreset(RrPreset preset) {
@@ -732,15 +765,21 @@ public:
 #ifdef _WIN32
               , HINSTANCE hInst = nullptr, HWND hwnd = nullptr
 #endif
+              , const RendererInitOptions& opts = {}
     ) {
         displayW = renderW = w;
         displayH = renderH = h;
         shaderDir = shadersPath;
+        headlessMode = opts.headless;
+        validationEnabled = false;
 
         // 1. Initialize NVIDIA Streamline STRICTLY BEFORE vkCreateInstance!
-        sl.initPreVulkan();
-        if (!vk.loadLibrary(sl.getInterposedVkProcAddr(), sl.getInterposerModule())) {
-            // Fallback to direct vulkan-1.dll if interposer failed
+        if (!headlessMode) {
+            sl.initPreVulkan();
+        }
+        if (!vk.loadLibrary(headlessMode ? nullptr : sl.getInterposedVkProcAddr(),
+                            headlessMode ? nullptr : sl.getInterposerModule())) {
+            // Fallback to direct Vulkan loader if interposer failed
             if (!vk.loadLibrary(nullptr, nullptr)) return false;
         }
 
@@ -753,15 +792,39 @@ public:
 
         std::vector<const char*> instExts;
 #ifdef _WIN32
-        if (hwnd) {
+        if (!headlessMode && hwnd) {
             instExts.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
             instExts.push_back(VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
         }
 #endif
+        std::vector<const char*> instLayers;
+        if (opts.enableValidation && vk.vkEnumerateInstanceLayerProperties) {
+            uint32_t lCount = 0;
+            vk.vkEnumerateInstanceLayerProperties(&lCount, nullptr);
+            std::vector<VkLayerProperties> availLayers(lCount);
+            if (lCount > 0) vk.vkEnumerateInstanceLayerProperties(&lCount, availLayers.data());
+            bool foundVal = false;
+            for (const auto& lp : availLayers) {
+                if (std::strcmp(lp.layerName, "VK_LAYER_KHRONOS_validation") == 0) {
+                    foundVal = true;
+                    break;
+                }
+            }
+            if (foundVal) {
+                instLayers.push_back("VK_LAYER_KHRONOS_validation");
+                validationEnabled = true;
+                std::cout << "[RaySeed] Enabled VK_LAYER_KHRONOS_validation\n";
+            } else {
+                std::cout << "[RaySeed] VK_LAYER_KHRONOS_validation not installed — continuing without validation layer.\n";
+            }
+        }
+
         VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
         ici.pApplicationInfo = &app;
         ici.enabledExtensionCount = uint32_t(instExts.size());
         ici.ppEnabledExtensionNames = instExts.data();
+        ici.enabledLayerCount = uint32_t(instLayers.size());
+        ici.ppEnabledLayerNames = instLayers.empty() ? nullptr : instLayers.data();
         if (vk.vkCreateInstance(&ici, nullptr, &instance) != VK_SUCCESS) {
             std::cerr << "[RaySeed] vkCreateInstance failed\n";
             return false;
@@ -769,7 +832,7 @@ public:
         vk.loadInstance(instance);
 
 #ifdef _WIN32
-        if (hwnd) {
+        if (!headlessMode && hwnd) {
             VkWin32SurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
             sci.hinstance = hInst;
             sci.hwnd = hwnd;
@@ -841,7 +904,8 @@ public:
                 }
                 return false;
             };
-            if (hasExt(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+            if (!opts.forceSwBvh &&
+                hasExt(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
                 hasExt(VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
                 hasExt(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME)) {
                 hwRtSupported = true;
@@ -939,13 +1003,36 @@ public:
         vk.loadDevice(device);
         vk.vkGetDeviceQueue(device, queueFamily, 0, &queue);
 
-        // 2. Hand Vulkan device to Streamline and query optimal DLSS RR render resolution!
-        sl.initPostVulkan(instance, physDevice, device, queueFamily, displayW, displayH, vk.usingStreamlineInterposer);
-        reconstructMode = sl.dlssRRSupported ? ReconstructMode::DlssRR : ReconstructMode::Svgf;
+        // 2. Hand Vulkan device to Streamline, NRD, and AMD FSR Upscaler hook
+        if (!headlessMode) {
+            sl.initPostVulkan(instance, physDevice, device, queueFamily, displayW, displayH, vk.usingStreamlineInterposer);
+        } else {
+            sl.displayW = displayW;
+            sl.displayH = displayH;
+            sl.renderW = displayW;
+            sl.renderH = displayH;
+        }
+        nrd.init(&vk, physDevice, device, displayW, displayH);
+        upscaler.init(instance, physDevice, device);
+
+        // Auto-select denoiser: DLSS-RR (Windows RTX) -> NRD REBLUR (if compiled) -> SVGF
+        if (sl.dlssRRSupported) {
+            reconstructMode = ReconstructMode::DlssRR;
+        } else if (nrd.isAvailable()) {
+            reconstructMode = ReconstructMode::NrdReblur;
+        } else {
+            reconstructMode = ReconstructMode::Svgf;
+        }
+        upscaler.activeMode = (reconstructMode == ReconstructMode::DlssRR && sl.dlssRRSupported)
+            ? UpscalerMode::DlssRR : UpscalerMode::None;
         sl.updateDlssResolution(reconstructMode);
         renderW = sl.renderW;
         renderH = sl.renderH;
+        if (nrd.isAvailable() && (nrd.width != renderW || nrd.height != renderH)) {
+            nrd.resize(renderW, renderH);
+        }
         std::cout << "[RaySeed] Pure Path Tracing v4.3 | Reconstruct: " << reconstructModeName(reconstructMode)
+                  << " | NRD: " << (nrd.isAvailable() ? "READY" : "OFF")
                   << " | SPP: " << ptSpp << " | Bounces: " << ptBounces << "\n";
 
         VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -1051,7 +1138,7 @@ public:
         }
         createDescriptorsAndPipelines();
 #if defined(_WIN32) && defined(AETHER_ENABLE_IMGUI)
-        if (hwnd && swapchain) {
+        if (!headlessMode && hwnd && swapchain) {
             initImGui(hwnd);
         }
 #endif
@@ -1365,12 +1452,14 @@ public:
 
         createDisplayResTargets();
         createRenderResTargets();
+        if (nrd.isAvailable()) nrd.resize(renderW, renderH);
         updateAllDescriptorSets();
         if (hud) {
             hud->init(displayW, displayH, "engine/assets/fonts");
         }
         frameIndex = 0;
         dlssResetPending = true;
+        nrdResetPending = true;
         swapchainNeedsRecreate = false;
         std::cout << "[RaySeed] Resized display to " << displayW << "x" << displayH
                   << " (render " << renderW << "x" << renderH << ")\n";
@@ -1395,6 +1484,12 @@ public:
         createStorageImage(gRrNormals,     renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(gRrRoughness,   renderW, renderH, VK_FORMAT_R16_SFLOAT);
         createStorageImage(gSpecHitDist,   renderW, renderH, VK_FORMAT_R16_SFLOAT);
+        createStorageImage(gNrdViewZ,      renderW, renderH, VK_FORMAT_R32_SFLOAT);
+        createStorageImage(gNrdNormalRough,renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(gNrdDiffIn,     renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(gNrdSpecIn,     renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(gNrdDiffOut,    renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(gNrdSpecOut,    renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
     }
 
     void destroyRenderResTargets() {
@@ -1414,6 +1509,12 @@ public:
         destroyImage(gRrNormals);
         destroyImage(gRrRoughness);
         destroyImage(gSpecHitDist);
+        destroyImage(gNrdViewZ);
+        destroyImage(gNrdNormalRough);
+        destroyImage(gNrdDiffIn);
+        destroyImage(gNrdSpecIn);
+        destroyImage(gNrdDiffOut);
+        destroyImage(gNrdSpecOut);
     }
 
     void createDisplayResTargets() {
@@ -1464,6 +1565,9 @@ public:
         bindings.push_back({40, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         bindings.push_back({41, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         bindings.push_back({42, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        for (uint32_t i = 43; i <= 48; ++i) {
+            bindings.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        }
 
         VkDescriptorSetLayoutCreateInfo dlci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         dlci.bindingCount = uint32_t(bindings.size());
@@ -1478,7 +1582,7 @@ public:
         std::vector<VkDescriptorPoolSize> sizes = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 84},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 80},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 28}
         };
         if (hwRtSupported) {
@@ -1513,18 +1617,19 @@ public:
                 {bvhBuf.buffer, 0, bvhBuf.size}
             };
 
-            VkImageView imgViews[22] = {
+            VkImageView imgViews[28] = {
                 gAlbedoMetal.view, gNormalRough.view, gWorldPosDepth.view, gEmissiveCoat.view, // 4..7
                 imgDummy.view, imgDummy.view, imgDummy.view,                                   // 8..10 (unused)
                 gDepth.view, gMotionVec.view, gReactiveMask.view, imgDummy.view,               // 11..14
                 imgFinal.view,                                                                 // 15
                 imgHistRefl[inIdx].view, imgHistRefl[outIdx].view,                             // 17..18
                 imgHdrInput.view, imgHdrOutput.view, imgHud.view,                              // 21..23
-                gRrAlbedo.view, gRrSpecAlbedo.view, gRrNormals.view, gRrRoughness.view, gSpecHitDist.view // 29..33
+                gRrAlbedo.view, gRrSpecAlbedo.view, gRrNormals.view, gRrRoughness.view, gSpecHitDist.view, // 29..33
+                gNrdViewZ.view, gNrdNormalRough.view, gNrdDiffIn.view, gNrdSpecIn.view, gNrdDiffOut.view, gNrdSpecOut.view // 43..48
             };
-            uint32_t imgBindings[22] = {4,5,6,7, 8,9,10, 11,12,13,14, 15, 17,18, 21,22,23, 29,30,31,32,33};
-            VkDescriptorImageInfo iInfos[22]{};
-            for (int i = 0; i < 22; ++i) iInfos[i] = {VK_NULL_HANDLE, imgViews[i], VK_IMAGE_LAYOUT_GENERAL};
+            uint32_t imgBindings[28] = {4,5,6,7, 8,9,10, 11,12,13,14, 15, 17,18, 21,22,23, 29,30,31,32,33, 43,44,45,46,47,48};
+            VkDescriptorImageInfo iInfos[28]{};
+            for (int i = 0; i < 28; ++i) iInfos[i] = {VK_NULL_HANDLE, imgViews[i], VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo hdriInfo{hdriSampler, imgHdri.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorImageInfo pbrInfos[3] = {
                 {pbrSampler, imgPbrAlbedo.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -1532,7 +1637,7 @@ public:
                 {pbrSampler, imgPbrRough.view,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
             };
 
-            std::vector<VkWriteDescriptorSet> writes(hwRtSupported ? 42 : 40);
+            std::vector<VkWriteDescriptorSet> writes(hwRtSupported ? 48 : 46);
             uint32_t wi = 0;
             uint32_t bufBindings[5] = {0, 1, 2, 3, 28};
             for (int i = 0; i < 5; ++i) {
@@ -1544,7 +1649,7 @@ public:
                 writes[wi].pBufferInfo = &bInfos[i];
                 wi++;
             }
-            for (int i = 0; i < 22; ++i) {
+            for (int i = 0; i < 28; ++i) {
                 writes[wi].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 writes[wi].dstSet = descSets[p];
                 writes[wi].dstBinding = imgBindings[i];
@@ -1723,9 +1828,10 @@ public:
                 outReset = true;
                 scene.resetHistory = false;
             }
-            if (dlssResetPending || frameIndex == 0) {
+            if (dlssResetPending || nrdResetPending || frameIndex == 0) {
                 outReset = true;
                 dlssResetPending = false;
+                nrdResetPending = false;
             }
             scene.geometryDirty = false;
             scene.dirty = false;
@@ -1787,8 +1893,10 @@ public:
         float aspect = float(displayW) / float(displayH);
 
         bool useDlssRR = (reconstructMode == ReconstructMode::DlssRR && sl.isDlssRRActive() && env.debugMode == 0);
-        bool useSvgf   = (!useDlssRR && reconstructMode != ReconstructMode::Off && env.debugMode == 0);
-        bool useHdrOut = (useDlssRR || useSvgf);
+        bool useNrd    = ((reconstructMode == ReconstructMode::NrdReblur || reconstructMode == ReconstructMode::NrdRelax) && nrd.isAvailable() && env.debugMode == 0);
+        bool useSvgf   = (!useDlssRR && !useNrd && reconstructMode != ReconstructMode::Raw && env.debugMode == 0);
+        bool useHdrOut = (useDlssRR || useNrd || useSvgf);
+        bool useRelax  = (reconstructMode == ReconstructMode::NrdRelax);
 
         // Halton(2,3) subpixel jitter in [-0.5, 0.5] px when DLSS RR is active AND enableJitter is ON
         if (useDlssRR && enableJitter) {
@@ -1813,8 +1921,8 @@ public:
         ubo.sunDir_intensity = Vec4(normalize(env.sunDir), env.sunIntensity);
         ubo.sunColor_fogDensity = Vec4(env.sunColor, 0.0f);
         ubo.skyTop_giStrength = Vec4(Vec3(env.hdriYaw, outJitterX, outJitterY), env.giStrength);
-        // bit 0: read imgHdrOutput (DLSS RR or SVGF), bit 1: LODs ON, bit 2: Pure PT active, bit 3: imgHdrOutput at displayW x displayH
-        float modeFlags = float((useHdrOut ? 1 : 0) + (lodEnabled ? 2 : 0) + 4 + (useDlssRR ? 8 : 0));
+        // bit 0: read imgHdrOutput (DLSS RR, NRD, or SVGF), bit 1: LODs ON, bit 2: Pure PT active, bit 3: imgHdrOutput at displayW x displayH, bit 4: NRD RELAX
+        float modeFlags = float((useHdrOut ? 1 : 0) + (lodEnabled ? 2 : 0) + 4 + (useDlssRR ? 8 : 0) + (useRelax ? 16 : 0));
         ubo.skyHorizon_reflStr = Vec4(Vec3(float(displayW), float(displayH), modeFlags), env.reflStrength);
         ubo.renderParams = Vec4(float(renderW), float(renderH), float(lastObjCount), float(lastLightCount));
         ubo.flags = Vec4(float(env.debugMode), float(ptSpp), 0.92f, env.exposure);
@@ -1931,6 +2039,9 @@ public:
         ensureGeneral(gRrAlbedo);      ensureGeneral(gRrSpecAlbedo);
         ensureGeneral(gRrNormals);     ensureGeneral(gRrRoughness);
         ensureGeneral(gSpecHitDist);
+        ensureGeneral(gNrdViewZ);      ensureGeneral(gNrdNormalRough);
+        ensureGeneral(gNrdDiffIn);     ensureGeneral(gNrdSpecIn);
+        ensureGeneral(gNrdDiffOut);    ensureGeneral(gNrdSpecOut);
 
         auto writeTs = [&](uint32_t idx) {
             if (tsQueryPool && vk.vkCmdWriteTimestamp) {
@@ -2081,6 +2192,72 @@ public:
             vk.vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &descSets[pingPong], 0, nullptr);
         }
 #endif
+        // Pass 3b: NVIDIA NRD (REBLUR / RELAX) on Windows & Linux when compiled with -DRAYSEED_ENABLE_NRD
+        if (!rrSucceeded && (reconstructMode == ReconstructMode::NrdReblur || reconstructMode == ReconstructMode::NrdRelax) &&
+            nrd.isAvailable() && curDebugMode == 0) {
+            Vec3 r, u, f;
+            cam.getBasis(r, u, f);
+            float tanHalfFov = std::tan(cam.fovDeg * 0.5f * 3.14159265f / 180.0f);
+            float aspect = float(displayW) / float(displayH);
+            // Build worldToView & viewToClip matching Mat4::lookAtPerspective
+            Mat4 w2v{};
+            w2v.m[0] = r.x;  w2v.m[4] = r.y;  w2v.m[8]  = r.z;  w2v.m[12] = -dot(r, cam.position);
+            w2v.m[1] = u.x;  w2v.m[5] = u.y;  w2v.m[9]  = u.z;  w2v.m[13] = -dot(u, cam.position);
+            w2v.m[2] = f.x;  w2v.m[6] = f.y;  w2v.m[10] = f.z;  w2v.m[14] = -dot(f, cam.position);
+            w2v.m[3] = 0.0f; w2v.m[7] = 0.0f; w2v.m[11] = 0.0f; w2v.m[15] = 1.0f;
+            const float zn = 0.05f, zf = 600.0f;
+            Mat4 v2c{};
+            std::memset(v2c.m, 0, sizeof(v2c.m));
+            v2c.m[0]  = 1.0f / (tanHalfFov * aspect);
+            v2c.m[5]  = 1.0f / tanHalfFov;
+            v2c.m[10] = zf / (zf - zn);
+            v2c.m[11] = 1.0f;
+            v2c.m[14] = -(zf * zn) / (zf - zn);
+
+            if (frameIndex == 0 || resetHist) {
+                prevWorldToView = w2v;
+                prevViewToClip = v2c;
+                prevJitterX = jx;
+                prevJitterY = jy;
+            }
+            nrd.settings.useRelax = (reconstructMode == ReconstructMode::NrdRelax);
+            auto mkNrdImg = [](const GpuImage& g) {
+                return NrdVkImageDesc{g.image, g.view, g.format, g.width, g.height};
+            };
+            NrdFrameInputs ni{};
+            ni.viewZ         = mkNrdImg(gNrdViewZ);
+            ni.normalRough   = mkNrdImg(gNrdNormalRough);
+            ni.motionVec     = mkNrdImg(gMotionVec);
+            ni.diffRadiance  = mkNrdImg(gNrdDiffIn);
+            ni.specRadiance  = mkNrdImg(gNrdSpecIn);
+            ni.outDiff       = mkNrdImg(gNrdDiffOut);
+            ni.outSpec       = mkNrdImg(gNrdSpecOut);
+            ni.worldToView     = w2v;
+            ni.worldToViewPrev = prevWorldToView;
+            ni.viewToClip      = v2c;
+            ni.viewToClipPrev  = prevViewToClip;
+            ni.jitterX     = jx;
+            ni.jitterY     = jy;
+            ni.jitterPrevX = prevJitterX;
+            ni.jitterPrevY = prevJitterY;
+            ni.frameIndex   = frameIndex;
+            ni.resetHistory = resetHist;
+
+            if (nrd.evaluate(cmdBuf, ni)) {
+                vk.vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &descSets[pingPong], 0, nullptr);
+                if (pipeNrdComposite) {
+                    vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeNrdComposite);
+                    vk.vkCmdDispatch(cmdBuf, rgx, rgy, 1);
+                    computeBarrier();
+                }
+                rrSucceeded = true;
+            }
+            prevWorldToView = w2v;
+            prevViewToClip  = v2c;
+            prevJitterX = jx;
+            prevJitterY = jy;
+        }
+
         bool dlssFallbackOccurred = (rrAttempted && !rrSucceeded);
         if (dlssFallbackOccurred && uboBuf.mapped) {
             // Clear bit 3 (hdrOutFullRes) so auto_exposure & postprocess sample SVGF output at renderW x renderH
@@ -2088,8 +2265,8 @@ public:
             int mf = int(uboPtr->skyHorizon_reflStr.z + 0.5f) & ~8;
             uboPtr->skyHorizon_reflStr.z = float(mf);
         }
-        if (!rrSucceeded && reconstructMode != ReconstructMode::Off && curDebugMode == 0) {
-            // Built-in SVGF Bilinear Temporal + 9-tap À-Trous Edge-Aware Bilateral Denoiser -> imgHdrOutput
+        if (!rrSucceeded && reconstructMode != ReconstructMode::Raw && curDebugMode == 0) {
+            // Built-in SVGF Bilinear Temporal + 9-tap A-Trous Edge-Aware Bilateral Denoiser -> imgHdrOutput
             vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipePtDenoise);
             vk.vkCmdDispatch(cmdBuf, rgx, rgy, 1);
             computeBarrier();
@@ -2192,9 +2369,12 @@ public:
             std::cerr << "[RaySeed] vkQueueSubmit failed: VkResult=" << int(subRes) << "\n";
             if (subRes == VK_ERROR_DEVICE_LOST) {
                 deviceLost = true;
-            } else {
+            }
+#ifdef _WIN32
+            else {
                 swapchainNeedsRecreate = true;
             }
+#endif
             return false;
         }
         fenceInFlight = true;
@@ -2273,8 +2453,10 @@ public:
     void shutdown() {
         if (!device) return;
         vk.vkDeviceWaitIdle(device);
-        // Shutdown Streamline strictly BEFORE vkDestroyDevice (per checklist!)
+        // Shutdown Streamline, NRD, and Upscaler strictly BEFORE vkDestroyDevice
         sl.shutdown();
+        nrd.shutdown();
+        upscaler.shutdown();
 
         if (pipeGBuffer) vk.vkDestroyPipeline(device, pipeGBuffer, nullptr);
         if (pipePathTrace) vk.vkDestroyPipeline(device, pipePathTrace, nullptr);
@@ -2282,6 +2464,7 @@ public:
         shutdownImGui();
 #endif
         if (pipePtDenoise) vk.vkDestroyPipeline(device, pipePtDenoise, nullptr);
+        if (pipeNrdComposite) vk.vkDestroyPipeline(device, pipeNrdComposite, nullptr);
         if (pipeAutoExp) vk.vkDestroyPipeline(device, pipeAutoExp, nullptr);
         if (pipePost) vk.vkDestroyPipeline(device, pipePost, nullptr);
         if (descPool) vk.vkDestroyDescriptorPool(device, descPool, nullptr);
@@ -2346,6 +2529,7 @@ public:
         if (cmdPool) vk.vkDestroyCommandPool(device, cmdPool, nullptr);
         vk.vkDestroyDevice(device, nullptr);
         vk.vkDestroyInstance(instance, nullptr);
+        vk.unloadLibrary();
         device = VK_NULL_HANDLE;
     }
 

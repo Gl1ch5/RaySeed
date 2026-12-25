@@ -1,10 +1,12 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
+#include "nrd_pack.glsl"
 
 // RaySeed — Pure Multi-Bounce Path Tracing Compute Shader
-// Features: GGX Direct Sun Specular (makes metallic prototype stripes sparkle!),
-// Multi-Bounce Diffuse + Specular GI, Optional Generic Clearcoat, NEE, HW RT / SW BVH.
+// Features: GGX Direct Sun Specular, Multi-Bounce Diffuse + Specular GI,
+// Demodulated Diffuse/Specular NRD inputs (hitT = 1st bounce, 0 when branch skipped, emissive kept separate),
+// Optional Generic Clearcoat, NEE, HW RT / SW BVH.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(rgba16f, binding = 4)  readonly  uniform image2D gAlbedoMetal;
@@ -14,6 +16,9 @@ layout(rgba16f, binding = 7)  readonly  uniform image2D gEmissiveCoat;
 
 layout(rgba16f, binding = 21) writeonly uniform image2D imgHdrInput;
 layout(r16f,    binding = 33) writeonly uniform image2D gSpecHitDist;
+layout(r32f,    binding = 43) readonly  uniform image2D gNrdViewZ;
+layout(rgba16f, binding = 45) writeonly uniform image2D gNrdDiffIn;
+layout(rgba16f, binding = 46) writeonly uniform image2D gNrdSpecIn;
 
 float ignNoise(vec2 p, uint frame) {
     vec2 pf = p + 5.588238 * float(frame & 255u);
@@ -113,7 +118,7 @@ vec3 traceIndirectPath(vec3 ro, vec3 rd, int maxBounces, inout uint seed, out fl
             rad += throughput * min(sampleHdri(rd), vec3(10.0));
             break;
         }
-        if (b == 0) firstHitDist = h.t;
+        if (b == 0) firstHitDist = max(h.t, 0.0);
 
         vec3 hp = ro + rd * h.t;
         vec3 hn = h.normal;
@@ -193,8 +198,10 @@ void main() {
             ubo.camRight_aspect.xyz * (ndc.x * ubo.camRight_aspect.w * ubo.camPos_fov.w) +
             ubo.camUp_time.xyz * (ndc.y * ubo.camPos_fov.w)
         );
-        imageStore(imgHdrInput, px, vec4(sampleHdri(rd), 1.0));
+        imageStore(imgHdrInput,  px, vec4(sampleHdri(rd), 1.0));
         imageStore(gSpecHitDist, px, vec4(MAX_DIST, 0.0, 0.0, 0.0));
+        imageStore(gNrdDiffIn,   px, vec4(0.0));
+        imageStore(gNrdSpecIn,   px, vec4(0.0));
         return;
     }
 
@@ -230,6 +237,8 @@ void main() {
 
     vec3 diffAccum = vec3(0.0);
     vec3 specAccum = vec3(0.0);
+    float diffDistAccum = 0.0;
+    float diffSamples = 0.0;
     float specDistAccum = 0.0;
     float specSamples = 0.0;
 
@@ -267,20 +276,31 @@ void main() {
             if (specWeightFactor > 0.0) {
                 float sHit = MAX_DIST;
                 specAccum += traceIndirectPath(p + N * 0.015, specDir, maxBounces, seed, sHit) * (specWeightFactor / max(pSpec, 0.15));
-                specDistAccum += sHit;
+                // 1st-bounce hitT only (non-negative, no primary distance, NOT divided by PDF)
+                specDistAccum += max(sHit, 0.0);
                 specSamples += 1.0;
             }
         } else {
             vec3 diffDir = sampleCosineHemisphere(N, u1, u2);
-            float dHit = 0.0;
+            float dHit = MAX_DIST;
             diffAccum += traceIndirectPath(p + N * 0.015, diffDir, maxBounces, seed, dHit) / max(1.0 - pSpec, 0.15);
+            diffDistAccum += max(dHit, 0.0);
+            diffSamples += 1.0;
         }
     }
 
     float invSpp = 1.0 / float(spp);
     vec3 diffGI = diffAccum * invSpp * ubo.skyTop_giStrength.w;
     vec3 specRefl = specAccum * invSpp * ubo.skyHorizon_reflStr.w;
+
+    // For DLSS-RR guide: default to MAX_DIST when no spec sample; for NRD stochastic BRDF: hitT = 0.0 when branch skipped!
     float specHitDist = (specSamples > 0.5) ? (specDistAccum / specSamples) : MAX_DIST;
+    float nrdDiffHitT = (diffSamples > 0.5) ? (diffDistAccum / diffSamples) : 0.0;
+    float nrdSpecHitT = (specSamples > 0.5) ? (specDistAccum / specSamples) : 0.0;
+
+    // Demodulated diffuse & specular radiance for NRD (emissive kept strictly separate in gEmissiveCoat.rgb)
+    vec3 diffDemod = max(directDiff + diffGI, vec3(0.0));
+    vec3 specDemod = max(directSpec * ubo.worldParams.z / max(F, vec3(0.02)) + specRefl, vec3(0.0));
 
     vec3 hdr = albedo * kD * (directDiff + diffGI) + directSpec * ubo.worldParams.z + specRefl * F + emissive;
 
@@ -292,6 +312,7 @@ void main() {
         vec3 coatRefl = traceIndirectPath(p + N * 0.012, reflect(-V, N), min(maxBounces, 2), seed, cHit) * ubo.skyHorizon_reflStr.w;
         hdr = hdr * (1.0 - coatF * 0.5) + coatRefl * coatF;
         specHitDist = mix(specHitDist, cHit, 0.5);
+        if (specSamples > 0.5) nrdSpecHitT = mix(nrdSpecHitT, max(cHit, 0.0), 0.5);
     }
 
     // Subtle aerial perspective haze when enabled
@@ -309,6 +330,12 @@ void main() {
     else if (dbg == 5) hdr = vec3(rough);
     else if (dbg == 6) hdr = directDiff + directSpec;
 
-    imageStore(imgHdrInput, px, vec4(max(hdr, vec3(0.0)), 1.0));
+    int modeFlags = int(ubo.skyHorizon_reflStr.z + 0.5);
+    bool useRelax = ((modeFlags & 16) != 0);
+    float viewZ = imageLoad(gNrdViewZ, px).r;
+
+    imageStore(imgHdrInput,  px, vec4(max(hdr, vec3(0.0)), 1.0));
     imageStore(gSpecHitDist, px, vec4(clamp(specHitDist, 0.0, 65000.0), 0.0, 0.0, 0.0));
+    imageStore(gNrdDiffIn,   px, rsNrdPackRadiance(diffDemod, nrdDiffHitT, viewZ, 1.0, useRelax));
+    imageStore(gNrdSpecIn,   px, rsNrdPackRadiance(specDemod, nrdSpecHitT, viewZ, rough, useRelax));
 }

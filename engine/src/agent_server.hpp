@@ -1,11 +1,19 @@
 #pragma once
-#ifdef _WIN32
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
+#ifdef _WIN32
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #include <winsock2.h>
+  #include <ws2tcpip.h>
+#else
+  #include <arpa/inet.h>
+  #include <netinet/in.h>
+  #include <sys/socket.h>
+  #include <sys/time.h>
+  #include <unistd.h>
 #endif
-#include <winsock2.h>
-#include <ws2tcpip.h>
+
 #include "json_lite.hpp"
 #include "scene.hpp"
 #include "addon_host.hpp"
@@ -22,14 +30,43 @@
 
 namespace aether {
 
+// Cross-platform virtual key indices (identical to Win32 VK_* constants)
+constexpr int RS_KEY_SHIFT   = 0x10;
+constexpr int RS_KEY_CONTROL = 0x11;
+constexpr int RS_KEY_SPACE   = 0x20;
+constexpr int RS_KEY_LEFT    = 0x25;
+constexpr int RS_KEY_UP      = 0x26;
+constexpr int RS_KEY_RIGHT   = 0x27;
+constexpr int RS_KEY_DOWN    = 0x28;
+
 // Clean zero-dependency HTTP/JSON-RPC server for AI agents (http://127.0.0.1:7777).
 // Endpoints:
 //   GET  /api/state       -> telemetry, camera, environment, renderer status
 //   GET  /api/objects     -> compact list of scene objects
-//   GET  /api/screenshot  -> BMP frame (optional ?pass=0..6)
-//   POST /api/command     -> {"action":"setCamera|spawn|remove|reloadShaders|setDlss|setSpp|setBounces|setDebug|setEnv|setScene", ...}
+//   GET  /api/screenshot  -> BMP frame (optional ?pass=0..7)
+//   POST /api/command     -> {"action":"setCamera|spawn|remove|reloadShaders|setDlss|setReconstructMode|setSpp|setBounces|setDebug|setEnv|step|injectInput", ...}
 class AgentServer {
 public:
+#ifdef _WIN32
+    using SocketHandle = SOCKET;
+    static constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
+    static constexpr int kShutBoth = SD_BOTH;
+    using SockLenType = int;
+#else
+    using SocketHandle = int;
+    static constexpr SocketHandle kInvalidSocket = -1;
+    static constexpr int kShutBoth = SHUT_RDWR;
+    using SockLenType = socklen_t;
+#endif
+
+    static void closeSocketRaw(SocketHandle s) {
+#ifdef _WIN32
+        closesocket(s);
+#else
+        ::close(s);
+#endif
+    }
+
     Scene* scene = nullptr;
     AddonHost* addonHost = nullptr;
     std::atomic<uint64_t> frameId{0};
@@ -55,6 +92,7 @@ public:
         syntheticMouseDx = 0.0f;
         syntheticMouseDy = 0.0f;
     }
+
     std::atomic<bool> running{false};
     std::atomic<float> currentFps{0.0f};
     std::atomic<float> currentFrameMs{0.0f};
@@ -62,8 +100,8 @@ public:
     std::atomic<float> gpuMsGBuffer{0.0f}, gpuMsPathTrace{0.0f}, gpuMsReconstruct{0.0f};
     std::atomic<float> gpuMsAutoExp{0.0f}, gpuMsPost{0.0f}, gpuMsTotal{0.0f};
     std::atomic<uint32_t> renderW{1280}, renderH{720}, displayW{1280}, displayH{720};
-    std::atomic<int> dlssMode{1}, reflexMode{2}, reconstructMode{0}, rrPreset{0}, ptSpp{1}, ptBounces{2};
-    std::atomic<bool> reflexSupported{false}, dlssRRSupported{false}, hwRtSupported{false};
+    std::atomic<int> dlssMode{1}, reflexMode{2}, reconstructMode{int(ReconstructMode::Svgf)}, rrPreset{0}, ptSpp{1}, ptBounces{2};
+    std::atomic<bool> reflexSupported{false}, dlssRRSupported{false}, nrdSupported{false}, fsrSupported{false}, hwRtSupported{false};
 
     std::atomic<bool> reloadShadersRequested{false};
     std::atomic<int> requestedDlssMode{-1};
@@ -90,19 +128,32 @@ public:
 
     bool start(Scene* s, const std::string& gpu, int listenPort = 7777) {
         scene = s; gpuName = gpu; port = listenPort;
+#ifdef _WIN32
         WSADATA wsa{};
         if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
         wsaStarted = true;
-        listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (listenSock == INVALID_SOCKET) { WSACleanup(); wsaStarted = false; return false; }
+#endif
+        listenSock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listenSock == kInvalidSocket) {
+#ifdef _WIN32
+            WSACleanup(); wsaStarted = false;
+#endif
+            return false;
+        }
         int opt = 1;
-        setsockopt(listenSock, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+        setsockopt(listenSock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         addr.sin_port = htons(uint16_t(port));
-        if (bind(listenSock, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR || listen(listenSock, 16) == SOCKET_ERROR) {
-            closesocket(listenSock); listenSock = INVALID_SOCKET; WSACleanup(); wsaStarted = false; return false;
+        if (::bind(listenSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            ::listen(listenSock, 16) != 0) {
+            closeSocketRaw(listenSock);
+            listenSock = kInvalidSocket;
+#ifdef _WIN32
+            WSACleanup(); wsaStarted = false;
+#endif
+            return false;
         }
         running = true;
         worker = std::thread([this]() { serveLoop(); });
@@ -111,20 +162,20 @@ public:
 
     void stop() {
         running = false;
-        if (listenSock != INVALID_SOCKET) {
-            shutdown(listenSock, SD_BOTH);
-            closesocket(listenSock);
-            listenSock = INVALID_SOCKET;
+        if (listenSock != kInvalidSocket) {
+            ::shutdown(listenSock, kShutBoth);
+            closeSocketRaw(listenSock);
+            listenSock = kInvalidSocket;
         }
         {
-            std::vector<SOCKET> toClose;
+            std::vector<SocketHandle> toClose;
             {
                 std::lock_guard<std::mutex> lk(clientsMtx);
                 toClose.swap(openClientSocks);
             }
-            for (SOCKET s : toClose) {
-                shutdown(s, SD_BOTH);
-                closesocket(s);
+            for (SocketHandle s : toClose) {
+                ::shutdown(s, kShutBoth);
+                closeSocketRaw(s);
             }
         }
         if (worker.joinable()) worker.join();
@@ -139,10 +190,12 @@ public:
         for (auto& t : toJoin) {
             if (t.joinable()) t.join();
         }
+#ifdef _WIN32
         if (wsaStarted) {
             WSACleanup();
             wsaStarted = false;
         }
+#endif
     }
 
     void deliverScreenshot(const std::vector<uint8_t>& rgba, uint32_t w, uint32_t h, uint64_t reqId) {
@@ -181,14 +234,16 @@ private:
         std::thread thr;
         std::atomic<bool> done{false};
     };
-    SOCKET listenSock = INVALID_SOCKET;
+    SocketHandle listenSock = kInvalidSocket;
+#ifdef _WIN32
     bool wsaStarted = false;
+#endif
     std::thread worker;
     std::mutex clientsMtx;
-    std::vector<SOCKET> openClientSocks;
+    std::vector<SocketHandle> openClientSocks;
     std::vector<std::unique_ptr<ClientThread>> clientThreads;
 
-    void closeClientSocket(SOCKET cs) {
+    void closeClientSocket(SocketHandle cs) {
         bool shouldClose = false;
         {
             std::lock_guard<std::mutex> lk(clientsMtx);
@@ -198,7 +253,7 @@ private:
                 shouldClose = true;
             }
         }
-        if (shouldClose) closesocket(cs);
+        if (shouldClose) closeSocketRaw(cs);
     }
 
     void reapFinishedClients() {
@@ -220,17 +275,21 @@ private:
         }
     }
 
-    static void sendAll(SOCKET s, const char* ptr, size_t len) {
+    static void sendAll(SocketHandle s, const char* ptr, size_t len) {
         size_t sent = 0;
+        int sendFlags = 0;
+#if defined(__linux__) && defined(MSG_NOSIGNAL)
+        sendFlags = MSG_NOSIGNAL;
+#endif
         while (sent < len) {
-            int chunk = int(std::min<size_t>(len - sent, 65536));
-            int n = send(s, ptr + sent, chunk, 0);
+            size_t chunk = std::min<size_t>(len - sent, 65536);
+            auto n = ::send(s, ptr + sent, int(chunk), sendFlags);
             if (n <= 0) break;
             sent += size_t(n);
         }
     }
 
-    static void sendHttp(SOCKET s, int code, const std::string& ctype, const void* data, size_t len) {
+    static void sendHttp(SocketHandle s, int code, const std::string& ctype, const void* data, size_t len) {
         const char* reason = (code == 200) ? "OK" : (code == 404) ? "Not Found" : (code == 504) ? "Gateway Timeout" : (code == 500) ? "Internal Server Error" : "Bad Request";
         std::ostringstream hdr;
         hdr << "HTTP/1.1 " << code << " " << reason << "\r\n"
@@ -256,12 +315,27 @@ private:
         if (act == "reloadShaders") { self->reloadShadersRequested = true; return ok.dump(); }
         if (act == "setDlss" && cmd.has("mode")) { self->requestedDlssMode = std::clamp(cmd["mode"].asInt(1), 0, 4); return ok.dump(); }
         if (act == "setReflex" && cmd.has("mode")) { self->requestedReflexMode = std::clamp(cmd["mode"].asInt(2), 0, 2); return ok.dump(); }
-        if (act == "setReconstruct" && cmd.has("mode")) { self->requestedReconstructMode = std::clamp(cmd["mode"].asInt(0), 0, 2); return ok.dump(); }
+        if ((act == "setReconstructMode" || act == "setReconstruct") && cmd.has("mode")) {
+            ReconstructMode rm = ReconstructMode::Svgf;
+            if (cmd["mode"].type == Json::Type::String) {
+                if (!parseReconstructMode(cmd["mode"].asStr(""), rm)) {
+                    Json err = Json::object();
+                    err["ok"] = Json(false);
+                    err["error"] = Json("Unknown reconstruct mode (use raw|svgf|nrd_reblur|nrd_relax|dlss_rr)");
+                    return err.dump();
+                }
+            } else {
+                rm = ReconstructMode(std::clamp(cmd["mode"].asInt(1), 0, int(kReconstructModeCount - 1)));
+            }
+            self->requestedReconstructMode = int(rm);
+            ok["mode"] = Json(reconstructModeId(rm));
+            return ok.dump();
+        }
         if (act == "setSpp" && cmd.has("spp")) { self->requestedPtSpp = std::clamp(cmd["spp"].asInt(1), 1, 8); return ok.dump(); }
         if (act == "setBounces" && cmd.has("bounces")) { self->requestedPtBounces = std::clamp(cmd["bounces"].asInt(2), 1, 4); return ok.dump(); }
         if (act == "setDebug" && cmd.has("mode") && self->scene) {
             std::lock_guard<std::mutex> lk(self->scene->mtx);
-            self->scene->env.debugMode = std::clamp(cmd["mode"].asInt(0), 0, 6);
+            self->scene->env.debugMode = std::clamp(cmd["mode"].asInt(0), 0, 7);
             return ok.dump();
         }
         if (act == "setCamera" && self->scene) {
@@ -360,13 +434,13 @@ private:
                     char c = k[0];
                     if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
                     vk = int(uint8_t(c));
-                } else if (k == "Shift" || k == "SHIFT" || k == "LShift") vk = VK_SHIFT;
-                else if (k == "Ctrl" || k == "CTRL" || k == "Control") vk = VK_CONTROL;
-                else if (k == "Space" || k == "SPACE") vk = VK_SPACE;
-                else if (k == "Up") vk = VK_UP;
-                else if (k == "Down") vk = VK_DOWN;
-                else if (k == "Left") vk = VK_LEFT;
-                else if (k == "Right") vk = VK_RIGHT;
+                } else if (k == "Shift" || k == "SHIFT" || k == "LShift") vk = RS_KEY_SHIFT;
+                else if (k == "Ctrl" || k == "CTRL" || k == "Control") vk = RS_KEY_CONTROL;
+                else if (k == "Space" || k == "SPACE") vk = RS_KEY_SPACE;
+                else if (k == "Up") vk = RS_KEY_UP;
+                else if (k == "Down") vk = RS_KEY_DOWN;
+                else if (k == "Left") vk = RS_KEY_LEFT;
+                else if (k == "Right") vk = RS_KEY_RIGHT;
                 if (vk > 0 && vk < 256) self->syntheticKeys[vk] = pressed;
             }
             if (cmd.has("mouseDx")) self->syntheticMouseDx += cmd["mouseDx"].asFloat(0.0f);
@@ -406,16 +480,23 @@ private:
         return err.dump();
     }
 
-    void handleClient(SOCKET cs) {
+    void handleClient(SocketHandle cs) {
+#ifdef _WIN32
         DWORD tv = 3000;
-        setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+        setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+        struct timeval tv{};
+        tv.tv_sec = 3;
+        tv.tv_usec = 0;
+        setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
         std::string req;
         char buf[4096];
         int headerEnd = -1, contentLen = 0;
         while (true) {
-            int n = recv(cs, buf, sizeof(buf), 0);
+            auto n = ::recv(cs, buf, sizeof(buf), 0);
             if (n <= 0) break;
-            req.append(buf, n);
+            req.append(buf, size_t(n));
             if (headerEnd < 0) {
                 size_t pos = req.find("\r\n\r\n");
                 if (pos != std::string::npos) {
@@ -447,7 +528,11 @@ private:
             st["reflexMode"] = Json(reflexMode.load());
             st["hwRt"] = Json(hwRtSupported.load());
             st["dlssRR"] = Json(dlssRRSupported.load());
-            st["reconstructMode"] = Json(reconstructMode.load());
+            st["nrdSupported"] = Json(nrdSupported.load());
+            st["fsrSupported"] = Json(fsrSupported.load());
+            ReconstructMode curRm = ReconstructMode(reconstructMode.load());
+            st["reconstructMode"] = Json(int(curRm));
+            st["reconstructModeName"] = Json(reconstructModeId(curRm));
             st["ptSpp"] = Json(ptSpp.load());
             st["ptBounces"] = Json(ptBounces.load());
             Json timings = Json::object();
@@ -533,9 +618,10 @@ private:
 
     void serveLoop() {
         while (running) {
-            sockaddr_in cli{}; int clen = sizeof(cli);
-            SOCKET cs = accept(listenSock, (sockaddr*)&cli, &clen);
-            if (cs == INVALID_SOCKET) break;
+            sockaddr_in cli{};
+            SockLenType clen = sizeof(cli);
+            SocketHandle cs = ::accept(listenSock, reinterpret_cast<sockaddr*>(&cli), &clen);
+            if (cs == kInvalidSocket) break;
             reapFinishedClients();
             auto entry = std::make_unique<ClientThread>();
             ClientThread* entryPtr = entry.get();
@@ -553,4 +639,3 @@ private:
 };
 
 } // namespace aether
-#endif

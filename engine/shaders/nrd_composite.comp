@@ -1,0 +1,61 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "nrd_pack.glsl"
+
+// RaySeed Pass 3b: NRD Remodulation & Compositing (re-applies albedo/Fresnel + untouched direct emissive)
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba16f, binding = 4)  readonly  uniform image2D gAlbedoMetal;
+layout(rgba16f, binding = 5)  readonly  uniform image2D gNormalRough;
+layout(rgba32f, binding = 6)  readonly  uniform image2D gWorldPosDepth;
+layout(rgba16f, binding = 7)  readonly  uniform image2D gEmissiveCoat;
+layout(rgba16f, binding = 21) readonly  uniform image2D imgHdrInput;
+layout(rgba16f, binding = 22) writeonly uniform image2D imgHdrOutput;
+layout(rgba16f, binding = 47) readonly  uniform image2D gNrdDiffOut;
+layout(rgba16f, binding = 48) readonly  uniform image2D gNrdSpecOut;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = ivec2(ubo.renderParams.xy);
+    if (px.x >= dims.x || px.y >= dims.y) return;
+
+    vec4 posDepth = imageLoad(gWorldPosDepth, px);
+    float linearDist = posDepth.w;
+    if (linearDist < 0.0) {
+        imageStore(imgHdrOutput, px, imageLoad(imgHdrInput, px));
+        return;
+    }
+
+    vec4 albMet = imageLoad(gAlbedoMetal, px);
+    vec4 nrmRgh = imageLoad(gNormalRough, px);
+    vec4 emCoat = imageLoad(gEmissiveCoat, px);
+
+    vec3 p = posDepth.xyz;
+    vec3 N = normalize(nrmRgh.xyz);
+    float rough = clamp(nrmRgh.w, 0.02, 0.98);
+    vec3 albedo = albMet.rgb;
+    float metallic = clamp(albMet.w, 0.0, 1.0);
+    vec3 emissive = emCoat.rgb;
+    vec3 V = normalize(ubo.camPos_fov.xyz - p);
+
+    int modeFlags = int(ubo.skyHorizon_reflStr.z + 0.5);
+    bool useRelax = ((modeFlags & 16) != 0);
+
+    vec3 diffRad = rsNrdUnpackRadiance(imageLoad(gNrdDiffOut, px), useRelax);
+    vec3 specRad = rsNrdUnpackRadiance(imageLoad(gNrdSpecOut, px), useRelax);
+
+    vec3 diffFactor, specFactor;
+    rsNrdMaterialFactors(N, V, albedo, metallic, rough, diffFactor, specFactor);
+
+    // Direct emissive is added back untouched so glowing panels stay razor-sharp
+    vec3 hdr = diffFactor * diffRad + specFactor * specRad + emissive;
+
+    float hazeD = ubo.worldParams.w;
+    if (hazeD > 0.0 && linearDist > 40.0) {
+        float haze = 1.0 - exp(-max(linearDist - 40.0, 0.0) * hazeD);
+        hdr = mix(hdr, min(sampleHdri(-V), vec3(8.0)), clamp(haze, 0.0, 0.92));
+    }
+
+    imageStore(imgHdrOutput, px, vec4(max(hdr, vec3(0.0)), 1.0));
+}

@@ -30,6 +30,7 @@ struct VkApi {
 
     PFN_vkCreateInstance vkCreateInstance = nullptr;
     PFN_vkEnumerateInstanceExtensionProperties vkEnumerateInstanceExtensionProperties = nullptr;
+    PFN_vkEnumerateInstanceLayerProperties vkEnumerateInstanceLayerProperties = nullptr;
 
     PFN_vkDestroyInstance vkDestroyInstance = nullptr;
     PFN_vkEnumeratePhysicalDevices vkEnumeratePhysicalDevices = nullptr;
@@ -102,15 +103,22 @@ struct VkApi {
     PFN_vkDestroyPipeline vkDestroyPipeline = nullptr;
     PFN_vkCreateDescriptorPool vkCreateDescriptorPool = nullptr;
     PFN_vkDestroyDescriptorPool vkDestroyDescriptorPool = nullptr;
+    PFN_vkResetDescriptorPool vkResetDescriptorPool = nullptr;
     PFN_vkAllocateDescriptorSets vkAllocateDescriptorSets = nullptr;
     PFN_vkUpdateDescriptorSets vkUpdateDescriptorSets = nullptr;
     PFN_vkCmdBindPipeline vkCmdBindPipeline = nullptr;
     PFN_vkCmdBindDescriptorSets vkCmdBindDescriptorSets = nullptr;
+    PFN_vkCmdPushConstants vkCmdPushConstants = nullptr;
     PFN_vkCmdDispatch vkCmdDispatch = nullptr;
     PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier = nullptr;
     PFN_vkCmdBlitImage vkCmdBlitImage = nullptr;
+    PFN_vkCmdCopyImage vkCmdCopyImage = nullptr;
     PFN_vkCmdCopyImageToBuffer vkCmdCopyImageToBuffer = nullptr;
     PFN_vkCmdCopyBufferToImage vkCmdCopyBufferToImage = nullptr;
+    PFN_vkCmdCopyBuffer vkCmdCopyBuffer = nullptr;
+    PFN_vkCmdFillBuffer vkCmdFillBuffer = nullptr;
+    PFN_vkCmdUpdateBuffer vkCmdUpdateBuffer = nullptr;
+    PFN_vkCmdClearColorImage vkCmdClearColorImage = nullptr;
     // Graphics RenderPass / Framebuffer (used ONLY for native ImGui overlay when open)
     PFN_vkCreateRenderPass vkCreateRenderPass = nullptr;
     PFN_vkDestroyRenderPass vkDestroyRenderPass = nullptr;
@@ -135,6 +143,18 @@ struct VkApi {
 
     bool usingStreamlineInterposer = false;
 
+    void unloadLibrary() {
+        if (lib) {
+#ifdef _WIN32
+            FreeLibrary(lib);
+#else
+            dlclose(lib);
+#endif
+            lib = nullptr;
+        }
+        interposerLib = nullptr;
+    }
+
     // Routes Vulkan entrypoints directly through sl.interposer.dll when provided, else loads vulkan-1.dll / libvulkan.so.1
     bool loadLibrary(void* interposedGetInstanceProcAddr = nullptr, void* interposerModule = nullptr) {
         usingStreamlineInterposer = false;
@@ -147,11 +167,15 @@ struct VkApi {
                 GetProcAddress(interposerLib, "vkCreateInstance"));
             vkEnumerateInstanceExtensionProperties = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
                 GetProcAddress(interposerLib, "vkEnumerateInstanceExtensionProperties"));
+            vkEnumerateInstanceLayerProperties = reinterpret_cast<PFN_vkEnumerateInstanceLayerProperties>(
+                GetProcAddress(interposerLib, "vkEnumerateInstanceLayerProperties"));
             usingStreamlineInterposer = (vkGetInstanceProcAddr != nullptr && vkCreateInstance != nullptr);
             if (usingStreamlineInterposer) {
                 std::cout << "[Aether] Routing Vulkan directly through sl.interposer.dll exports (vkCreateInstance/vkCreateDevice/vkGetDeviceProcAddr).\n";
             }
         }
+#else
+        (void)interposerModule;
 #endif
         if (!usingStreamlineInterposer && interposedGetInstanceProcAddr) {
             vkGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(interposedGetInstanceProcAddr);
@@ -169,7 +193,11 @@ struct VkApi {
 #else
             lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
             if (!lib) {
-                std::cerr << "[Aether] Failed to load libvulkan.so.1\n";
+                lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+            }
+            if (!lib) {
+                const char* err = dlerror();
+                std::cerr << "[Aether] Failed to load libvulkan.so.1" << (err ? (std::string(": ") + err) : "") << "\n";
                 return false;
             }
             vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
@@ -181,6 +209,9 @@ struct VkApi {
         }
         if (!vkEnumerateInstanceExtensionProperties) {
             vkEnumerateInstanceExtensionProperties = (PFN_vkEnumerateInstanceExtensionProperties)vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceExtensionProperties");
+        }
+        if (!vkEnumerateInstanceLayerProperties) {
+            vkEnumerateInstanceLayerProperties = (PFN_vkEnumerateInstanceLayerProperties)vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceLayerProperties");
         }
         return vkCreateInstance != nullptr;
     }
@@ -295,15 +326,22 @@ struct VkApi {
         LOAD_D(vkDestroyPipeline);
         LOAD_D(vkCreateDescriptorPool);
         LOAD_D(vkDestroyDescriptorPool);
+        LOAD_D(vkResetDescriptorPool);
         LOAD_D(vkAllocateDescriptorSets);
         LOAD_D(vkUpdateDescriptorSets);
         LOAD_D(vkCmdBindPipeline);
         LOAD_D(vkCmdBindDescriptorSets);
+        LOAD_D(vkCmdPushConstants);
         LOAD_D(vkCmdDispatch);
         LOAD_D(vkCmdPipelineBarrier);
         LOAD_D(vkCmdBlitImage);
+        LOAD_D(vkCmdCopyImage);
         LOAD_D(vkCmdCopyImageToBuffer);
         LOAD_D(vkCmdCopyBufferToImage);
+        LOAD_D(vkCmdCopyBuffer);
+        LOAD_D(vkCmdFillBuffer);
+        LOAD_D(vkCmdUpdateBuffer);
+        LOAD_D(vkCmdClearColorImage);
         LOAD_D(vkCreateRenderPass);
         LOAD_D(vkDestroyRenderPass);
         LOAD_D(vkCreateFramebuffer);

@@ -1,7 +1,10 @@
 #pragma once
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 namespace aether {
 
@@ -172,12 +175,63 @@ struct alignas(16) GpuBvhNode {
 };
 static_assert(sizeof(GpuBvhNode) == 32, "GpuBvhNode must be 32 bytes");
 
-enum class ReconstructMode : uint32_t { DlssRR = 0, Svgf = 1, Off = 2 };
+// Unified reconstruction / denoiser selector (Windows + Linux)
+enum class ReconstructMode : uint32_t {
+    Raw = 0,
+    Svgf = 1,
+    NrdReblur = 2,
+    NrdRelax = 3,
+    DlssRR = 4,
+    // Legacy alias kept for source compatibility
+    Off = Raw
+};
+
+inline constexpr uint32_t kReconstructModeCount = 5;
+
 inline const char* reconstructModeName(ReconstructMode m) {
     switch (m) {
-        case ReconstructMode::DlssRR: return "DLSS RR";
-        case ReconstructMode::Svgf:   return "SVGF";
-        default:                      return "RAW PT";
+        case ReconstructMode::Raw:       return "RAW";
+        case ReconstructMode::Svgf:      return "SVGF";
+        case ReconstructMode::NrdReblur: return "NRD REBLUR";
+        case ReconstructMode::NrdRelax:  return "NRD RELAX";
+        case ReconstructMode::DlssRR:    return "DLSS RR";
+        default:                         return "RAW";
+    }
+}
+
+inline const char* reconstructModeId(ReconstructMode m) {
+    switch (m) {
+        case ReconstructMode::Raw:       return "raw";
+        case ReconstructMode::Svgf:      return "svgf";
+        case ReconstructMode::NrdReblur: return "nrd_reblur";
+        case ReconstructMode::NrdRelax:  return "nrd_relax";
+        case ReconstructMode::DlssRR:    return "dlss_rr";
+        default:                         return "raw";
+    }
+}
+
+inline bool parseReconstructMode(const std::string& rawStr, ReconstructMode& out) {
+    std::string s = rawStr;
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    if (s == "raw" || s == "off" || s == "raw_pt" || s == "none") { out = ReconstructMode::Raw; return true; }
+    if (s == "svgf") { out = ReconstructMode::Svgf; return true; }
+    if (s == "nrd_reblur" || s == "reblur" || s == "nrd") { out = ReconstructMode::NrdReblur; return true; }
+    if (s == "nrd_relax" || s == "relax") { out = ReconstructMode::NrdRelax; return true; }
+    if (s == "dlss_rr" || s == "dlssrr" || s == "dlss") { out = ReconstructMode::DlssRR; return true; }
+    return false;
+}
+
+enum class UpscalerMode : uint32_t {
+    None = 0,
+    DlssRR = 1,
+    Fsr = 2
+};
+
+inline const char* upscalerModeName(UpscalerMode m) {
+    switch (m) {
+        case UpscalerMode::DlssRR: return "DLSS RR";
+        case UpscalerMode::Fsr:    return "AMD FSR";
+        default:                   return "Native";
     }
 }
 

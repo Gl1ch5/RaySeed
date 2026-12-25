@@ -1,12 +1,16 @@
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <winsock2.h>
 #include <windows.h>
+#endif
 
 #ifndef RAYSEED_SHIPPING
-#define AETHER_ENABLE_IMGUI
-#include "agent_server.hpp"
+  #ifdef _WIN32
+    #define AETHER_ENABLE_IMGUI
+  #endif
+  #include "agent_server.hpp"
 #endif
 #include "hud_overlay.hpp"
 #include "rayseed_icon.hpp"
@@ -15,34 +19,40 @@
 #include "addon_host.hpp"
 #include "vk_renderer.hpp"
 #include "../build/addons_registry.inc"
-#ifdef AETHER_ENABLE_IMGUI
+#if defined(_WIN32) && defined(AETHER_ENABLE_IMGUI)
 #include "imgui.h"
 #include "backends/imgui_impl_win32.h"
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <vector>
 
 using namespace aether;
 
-static bool g_keys[256] = {};
+static std::atomic<bool> g_running{true};
 static bool g_mouseCaptured = false;
 static bool g_imguiOpen = false;
+static bool g_toggleHud = false;
+#ifdef _WIN32
+static bool g_keys[256] = {};
 static bool g_isFullscreen = false;
-static WINDOWPLACEMENT g_windowedPlacement{sizeof(WINDOWPLACEMENT)};
 static bool g_toggleFullscreen = false;
 static bool g_resizePending = false;
-static bool g_running = true;
-static bool g_toggleHud = false;
 static bool g_toggleImGui = false;
+#endif
 static bool g_reloadShaders = false;
 static int  g_setDebugMode = -1;
 static int  g_setDlssMode = -1;
@@ -50,6 +60,13 @@ static bool g_cycleReflex = false;
 static bool g_cycleReconstruct = false;
 static bool g_cycleSpp = false;
 static float g_wheelDelta = 0.0f;
+
+static void handleSignal(int) {
+    g_running.store(false);
+}
+
+#ifdef _WIN32
+static WINDOWPLACEMENT g_windowedPlacement{sizeof(WINDOWPLACEMENT)};
 
 static void setMouseCapture(HWND hwnd, bool cap) {
     if (cap == g_mouseCaptured) return;
@@ -96,7 +113,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CLOSE:
         case WM_DESTROY:
-            g_running = false; PostQuitMessage(0); return 0;
+            g_running.store(false); PostQuitMessage(0); return 0;
         case WM_SIZE:
             if (wp != SIZE_MINIMIZED && LOWORD(lp) >= 64 && HIWORD(lp) >= 64) g_resizePending = true;
             return 0;
@@ -161,8 +178,8 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
     ImGui::NewFrame();
 
     ImGui::SetNextWindowPos(ImVec2(24, 96), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(384, 540), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Controls", &g_imguiOpen)) {
+    ImGui::SetNextWindowSize(ImVec2(384, 580), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("Studio Controls", &g_imguiOpen)) {
         ImGui::Text("%s", renderer.gpuName.c_str());
         ImGui::TextDisabled("%.0f fps  %.1f ms  %s", fps, ms, renderer.hwRtSupported ? "HW RT" : "SW BVH");
         ImGui::TextDisabled("(%.1f, %.1f, %.1f)  %.1f m/s",
@@ -172,14 +189,49 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
         }
         ImGui::Separator();
 
-        if (ImGui::CollapsingHeader("Path Tracing & DLSS RR", ImGuiTreeNodeFlags_DefaultOpen)) {
-            const char* recItems[] = {"DLSS RR", "SVGF", "Raw PT"};
+        if (ImGui::CollapsingHeader("Path Tracing & Denoiser", ImGuiTreeNodeFlags_DefaultOpen)) {
+            const char* recItems[] = {"Raw PT", "SVGF", "NRD REBLUR", "NRD RELAX", "DLSS RR"};
             int rec = int(renderer.reconstructMode);
-            if (ImGui::Combo("Reconstruct", &rec, recItems, 3)) renderer.setReconstructMode(ReconstructMode(rec));
+            if (ImGui::Combo("Reconstruct", &rec, recItems, 5)) {
+                renderer.setReconstructMode(ReconstructMode(rec));
+            }
 
-            const char* dlssItems[] = {"DLAA", "Quality", "Balanced", "Performance", "Ultra Perf"};
-            int dl = int(renderer.sl.dlssMode);
-            if (ImGui::Combo("DLSS Mode", &dl, dlssItems, 5)) renderer.setDlssMode(DlssMode(dl));
+            // NRD parameters shown when NRD REBLUR or NRD RELAX is selected
+            if (renderer.reconstructMode == ReconstructMode::NrdReblur ||
+                renderer.reconstructMode == ReconstructMode::NrdRelax) {
+                const char* nrdVariants[] = {"REBLUR", "RELAX"};
+                int nrdIdx = (renderer.reconstructMode == ReconstructMode::NrdRelax) ? 1 : 0;
+                if (ImGui::Combo("NRD Mode", &nrdIdx, nrdVariants, 2)) {
+                    renderer.setReconstructMode(nrdIdx == 1 ? ReconstructMode::NrdRelax : ReconstructMode::NrdReblur);
+                }
+                if (ImGui::Checkbox("NRD Anti-Firefly", &renderer.nrd.settings.enableAntiFirefly)) {
+                    renderer.nrdResetPending = true;
+                }
+                if (ImGui::SliderFloat("NRD Prepass Blur", &renderer.nrd.settings.prepassBlurRadius, 20.0f, 50.0f, "%.0f px")) {
+                    renderer.nrdResetPending = true;
+                }
+                if (!renderer.nrd.isAvailable()) {
+                    ImGui::TextDisabled("NRD SDK not built — active fallback: SVGF");
+                }
+            }
+
+            // Upscaler selection (None / DLSS RR / AMD FSR when DLL present)
+            if (renderer.upscaler.isFsrAvailable()) {
+                const char* upItems[] = {"None", "DLSS RR", "AMD FSR"};
+                int up = int(renderer.upscaler.activeMode);
+                if (ImGui::Combo("Upscaler", &up, upItems, 3)) {
+                    renderer.upscaler.activeMode = UpscalerMode(up);
+                    if (renderer.upscaler.activeMode == UpscalerMode::DlssRR && renderer.sl.dlssRRSupported) {
+                        renderer.setReconstructMode(ReconstructMode::DlssRR);
+                    }
+                }
+            }
+
+            if (renderer.reconstructMode == ReconstructMode::DlssRR) {
+                const char* dlssItems[] = {"DLAA", "Quality", "Balanced", "Performance", "Ultra Perf"};
+                int dl = int(renderer.sl.dlssMode);
+                if (ImGui::Combo("DLSS Mode", &dl, dlssItems, 5)) renderer.setDlssMode(DlssMode(dl));
+            }
 
             int spp = renderer.ptSpp;
             if (ImGui::SliderInt("SPP", &spp, 1, 8)) renderer.setPtSpp(spp);
@@ -224,7 +276,6 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
             for (int i = 0; i < 6; ++i) if (scene.env.groundMaterial == protos[i]) curP = i;
             if (ImGui::Combo("Ground Prototype", &curP, protos, 6)) {
                 scene.env.groundMaterial = protos[curP];
-                // Also update starter platform material if present
                 if (scene.materials.size() > 1 && scene.materials[1].name == "proto_platform") {
                     scene.materials[1].detail = protos[curP];
                     scene.dirty = true;
@@ -279,6 +330,7 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
     ImGui::Render();
 }
 #endif
+#endif // _WIN32
 
 struct GameConfig {
     std::string name = "RaySeed";
@@ -329,52 +381,169 @@ static GameConfig loadGameConfig(const std::string& explicitScenePath) {
     return cfg;
 }
 
+struct CliOptions {
+    bool headless = false;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    int frames = 2;
+    std::string outBmp;
+    std::string scenePath;
+    std::string reconstructOverride;
+    bool forceSw = false;
+    bool validation = false;
+    bool showHelp = false;
+};
+
+static CliOptions parseCli(int argc, char** argv) {
+    CliOptions o;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto needNext = [&](const char* flag) -> const char* {
+            if (i + 1 < argc) return argv[++i];
+            std::cerr << "[RaySeed] Missing value for " << flag << "\n";
+            return nullptr;
+        };
+        if (a == "--headless") {
+            o.headless = true;
+        } else if (a == "--sw") {
+            o.forceSw = true;
+        } else if (a == "--validation") {
+            o.validation = true;
+        } else if (a == "--help" || a == "-h") {
+            o.showHelp = true;
+        } else if (a == "--width") {
+            if (const char* v = needNext("--width")) o.width = uint32_t(std::max(16, std::atoi(v)));
+        } else if (a == "--height") {
+            if (const char* v = needNext("--height")) o.height = uint32_t(std::max(16, std::atoi(v)));
+        } else if (a == "--frames") {
+            if (const char* v = needNext("--frames")) o.frames = std::max(0, std::atoi(v));
+        } else if (a == "--out") {
+            if (const char* v = needNext("--out")) o.outBmp = v;
+        } else if (a == "--scene") {
+            if (const char* v = needNext("--scene")) o.scenePath = v;
+        } else if (a == "--reconstruct") {
+            if (const char* v = needNext("--reconstruct")) o.reconstructOverride = v;
+        } else if (!a.empty() && a[0] != '-' && o.scenePath.empty()) {
+            o.scenePath = a;
+        }
+    }
+#ifndef _WIN32
+    if (!o.headless) {
+        std::cout << "[RaySeed] Linux GUI windowing not enabled yet — running in --headless mode.\n";
+        o.headless = true;
+    }
+#endif
+    if (o.width == 0)  o.width  = o.headless ? 320u : 1280u;
+    if (o.height == 0) o.height = o.headless ? 180u : 720u;
+    return o;
+}
+
+static bool writeBinaryFile(const std::string& path, const std::vector<uint8_t>& data) {
+    std::filesystem::path p(path);
+    if (p.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(p.parent_path(), ec);
+    }
+    std::ofstream f(p, std::ios::binary);
+    if (!f.is_open()) return false;
+    f.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
+    return f.good();
+}
+
 int main(int argc, char** argv) {
-    std::string cliScene = (argc > 1) ? argv[1] : "";
-    GameConfig gameCfg = loadGameConfig(cliScene);
-    std::string scenePath = cliScene;
+    std::signal(SIGINT, handleSignal);
+    std::signal(SIGTERM, handleSignal);
+
+    CliOptions cli = parseCli(argc, argv);
+    if (cli.showHelp) {
+        std::cout << "RaySeed Path Tracing Engine\n"
+                  << "Usage: RaySeed [scene.json] [options]\n"
+                  << "  --headless            Run offscreen without window/swapchain\n"
+                  << "  --width <W>           Output width (default: 320 headless, 1280 GUI)\n"
+                  << "  --height <H>          Output height (default: 180 headless, 720 GUI)\n"
+                  << "  --frames <N>          Headless frame count (default: 2; 0 = HTTP API loop)\n"
+                  << "  --out <path.bmp>      Save last headless frame as 24-bit BMP\n"
+                  << "  --scene <path.json>   Scene JSON path\n"
+                  << "  --sw                  Force software Linear BVH (recommended for Lavapipe)\n"
+                  << "  --validation          Enable VK_LAYER_KHRONOS_validation if installed\n"
+                  << "  --reconstruct <mode>  raw | svgf | nrd_reblur | nrd_relax | dlss_rr\n";
+        return 0;
+    }
+
+    GameConfig gameCfg = loadGameConfig(cli.scenePath);
+    std::string scenePath = cli.scenePath;
     if (scenePath.empty()) {
         if (!gameCfg.scene.empty() && std::filesystem::exists(gameCfg.scene)) scenePath = gameCfg.scene;
         else if (std::filesystem::exists("project/scene.json")) scenePath = "project/scene.json";
         else scenePath = "project/noclip_starter/scene.json";
     }
 
-    HINSTANCE hInst = GetModuleHandleA(nullptr);
-    WNDCLASSA wc{};
-    wc.lpfnWndProc = WndProc;
-    wc.hInstance = hInst;
-    wc.lpszClassName = "RaySeedWindow";
-    wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
-    RegisterClassA(&wc);
+#ifdef _WIN32
+    HINSTANCE hInst = nullptr;
+    HWND hwnd = nullptr;
+    if (!cli.headless) {
+        hInst = GetModuleHandleA(nullptr);
+        WNDCLASSA wc{};
+        wc.lpfnWndProc = WndProc;
+        wc.hInstance = hInst;
+        wc.lpszClassName = "RaySeedWindow";
+        wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
+        RegisterClassA(&wc);
 
-    const uint32_t initW = 1280, initH = 720;
-    RECT rc{0, 0, LONG(initW), LONG(initH)};
-    AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
-    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, gameCfg.windowTitle.c_str(),
-                                WS_OVERLAPPEDWINDOW,
-                                CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
-                                nullptr, nullptr, hInst, nullptr);
-    if (!hwnd) return 1;
-    aether::applyCustomWindowChrome(hwnd, gameCfg.windowTitle.c_str(), gameCfg.icon.c_str());
-    ShowWindow(hwnd, SW_SHOW);
-    if (gameCfg.fullscreen) toggleFullscreen(hwnd);
+        RECT rc{0, 0, LONG(cli.width), LONG(cli.height)};
+        AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
+        hwnd = CreateWindowExA(0, wc.lpszClassName, gameCfg.windowTitle.c_str(),
+                               WS_OVERLAPPEDWINDOW,
+                               CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
+                               nullptr, nullptr, hInst, nullptr);
+        if (!hwnd) return 1;
+        aether::applyCustomWindowChrome(hwnd, gameCfg.windowTitle.c_str(), gameCfg.icon.c_str());
+        ShowWindow(hwnd, SW_SHOW);
+        if (gameCfg.fullscreen) toggleFullscreen(hwnd);
+    }
+#endif
 
     Scene scene;
     std::string err;
     if (!scene.loadFromFile(scenePath, err)) {
         std::cerr << "[RaySeed] Failed to load " << scenePath << ": " << err << "\n";
+        if (cli.headless) return 1;
     }
 
+    RendererInitOptions initOpts{};
+    initOpts.forceSwBvh = cli.forceSw;
+    initOpts.enableValidation = cli.validation;
+    initOpts.headless = cli.headless;
+
     VulkanRenderer renderer;
-    if (!renderer.init(initW, initH, "engine/shaders", hInst, hwnd)) {
-        MessageBoxA(hwnd, "Failed to initialize Vulkan compute renderer.", gameCfg.windowTitle.c_str(), MB_ICONERROR);
+#ifdef _WIN32
+    bool initOk = renderer.init(cli.width, cli.height, "engine/shaders", hInst, hwnd, initOpts);
+#else
+    bool initOk = renderer.init(cli.width, cli.height, "engine/shaders", initOpts);
+#endif
+    if (!initOk) {
+        std::cerr << "[RaySeed] Failed to initialize Vulkan compute renderer.\n";
+#ifdef _WIN32
+        if (hwnd) MessageBoxA(hwnd, "Failed to initialize Vulkan compute renderer.", gameCfg.windowTitle.c_str(), MB_ICONERROR);
+#endif
         return 1;
+    }
+
+    if (!cli.reconstructOverride.empty()) {
+        ReconstructMode rm{};
+        if (parseReconstructMode(cli.reconstructOverride, rm)) {
+            renderer.setReconstructMode(rm);
+        } else {
+            std::cerr << "[RaySeed] Unknown --reconstruct mode: " << cli.reconstructOverride << "\n";
+        }
     }
 
     AddonHost addonHost;
     addonHost.init(&scene, [&](const std::string& feat) -> bool {
         if (feat == "hw_rt") return renderer.hwRtSupported;
         if (feat == "dlss_rr") return renderer.sl.isDlssRRActive();
+        if (feat == "nrd") return renderer.nrd.isAvailable();
+        if (feat == "fsr") return renderer.upscaler.isFsrAvailable();
         if (feat == "reactive_mask") return true;
         if (feat == "procedural_sky") return true;
         if (feat == "gltf") return true;
@@ -385,13 +554,50 @@ int main(int argc, char** argv) {
     Ps1Hud hud;
     hud.init(renderer.displayW, renderer.displayH, "engine/assets/fonts");
     HudState hudState{};
-#ifdef RAYSEED_SHIPPING
+#if defined(RAYSEED_SHIPPING)
     hudState.hudVisible = false;
-    hud.render(hudState);
+#else
+    hudState.hudVisible = !cli.headless;
 #endif
+    hud.render(hudState);
 
     NoclipCamera cam;
     cam.initFromScene(scene.camera);
+
+    // =========================================================================
+    // Headless Finite-Frame Offscreen Render Mode (--headless --frames N > 0)
+    // =========================================================================
+    if (cli.headless && cli.frames > 0) {
+        std::cout << "[RaySeed] Headless render: " << cli.width << "x" << cli.height
+                  << " | frames=" << cli.frames
+                  << " | backend=" << (renderer.hwRtSupported ? "HW_RT" : "SW_BVH")
+                  << " | reconstruct=" << reconstructModeName(renderer.reconstructMode)
+                  << " | scene=" << scenePath << "\n";
+        const float dt = 1.0f / 60.0f;
+        bool ok = true;
+        for (int f = 0; f < cli.frames && g_running.load(); ++f) {
+            NoclipInput ni{};
+            cam.update(dt, ni, scene);
+            addonHost.dispatchUpdate(dt);
+            bool capture = (f == cli.frames - 1) && !cli.outBmp.empty();
+            if (!renderer.renderFrame(scene, &hud, float(f) * dt, capture, false, dt, &addonHost)) {
+                std::cerr << "[RaySeed] Headless renderFrame failed on frame " << f << "\n";
+                ok = false;
+                break;
+            }
+        }
+        if (ok && !cli.outBmp.empty()) {
+            std::vector<uint8_t> bmp = renderer.encodeBmpFromReadback();
+            if (!writeBinaryFile(cli.outBmp, bmp)) {
+                std::cerr << "[RaySeed] Failed to write BMP: " << cli.outBmp << "\n";
+                ok = false;
+            } else {
+                std::cout << "[RaySeed] Saved headless BMP (" << bmp.size() << " bytes) -> " << cli.outBmp << "\n";
+            }
+        }
+        renderer.shutdown();
+        return ok ? 0 : 1;
+    }
 
 #ifndef RAYSEED_SHIPPING
     AgentServer server;
@@ -405,15 +611,25 @@ int main(int argc, char** argv) {
     server.hwRtSupported = renderer.hwRtSupported;
     server.dlssRRSupported = renderer.sl.dlssRRSupported;
     server.reflexSupported = renderer.sl.reflexSupported;
+    server.nrdSupported = renderer.nrd.isAvailable();
+    server.fsrSupported = renderer.upscaler.isFsrAvailable();
+    server.reconstructMode = int(renderer.reconstructMode);
+    server.renderW = renderer.renderW;
+    server.renderH = renderer.renderH;
+    server.displayW = renderer.displayW;
+    server.displayH = renderer.displayH;
 
     std::cout << "=================================================================\n";
     std::cout << "  RAYSEED — Minimal Pure Path Tracing Starter Engine\n";
+    std::cout << "  Mode       : " << (cli.headless ? "HEADLESS HTTP API" : "INTERACTIVE") << "\n";
     std::cout << "  Scene      : " << scenePath << "\n";
     std::cout << "  GPU        : " << renderer.gpuName << "\n";
     std::cout << "  Backend    : " << (renderer.hwRtSupported ? "HARDWARE RT (VK_KHR_ray_query)" : "SW LINEAR BVH") << "\n";
     std::cout << "  Reconstruct: " << reconstructModeName(renderer.reconstructMode) << "\n";
     std::cout << "  Agent API  : http://127.0.0.1:" << port << "/api/state\n";
-    std::cout << "  Controls   : LMB lock | WASD+Space/Ctrl fly | Shift fast | Wheel speed | F11 Studio | F5 Reload\n";
+    if (!cli.headless) {
+        std::cout << "  Controls   : LMB lock | WASD+Space/Ctrl fly | Shift fast | Wheel speed | F11 Studio | F5 Reload\n";
+    }
     std::cout << "=================================================================\n";
 #endif
 
@@ -422,25 +638,33 @@ int main(int argc, char** argv) {
     float fpsAccum = 0.0f, smoothFps = 60.0f, smoothMs = 16.6f, hudTimer = 1.0f;
     int fpsFrames = 0;
     uint32_t slFrameIdx = 1;
+#ifdef _WIN32
     MSG msg{};
+#endif
 
-    while (g_running) {
-        renderer.sl.beginFrameReflex(slFrameIdx++);
-        while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            if (msg.message == WM_QUIT) g_running = false;
-            TranslateMessage(&msg);
-            DispatchMessageA(&msg);
+    while (g_running.load()) {
+        if (!cli.headless) {
+            renderer.sl.beginFrameReflex(slFrameIdx++);
         }
-        if (!g_running) break;
+#ifdef _WIN32
+        if (!cli.headless) {
+            while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) g_running.store(false);
+                TranslateMessage(&msg);
+                DispatchMessageA(&msg);
+            }
+            if (!g_running.load()) break;
 
-        if (g_toggleFullscreen) { g_toggleFullscreen = false; toggleFullscreen(hwnd); }
-        if (g_resizePending || renderer.swapchainNeedsRecreate) {
-            RECT cr{}; GetClientRect(hwnd, &cr);
-            uint32_t cw = uint32_t(std::max(0L, cr.right - cr.left));
-            uint32_t ch = uint32_t(std::max(0L, cr.bottom - cr.top));
-            if (cw >= 64 && ch >= 64) { renderer.resizeDisplay(cw, ch, &hud); hudTimer = 1.0f; }
-            g_resizePending = false;
+            if (g_toggleFullscreen) { g_toggleFullscreen = false; toggleFullscreen(hwnd); }
+            if (g_resizePending || renderer.swapchainNeedsRecreate) {
+                RECT cr{}; GetClientRect(hwnd, &cr);
+                uint32_t cw = uint32_t(std::max(0L, cr.right - cr.left));
+                uint32_t ch = uint32_t(std::max(0L, cr.bottom - cr.top));
+                if (cw >= 64 && ch >= 64) { renderer.resizeDisplay(cw, ch, &hud); hudTimer = 1.0f; }
+                g_resizePending = false;
+            }
         }
+#endif
 
         auto tNow = std::chrono::steady_clock::now();
         float wallDt = std::max(std::chrono::duration<float>(tNow - tPrev).count(), 1e-6f);
@@ -449,11 +673,13 @@ int main(int argc, char** argv) {
         float elapsed = std::chrono::duration<float>(tNow - tStart).count();
 
 #ifndef RAYSEED_SHIPPING
-        if (g_toggleImGui) {
+#ifdef _WIN32
+        if (!cli.headless && g_toggleImGui) {
             g_toggleImGui = false;
             g_imguiOpen = !g_imguiOpen;
             setMouseCapture(hwnd, !g_imguiOpen);
         }
+#endif
         if (server.reloadShadersRequested.exchange(false) || g_reloadShaders) {
             g_reloadShaders = false; renderer.reloadShaders();
         }
@@ -462,7 +688,10 @@ int main(int argc, char** argv) {
         int reqRf = server.requestedReflexMode.exchange(-1);
         if (reqRf >= 0) renderer.setReflexMode(ReflexMode(reqRf));
         int reqRc = server.requestedReconstructMode.exchange(-1);
-        if (reqRc >= 0) renderer.setReconstructMode(ReconstructMode(reqRc));
+        if (reqRc >= 0) {
+            renderer.setReconstructMode(ReconstructMode(reqRc));
+            server.reconstructMode = int(renderer.reconstructMode);
+        }
         int reqSpp = server.requestedPtSpp.exchange(-1);
         if (reqSpp > 0) renderer.setPtSpp(reqSpp);
         int reqBnc = server.requestedPtBounces.exchange(-1);
@@ -470,7 +699,10 @@ int main(int argc, char** argv) {
 
         if (g_setDlssMode >= 0) { renderer.setDlssMode(DlssMode(g_setDlssMode)); g_setDlssMode = -1; }
         if (g_cycleReflex) { g_cycleReflex = false; renderer.setReflexMode(ReflexMode((int(renderer.sl.reflexMode) + 1) % 3)); }
-        if (g_cycleReconstruct) { g_cycleReconstruct = false; renderer.setReconstructMode(ReconstructMode((int(renderer.reconstructMode) + 1) % 3)); }
+        if (g_cycleReconstruct) {
+            g_cycleReconstruct = false;
+            renderer.setReconstructMode(ReconstructMode((int(renderer.reconstructMode) + 1) % 5));
+        }
         if (g_cycleSpp) {
             g_cycleSpp = false;
             static const int tbl[4] = {1, 2, 4, 8};
@@ -500,7 +732,8 @@ int main(int argc, char** argv) {
 
         if (std::abs(g_wheelDelta) > 0.0f) { cam.adjustSpeed(g_wheelDelta); g_wheelDelta = 0.0f; hudTimer = 1.0f; }
 
-        if (g_mouseCaptured && !g_imguiOpen) {
+#ifdef _WIN32
+        if (!cli.headless && g_mouseCaptured && !g_imguiOpen) {
             RECT cr; GetClientRect(hwnd, &cr);
             POINT c{(cr.right - cr.left) / 2, (cr.bottom - cr.top) / 2};
             POINT cur; GetCursorPos(&cur); ScreenToClient(hwnd, &cur);
@@ -508,6 +741,7 @@ int main(int argc, char** argv) {
             POINT scr = c; ClientToScreen(hwnd, &scr);
             SetCursorPos(scr.x, scr.y);
         }
+#endif
 
         NoclipInput ni{};
 #ifndef RAYSEED_SHIPPING
@@ -519,6 +753,7 @@ int main(int argc, char** argv) {
         }
 #endif
         if (!g_imguiOpen) {
+#ifdef _WIN32
             ni.forward  = g_keys['W'];
             ni.backward = g_keys['S'];
             ni.left     = g_keys['A'];
@@ -526,43 +761,48 @@ int main(int argc, char** argv) {
             ni.up       = g_keys[VK_SPACE] || g_keys['E'];
             ni.down     = g_keys[VK_CONTROL] || g_keys['Q'] || g_keys['C'];
             ni.sprint   = g_keys[VK_SHIFT];
+#endif
 #ifndef RAYSEED_SHIPPING
             ni.forward  = ni.forward  || synKeys['W'];
             ni.backward = ni.backward || synKeys['S'];
             ni.left     = ni.left     || synKeys['A'];
             ni.right    = ni.right    || synKeys['D'];
-            ni.up       = ni.up       || synKeys[VK_SPACE] || synKeys['E'];
-            ni.down     = ni.down     || synKeys[VK_CONTROL] || synKeys['Q'] || synKeys['C'];
-            ni.sprint   = ni.sprint   || synKeys[VK_SHIFT];
+            ni.up       = ni.up       || synKeys[RS_KEY_SPACE] || synKeys['E'];
+            ni.down     = ni.down     || synKeys[RS_KEY_CONTROL] || synKeys['Q'] || synKeys['C'];
+            ni.sprint   = ni.sprint   || synKeys[RS_KEY_SHIFT];
 #endif
         }
         cam.update(simDt, ni, scene);
         addonHost.dispatchUpdate(simDt);
 
         bool drawImGui = false;
-#ifdef AETHER_ENABLE_IMGUI
-        drawImGui = (g_imguiOpen && renderer.imguiInitialized);
+#if defined(_WIN32) && defined(AETHER_ENABLE_IMGUI)
+        drawImGui = (!cli.headless && g_imguiOpen && renderer.imguiInitialized);
         if (drawImGui) drawStudioImGui(renderer, scene, cam, addonHost, smoothFps, smoothMs);
 #endif
 
 #ifndef RAYSEED_SHIPPING
-        hudTimer += wallDt;
-        if (hudTimer >= 0.065f) {
-            hudTimer = 0.0f;
-            hudState.fps = smoothFps;
-            hudState.frameMs = smoothMs;
-            hudState.moveSpeed = cam.moveSpeed;
-            hudState.ptSpp = renderer.ptSpp;
-            hudState.ptBounces = renderer.ptBounces;
-            hudState.renderW = renderer.renderW;
-            hudState.renderH = renderer.renderH;
-            hudState.displayW = renderer.displayW;
-            hudState.displayH = renderer.displayH;
-            hudState.rtBackendStatus = renderer.hwRtSupported ? "HW RT" : "SW-BVH";
-            hudState.reconstructStatus = (renderer.reconstructMode == ReconstructMode::DlssRR && !renderer.sl.isDlssRRActive())
-                ? "SVGF" : reconstructModeName(renderer.reconstructMode);
-            hudState.mouseCaptured = g_mouseCaptured;
-            hud.render(hudState);
+        if (!cli.headless) {
+            hudTimer += wallDt;
+            if (hudTimer >= 0.065f) {
+                hudTimer = 0.0f;
+                hudState.fps = smoothFps;
+                hudState.frameMs = smoothMs;
+                hudState.moveSpeed = cam.moveSpeed;
+                hudState.ptSpp = renderer.ptSpp;
+                hudState.ptBounces = renderer.ptBounces;
+                hudState.renderW = renderer.renderW;
+                hudState.renderH = renderer.renderH;
+                hudState.displayW = renderer.displayW;
+                hudState.displayH = renderer.displayH;
+                hudState.rtBackendStatus = renderer.hwRtSupported ? "HW RT" : "SW-BVH";
+                const char* recLbl = reconstructModeName(renderer.reconstructMode);
+                if (renderer.reconstructMode == ReconstructMode::DlssRR && !renderer.sl.isDlssRRActive()) recLbl = "SVGF";
+                else if ((renderer.reconstructMode == ReconstructMode::NrdReblur || renderer.reconstructMode == ReconstructMode::NrdRelax) && !renderer.nrd.isAvailable()) recLbl = "SVGF";
+                hudState.reconstructStatus = recLbl;
+                hudState.mouseCaptured = g_mouseCaptured;
+                hud.render(hudState);
+            }
         }
 
         bool wantShot = server.screenshotRequested.exchange(false);
@@ -603,7 +843,7 @@ int main(int argc, char** argv) {
         }
         if (renderer.deviceLost) {
             std::cerr << "[RaySeed] Fatal VK_ERROR_DEVICE_LOST — exiting render loop.\n";
-            g_running = false;
+            g_running.store(false);
             break;
         }
 
@@ -651,6 +891,10 @@ int main(int argc, char** argv) {
             server.gpuMsPost        = renderer.gpuMsPost;
             server.gpuMsTotal       = renderer.gpuMsTotal;
 #endif
+        }
+
+        if (cli.headless) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
         }
     }
 

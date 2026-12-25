@@ -14,3 +14,8 @@ imgui.ini
 
 # Standalone exported builds
 dist/
+
+# Optional heavy SDKs (NVIDIA NRD & AMD FSR)
+engine/external/nrd/
+engine/bin/NRD.dll
+engine/bin/amd_fidelityfx_*.dll
