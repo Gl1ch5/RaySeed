@@ -15,7 +15,7 @@ call engine\Build_Shaders.bat || (
 set "ZIG=engine\tools\zig\zig.exe"
 if exist "%ZIG%" goto :use_zig
 where zig >nul 2>nul
-if %errorlevel%==0 (
+if not errorlevel 1 (
     set "ZIG=zig"
     goto :use_zig
 )
