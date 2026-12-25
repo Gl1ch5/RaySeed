@@ -1,0 +1,48 @@
+{
+  "title": "RaySeed — Noclip Starter Template",
+  "camera": {
+    "position": [6.5, 3.3, 9.5],
+    "yaw": -0.58,
+    "pitch": -0.25,
+    "roll": 0.0,
+    "fov": 68.0
+  },
+  "environment": {
+    "hdri": "engine/assets/sky/kloofendal_48d_partly_cloudy_puresky_2k.hdr",
+    "hdriExposure": 1.25,
+    "hdriYaw": 0.65,
+    "sunDir": [-0.52, 0.36, -0.77],
+    "sunIntensity": 6.0,
+    "sunColor": [1.0, 0.96, 0.90],
+    "giStrength": 1.10,
+    "reflStrength": 1.0,
+    "sunSpecScale": 1.25,
+    "exposure": 0.88,
+    "bloomStrength": 0.05,
+    "hazeDensity": 0.0,
+    "debugMode": 0,
+    "infiniteGround": false,
+    "groundMaterial": "proto_light"
+  },
+  "materials": [
+    {
+      "name": "proto_platform",
+      "albedo": [0.76, 0.76, 0.75],
+      "metallic": 0.0,
+      "roughness": 0.80,
+      "detail": "proto_light"
+    }
+  ],
+  "objects": [
+    {
+      "name": "starter_platform",
+      "type": "box",
+      "position": [0.0, -0.25, 0.0],
+      "size": [12.0, 0.25, 12.0],
+      "rotation": [0.0, 0.0, 0.0],
+      "material": "proto_platform",
+      "solid": true
+    }
+  ],
+  "lights": []
+}

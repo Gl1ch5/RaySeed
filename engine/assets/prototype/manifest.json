@@ -1,0 +1,132 @@
+{
+  "tile_meters": 2.0,
+  "resolution": 1024,
+  "presets": [
+    {
+      "id": "proto_light",
+      "folder": "ue5_light",
+      "display": "UE5 Light Grey / Silver Inlay",
+      "base": [
+        0.76,
+        0.76,
+        0.75
+      ],
+      "line_major": [
+        0.52,
+        0.54,
+        0.57
+      ],
+      "line_minor": [
+        0.67,
+        0.67,
+        0.68
+      ],
+      "rough_base": 0.78
+    },
+    {
+      "id": "proto_dark",
+      "folder": "ue5_grey",
+      "display": "UE5 Mid-Dark Grey / Brushed Silver Inlay",
+      "base": [
+        0.34,
+        0.34,
+        0.35
+      ],
+      "line_major": [
+        0.6,
+        0.62,
+        0.66
+      ],
+      "line_minor": [
+        0.4,
+        0.4,
+        0.42
+      ],
+      "rough_base": 0.8
+    },
+    {
+      "id": "proto_blue",
+      "folder": "ue5_blue",
+      "display": "UE5 Prototype Blue / Satin Silver Inlay",
+      "base": [
+        0.09,
+        0.42,
+        0.86
+      ],
+      "line_major": [
+        0.58,
+        0.78,
+        1.0
+      ],
+      "line_minor": [
+        0.19,
+        0.5,
+        0.9
+      ],
+      "rough_base": 0.74
+    },
+    {
+      "id": "proto_orange",
+      "folder": "ue5_orange",
+      "display": "UE5 Prototype Orange / Warm Steel Inlay",
+      "base": [
+        0.86,
+        0.38,
+        0.12
+      ],
+      "line_major": [
+        0.96,
+        0.78,
+        0.62
+      ],
+      "line_minor": [
+        0.78,
+        0.32,
+        0.1
+      ],
+      "rough_base": 0.76
+    },
+    {
+      "id": "proto_green",
+      "folder": "ue5_green",
+      "display": "UE5 Prototype Green / Satin Titanium Inlay",
+      "base": [
+        0.18,
+        0.62,
+        0.36
+      ],
+      "line_major": [
+        0.66,
+        0.9,
+        0.74
+      ],
+      "line_minor": [
+        0.15,
+        0.54,
+        0.31
+      ],
+      "rough_base": 0.76
+    },
+    {
+      "id": "proto_yellow",
+      "folder": "ue5_yellow",
+      "display": "UE5 Prototype Yellow / Brushed Gold Inlay",
+      "base": [
+        0.9,
+        0.7,
+        0.14
+      ],
+      "line_major": [
+        1.0,
+        0.9,
+        0.56
+      ],
+      "line_minor": [
+        0.78,
+        0.6,
+        0.1
+      ],
+      "rough_base": 0.74
+    }
+  ]
+}

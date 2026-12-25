@@ -1,0 +1,12 @@
+# Build intermediates, binaries & caches (keep repo lightweight; Build.bat regenerates/fetches them)
+engine/build/
+engine/bin/
+engine/tools/zig/
+engine/tools/glslang.exe
+engine/tools/_download_tmp/
+engine/assets/pbr/pbr_pack.bin
+__pycache__/
+
+# Runtime logs & UI state
+*.log
+imgui.ini

@@ -1,0 +1,431 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <windows.h>
+
+#define AETHER_ENABLE_IMGUI
+
+#include "agent_server.hpp"
+#include "hud_overlay.hpp"
+#include "noclip_camera.hpp"
+#include "scene.hpp"
+#include "vk_renderer.hpp"
+#include "imgui.h"
+#include "backends/imgui_impl_win32.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <string>
+
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+using namespace aether;
+
+static bool g_keys[256] = {};
+static bool g_mouseCaptured = false;
+static bool g_imguiOpen = false;
+static bool g_isFullscreen = false;
+static WINDOWPLACEMENT g_windowedPlacement{sizeof(WINDOWPLACEMENT)};
+static bool g_toggleFullscreen = false;
+static bool g_resizePending = false;
+static bool g_running = true;
+static bool g_toggleHud = false;
+static bool g_toggleImGui = false;
+static bool g_reloadShaders = false;
+static int  g_setDebugMode = -1;
+static int  g_setDlssMode = -1;
+static bool g_cycleReflex = false;
+static bool g_cycleReconstruct = false;
+static bool g_cycleSpp = false;
+static float g_wheelDelta = 0.0f;
+
+static void setMouseCapture(HWND hwnd, bool cap) {
+    if (cap == g_mouseCaptured) return;
+    g_mouseCaptured = cap;
+    if (cap) {
+        ShowCursor(FALSE);
+        RECT rc; GetClientRect(hwnd, &rc);
+        POINT c{(rc.right - rc.left) / 2, (rc.bottom - rc.top) / 2};
+        ClientToScreen(hwnd, &c);
+        SetCursorPos(c.x, c.y);
+        SetCapture(hwnd);
+    } else {
+        ReleaseCapture();
+        ShowCursor(TRUE);
+    }
+}
+
+static void toggleFullscreen(HWND hwnd) {
+    DWORD style = DWORD(GetWindowLongA(hwnd, GWL_STYLE));
+    if (!g_isFullscreen) {
+        GetWindowPlacement(hwnd, &g_windowedPlacement);
+        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{sizeof(MONITORINFO)};
+        if (GetMonitorInfoA(mon, &mi)) {
+            SetWindowLongA(hwnd, GWL_STYLE, LONG((style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP | WS_VISIBLE));
+            SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+                         mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+                         SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+            g_isFullscreen = true;
+        }
+    } else {
+        SetWindowLongA(hwnd, GWL_STYLE, LONG((style & ~WS_POPUP) | WS_OVERLAPPEDWINDOW | WS_VISIBLE));
+        SetWindowPlacement(hwnd, &g_windowedPlacement);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        g_isFullscreen = false;
+    }
+}
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_imguiOpen && ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp)) return 1;
+    switch (msg) {
+        case WM_CLOSE:
+        case WM_DESTROY:
+            g_running = false; PostQuitMessage(0); return 0;
+        case WM_SIZE:
+            if (wp != SIZE_MINIMIZED && LOWORD(lp) >= 64 && HIWORD(lp) >= 64) g_resizePending = true;
+            return 0;
+        case WM_SYSKEYDOWN:
+            if (wp == VK_RETURN && (lp & (1 << 29))) { g_toggleFullscreen = true; return 0; }
+            return DefWindowProcA(hwnd, msg, wp, lp);
+        case WM_SYSCHAR:
+            if (wp == VK_RETURN) return 0;
+            return DefWindowProcA(hwnd, msg, wp, lp);
+        case WM_KEYDOWN:
+            if (wp < 256) g_keys[wp] = true;
+            if (wp == VK_F11 || wp == VK_TAB) { g_toggleImGui = true; return 0; }
+            if (wp == VK_ESCAPE) {
+                if (g_imguiOpen) g_toggleImGui = true;
+                else if (g_mouseCaptured) setMouseCapture(hwnd, false);
+                return 0;
+            }
+            if (g_imguiOpen) return 0;
+            if (wp == 'H') g_toggleHud = true;
+            if (wp == VK_F5) g_reloadShaders = true;
+            if (wp == VK_F1) g_setDlssMode = 0;
+            if (wp == VK_F2) g_setDlssMode = 1;
+            if (wp == VK_F3) g_setDlssMode = 2;
+            if (wp == VK_F4) g_setDlssMode = 3;
+            if (wp == VK_F6) g_cycleReflex = true;
+            if (wp == VK_F7) g_cycleReconstruct = true;
+            if (wp == VK_F8) g_cycleSpp = true;
+            if (wp >= '1' && wp <= '7') g_setDebugMode = int(wp - '1');
+            return 0;
+        case WM_KEYUP:
+            if (wp < 256) g_keys[wp] = false;
+            return 0;
+        case WM_MOUSEWHEEL:
+            if (!g_imguiOpen) {
+                short d = GET_WHEEL_DELTA_WPARAM(wp);
+                if (d != 0) g_wheelDelta += (d > 0) ? 1.0f : -1.0f;
+            }
+            return 0;
+        case WM_LBUTTONDOWN:
+            if (!g_imguiOpen && !g_mouseCaptured) setMouseCapture(hwnd, true);
+            return 0;
+        case WM_RBUTTONDOWN:
+            if (!g_imguiOpen) setMouseCapture(hwnd, false);
+            return 0;
+        case WM_KILLFOCUS:
+            setMouseCapture(hwnd, false);
+            std::memset(g_keys, 0, sizeof(g_keys));
+            return 0;
+        default:
+            return DefWindowProcA(hwnd, msg, wp, lp);
+    }
+}
+
+static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera& cam, float fps, float ms) {
+    ImGui_ImplVulkan_NewFrame();
+    ImGui_ImplWin32_NewFrame();
+    ImGui::NewFrame();
+
+    ImGui::SetNextWindowPos(ImVec2(18, 84), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(390, 560), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("RaySeed — Studio Controls [F11 / TAB]", &g_imguiOpen)) {
+        ImGui::Text("GPU: %s", renderer.gpuName.c_str());
+        ImGui::Text("FPS: %.1f (%.2f ms) | %s", fps, ms, renderer.hwRtSupported ? "HARDWARE RT" : "SW-BVH");
+        ImGui::Text("Pos: (%.2f, %.2f, %.2f) | Speed: %.1f m/s",
+                    cam.position.x, cam.position.y, cam.position.z, cam.moveSpeed);
+        if (ImGui::Button(g_isFullscreen ? "Windowed (Alt+Enter)" : "Fullscreen (Alt+Enter)", ImVec2(-1, 0))) {
+            g_toggleFullscreen = true;
+        }
+        ImGui::Separator();
+
+        if (ImGui::CollapsingHeader("Path Tracing & DLSS RR", ImGuiTreeNodeFlags_DefaultOpen)) {
+            const char* recItems[] = {"DLSS RR", "SVGF", "Raw PT"};
+            int rec = int(renderer.reconstructMode);
+            if (ImGui::Combo("Reconstruct", &rec, recItems, 3)) renderer.setReconstructMode(ReconstructMode(rec));
+
+            const char* dlssItems[] = {"DLAA", "Quality", "Balanced", "Performance", "Ultra Perf"};
+            int dl = int(renderer.sl.dlssMode);
+            if (ImGui::Combo("DLSS Mode", &dl, dlssItems, 5)) renderer.setDlssMode(DlssMode(dl));
+
+            int spp = renderer.ptSpp;
+            if (ImGui::SliderInt("SPP", &spp, 1, 8)) renderer.setPtSpp(spp);
+            int bnc = renderer.ptBounces;
+            if (ImGui::SliderInt("Bounces", &bnc, 1, 4)) renderer.setPtBounces(bnc);
+
+            const char* aovs[] = {"0: Beauty", "1: Indirect GI+Refl", "2: Spec Hit Dist", "3: Normals", "4: Albedo", "5: Roughness", "6: Direct"};
+            int dbg = scene.env.debugMode;
+            if (ImGui::Combo("AOV", &dbg, aovs, 7)) { std::lock_guard<std::mutex> lk(scene.mtx); scene.env.debugMode = dbg; }
+        }
+
+        if (ImGui::CollapsingHeader("Lighting, Sky & World", ImGuiTreeNodeFlags_DefaultOpen)) {
+            std::lock_guard<std::mutex> lk(scene.mtx);
+            ImGui::SliderFloat("Sun Intensity", &scene.env.sunIntensity, 0.0f, 12.0f, "%.2f");
+            ImGui::SliderFloat("Sun Specular Scale", &scene.env.sunSpecScale, 0.0f, 3.0f, "%.2f");
+            ImGui::SliderFloat("HDRI Exposure", &scene.env.hdriExposure, 0.1f, 4.0f, "%.2f");
+            ImGui::SliderFloat("HDRI Yaw", &scene.env.hdriYaw, -3.14f, 3.14f, "%.2f");
+            ImGui::SliderFloat("GI Strength", &scene.env.giStrength, 0.0f, 2.5f, "%.2f");
+            ImGui::SliderFloat("Haze Density", &scene.env.hazeDensity, 0.0f, 0.015f, "%.4f");
+            if (ImGui::Checkbox("Infinite Prototype Ground", &scene.env.infiniteGround)) scene.resetHistory = true;
+
+            const char* protos[] = {"proto_light", "proto_dark", "proto_blue", "proto_orange", "proto_green", "proto_yellow"};
+            int curP = 0;
+            for (int i = 0; i < 6; ++i) if (scene.env.groundMaterial == protos[i]) curP = i;
+            if (ImGui::Combo("Ground Prototype", &curP, protos, 6)) {
+                scene.env.groundMaterial = protos[curP];
+                // Also update starter platform material if present
+                if (scene.materials.size() > 1 && scene.materials[1].name == "proto_platform") {
+                    scene.materials[1].detail = protos[curP];
+                    scene.dirty = true;
+                }
+                scene.resetHistory = true;
+            }
+        }
+
+        if (ImGui::CollapsingHeader("Color Grading (Mini-ReShade)")) {
+            const char* tms[] = {"AgX", "ACES Filmic", "Khronos PBR Neutral", "Reinhard"};
+            int tm = int(renderer.colorGrading.toneMapMode);
+            if (ImGui::Combo("Tone Mapper", &tm, tms, 4)) renderer.colorGrading.toneMapMode = ToneMapMode(tm);
+            ImGui::SliderFloat("EV Comp", &renderer.colorGrading.manualEV, -4.0f, 4.0f, "%+.2f");
+            ImGui::SliderFloat("Exposure", &scene.env.exposure, 0.2f, 2.5f, "%.2f");
+            ImGui::SliderFloat("Bloom", &scene.env.bloomStrength, 0.0f, 0.5f, "%.2f");
+            ImGui::Checkbox("Auto-Exposure", &renderer.colorGrading.autoExposure);
+            ImGui::SliderFloat("LUT Intensity", &renderer.colorGrading.lutIntensity, 0.0f, 1.0f, "%.2f");
+        }
+
+        if (ImGui::CollapsingHeader("Noclip Camera")) {
+            ImGui::SliderFloat("Move Speed", &cam.moveSpeed, 1.0f, 80.0f, "%.1f m/s");
+            ImGui::SliderFloat("FOV", &cam.fovDeg, 35.0f, 110.0f, "%.0f deg");
+            if (ImGui::Button("Reload Shaders (F5)", ImVec2(-1, 0))) g_reloadShaders = true;
+        }
+    }
+    ImGui::End();
+    ImGui::Render();
+}
+
+int main(int argc, char** argv) {
+    std::string scenePath = (argc > 1) ? argv[1] : "project/noclip_starter/scene.json";
+
+    HINSTANCE hInst = GetModuleHandleA(nullptr);
+    WNDCLASSA wc{};
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInst;
+    wc.lpszClassName = "RaySeedWindow";
+    wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
+    RegisterClassA(&wc);
+
+    const uint32_t initW = 1280, initH = 720;
+    RECT rc{0, 0, LONG(initW), LONG(initH)};
+    AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
+    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "RaySeed — Agent-Native Path Tracing Engine",
+                                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
+                                nullptr, nullptr, hInst, nullptr);
+    if (!hwnd) return 1;
+
+    Scene scene;
+    std::string err;
+    if (!scene.loadFromFile(scenePath, err)) {
+        std::cerr << "[RaySeed] Failed to load " << scenePath << ": " << err << "\n";
+    }
+
+    VulkanRenderer renderer;
+    if (!renderer.init(initW, initH, "engine/shaders", hInst, hwnd)) {
+        MessageBoxA(hwnd, "Failed to initialize Vulkan compute renderer.", "RaySeed", MB_ICONERROR);
+        return 1;
+    }
+
+    Ps1Hud hud;
+    hud.init(renderer.displayW, renderer.displayH, "engine/assets/fonts");
+    HudState hudState{};
+
+    NoclipCamera cam;
+    cam.initFromScene(scene.camera);
+
+    AgentServer server;
+    int port = 7777;
+    if (const char* p = std::getenv("RAYSEED_PORT")) {
+        int pv = std::atoi(p);
+        if (pv > 1024 && pv < 65535) port = pv;
+    }
+    server.start(&scene, renderer.gpuName, port);
+    server.hwRtSupported = renderer.hwRtSupported;
+    server.dlssRRSupported = renderer.sl.dlssRRSupported;
+    server.reflexSupported = renderer.sl.reflexSupported;
+
+    std::cout << "=================================================================\n";
+    std::cout << "  RAYSEED — Minimal Pure Path Tracing Starter Engine\n";
+    std::cout << "  Scene      : " << scenePath << "\n";
+    std::cout << "  GPU        : " << renderer.gpuName << "\n";
+    std::cout << "  Backend    : " << (renderer.hwRtSupported ? "HARDWARE RT (VK_KHR_ray_query)" : "SW LINEAR BVH") << "\n";
+    std::cout << "  Reconstruct: " << reconstructModeName(renderer.reconstructMode) << "\n";
+    std::cout << "  Agent API  : http://127.0.0.1:" << port << "/api/state\n";
+    std::cout << "  Controls   : LMB lock | WASD+Space/Ctrl fly | Shift fast | Wheel speed | F11 Studio | F5 Reload\n";
+    std::cout << "=================================================================\n";
+
+    auto tStart = std::chrono::steady_clock::now();
+    auto tPrev = tStart;
+    float fpsAccum = 0.0f, smoothFps = 60.0f, smoothMs = 16.6f, hudTimer = 1.0f;
+    int fpsFrames = 0;
+    uint32_t slFrameIdx = 1;
+    MSG msg{};
+
+    while (g_running) {
+        renderer.sl.beginFrameReflex(slFrameIdx++);
+        while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) g_running = false;
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+        if (!g_running) break;
+
+        if (g_toggleFullscreen) { g_toggleFullscreen = false; toggleFullscreen(hwnd); }
+        if (g_resizePending || renderer.swapchainNeedsRecreate) {
+            RECT cr{}; GetClientRect(hwnd, &cr);
+            uint32_t cw = uint32_t(std::max(0L, cr.right - cr.left));
+            uint32_t ch = uint32_t(std::max(0L, cr.bottom - cr.top));
+            if (cw >= 64 && ch >= 64) { renderer.resizeDisplay(cw, ch, &hud); hudTimer = 1.0f; }
+            g_resizePending = false;
+        }
+
+        auto tNow = std::chrono::steady_clock::now();
+        float dt = std::clamp(std::chrono::duration<float>(tNow - tPrev).count(), 0.001f, 0.05f);
+        tPrev = tNow;
+        float elapsed = std::chrono::duration<float>(tNow - tStart).count();
+
+        if (g_toggleImGui) {
+            g_toggleImGui = false;
+            g_imguiOpen = !g_imguiOpen;
+            setMouseCapture(hwnd, !g_imguiOpen);
+        }
+        if (server.reloadShadersRequested.exchange(false) || g_reloadShaders) {
+            g_reloadShaders = false; renderer.reloadShaders();
+        }
+        int reqDl = server.requestedDlssMode.exchange(-1);
+        if (reqDl >= 0) g_setDlssMode = reqDl;
+        int reqRf = server.requestedReflexMode.exchange(-1);
+        if (reqRf >= 0) renderer.setReflexMode(ReflexMode(reqRf));
+        int reqRc = server.requestedReconstructMode.exchange(-1);
+        if (reqRc >= 0) renderer.setReconstructMode(ReconstructMode(reqRc));
+        int reqSpp = server.requestedPtSpp.exchange(-1);
+        if (reqSpp > 0) renderer.setPtSpp(reqSpp);
+        int reqBnc = server.requestedPtBounces.exchange(-1);
+        if (reqBnc > 0) renderer.setPtBounces(reqBnc);
+
+        if (g_setDlssMode >= 0) { renderer.setDlssMode(DlssMode(g_setDlssMode)); g_setDlssMode = -1; }
+        if (g_cycleReflex) { g_cycleReflex = false; renderer.setReflexMode(ReflexMode((int(renderer.sl.reflexMode) + 1) % 3)); }
+        if (g_cycleReconstruct) { g_cycleReconstruct = false; renderer.setReconstructMode(ReconstructMode((int(renderer.reconstructMode) + 1) % 3)); }
+        if (g_cycleSpp) {
+            g_cycleSpp = false;
+            static const int tbl[4] = {1, 2, 4, 8};
+            int ci = 0; for (int i = 0; i < 4; ++i) if (tbl[i] == renderer.ptSpp) ci = i;
+            renderer.setPtSpp(tbl[(ci + 1) % 4]);
+        }
+        if (g_setDebugMode >= 0) { std::lock_guard<std::mutex> lk(scene.mtx); scene.env.debugMode = g_setDebugMode; g_setDebugMode = -1; }
+        if (g_toggleHud) { g_toggleHud = false; hudState.hudVisible = !hudState.hudVisible; hudTimer = 1.0f; }
+
+        if (server.cameraOverridePending.exchange(false)) {
+            cam.position = {server.camOverrideX.load(), server.camOverrideY.load(), server.camOverrideZ.load()};
+            cam.yaw = server.camOverrideYaw.load();
+            cam.pitch = server.camOverridePitch.load();
+            cam.velocity = {0, 0, 0};
+        }
+
+        if (std::abs(g_wheelDelta) > 0.0f) { cam.adjustSpeed(g_wheelDelta); g_wheelDelta = 0.0f; hudTimer = 1.0f; }
+
+        if (g_mouseCaptured && !g_imguiOpen) {
+            RECT cr; GetClientRect(hwnd, &cr);
+            POINT c{(cr.right - cr.left) / 2, (cr.bottom - cr.top) / 2};
+            POINT cur; GetCursorPos(&cur); ScreenToClient(hwnd, &cur);
+            cam.addMouseDelta(float(cur.x - c.x), float(cur.y - c.y));
+            POINT scr = c; ClientToScreen(hwnd, &scr);
+            SetCursorPos(scr.x, scr.y);
+        }
+
+        NoclipInput ni{};
+        if (!g_imguiOpen) {
+            ni.forward  = g_keys['W'];
+            ni.backward = g_keys['S'];
+            ni.left     = g_keys['A'];
+            ni.right    = g_keys['D'];
+            ni.up       = g_keys[VK_SPACE] || g_keys['E'];
+            ni.down     = g_keys[VK_CONTROL] || g_keys['Q'] || g_keys['C'];
+            ni.sprint   = g_keys[VK_SHIFT];
+        }
+        cam.update(dt, ni, scene);
+
+        bool drawImGui = (g_imguiOpen && renderer.imguiInitialized);
+        if (drawImGui) drawStudioImGui(renderer, scene, cam, smoothFps, smoothMs);
+
+        hudTimer += dt;
+        if (hudTimer >= 0.065f) {
+            hudTimer = 0.0f;
+            hudState.fps = smoothFps;
+            hudState.frameMs = smoothMs;
+            hudState.moveSpeed = cam.moveSpeed;
+            hudState.ptSpp = renderer.ptSpp;
+            hudState.ptBounces = renderer.ptBounces;
+            hudState.renderW = renderer.renderW;
+            hudState.renderH = renderer.renderH;
+            hudState.displayW = renderer.displayW;
+            hudState.displayH = renderer.displayH;
+            hudState.rtBackendStatus = renderer.hwRtSupported ? "HW RT" : "SW-BVH";
+            hudState.reconstructStatus = (renderer.reconstructMode == ReconstructMode::DlssRR && !renderer.sl.isDlssRRActive())
+                ? "SVGF" : reconstructModeName(renderer.reconstructMode);
+            hudState.mouseCaptured = g_mouseCaptured;
+            hud.render(hudState);
+        }
+
+        bool wantShot = server.screenshotRequested.exchange(false);
+        int oldDbg = scene.env.debugMode;
+        if (wantShot && server.screenshotPassOverride.load() >= 0) {
+            std::lock_guard<std::mutex> lk(scene.mtx);
+            scene.env.debugMode = server.screenshotPassOverride.load();
+        }
+        if (renderer.renderFrame(scene, &hud, elapsed, wantShot, drawImGui, dt)) {
+            if (wantShot) {
+                std::vector<uint8_t> rgba(size_t(renderer.displayW) * renderer.displayH * 4);
+                std::memcpy(rgba.data(), renderer.readbackBuf.mapped, rgba.size());
+                server.deliverScreenshot(rgba, renderer.displayW, renderer.displayH);
+                if (server.screenshotPassOverride.load() >= 0) {
+                    std::lock_guard<std::mutex> lk(scene.mtx);
+                    scene.env.debugMode = oldDbg;
+                }
+            }
+        }
+
+        fpsAccum += dt; fpsFrames++;
+        if (fpsAccum >= 0.35f) {
+            smoothFps = float(fpsFrames) / fpsAccum;
+            smoothMs = 1000.0f / std::max(smoothFps, 1.0f);
+            fpsAccum = 0.0f; fpsFrames = 0;
+            server.currentFps = smoothFps;
+            server.currentFrameMs = smoothMs;
+            server.reconstructMode = int(renderer.reconstructMode);
+            server.ptSpp = renderer.ptSpp;
+            server.ptBounces = renderer.ptBounces;
+        }
+    }
+
+    server.stop();
+    renderer.shutdown();
+    return 0;
+}

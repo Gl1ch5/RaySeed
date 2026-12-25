@@ -1,0 +1,58 @@
+{
+  "title": "RaySeed — UE5-Style Prototype Arena Showcase",
+  "camera": {
+    "position": [-2.2, 2.3, 11.2],
+    "yaw": 0.14,
+    "pitch": -0.09,
+    "roll": 0.0,
+    "fov": 72.0
+  },
+  "environment": {
+    "hdri": "engine/assets/sky/kloofendal_48d_partly_cloudy_puresky_2k.hdr",
+    "hdriExposure": 1.25,
+    "hdriYaw": 0.72,
+    "sunDir": [-0.56, 0.44, -0.70],
+    "sunIntensity": 6.2,
+    "sunColor": [1.0, 0.96, 0.90],
+    "giStrength": 1.12,
+    "reflStrength": 1.0,
+    "sunSpecScale": 1.35,
+    "exposure": 0.88,
+    "bloomStrength": 0.05,
+    "hazeDensity": 0.0,
+    "debugMode": 0,
+    "infiniteGround": false,
+    "groundMaterial": "proto_light"
+  },
+  "materials": [
+    { "name": "proto_light",  "albedo": [0.76, 0.76, 0.75], "metallic": 0.0, "roughness": 0.80, "detail": "proto_light" },
+    { "name": "proto_dark",   "albedo": [0.34, 0.34, 0.35], "metallic": 0.0, "roughness": 0.82, "detail": "proto_dark" },
+    { "name": "proto_blue",   "albedo": [0.09, 0.42, 0.86], "metallic": 0.0, "roughness": 0.74, "detail": "proto_blue" },
+    { "name": "proto_orange", "albedo": [0.86, 0.38, 0.12], "metallic": 0.0, "roughness": 0.76, "detail": "proto_orange" },
+    { "name": "proto_green",  "albedo": [0.18, 0.62, 0.36], "metallic": 0.0, "roughness": 0.76, "detail": "proto_green" },
+    { "name": "proto_yellow", "albedo": [0.90, 0.70, 0.14], "metallic": 0.0, "roughness": 0.74, "detail": "proto_yellow" }
+  ],
+  "objects": [
+    { "name": "arena_floor",    "type": "box",      "position": [  0.0, -0.25,  0.0], "size": [15.0, 0.25, 15.0], "material": "proto_light" },
+    { "name": "wall_north",     "type": "box",      "position": [  0.0,  2.0, -14.75], "size": [15.0, 2.0, 0.25], "material": "proto_dark" },
+    { "name": "wall_west",      "type": "box",      "position": [-14.75, 2.0,  0.0],   "size": [0.25, 2.0, 15.0], "material": "proto_dark" },
+    { "name": "wall_east",      "type": "box",      "position": [ 14.75, 2.0,  0.0],   "size": [0.25, 2.0, 15.0], "material": "proto_dark" },
+    { "name": "wall_south",     "type": "box",      "position": [  0.0,  2.0,  14.75], "size": [15.0, 2.0, 0.25], "material": "proto_dark" },
+
+    { "name": "platform_west",  "type": "box",      "position": [ -7.2,  0.85, -1.0], "size": [1.8, 0.85, 6.0], "material": "proto_dark" },
+    { "name": "ramp_west",      "type": "box",      "position": [ -7.2,  0.65,  6.8], "size": [1.8, 0.15, 2.6], "rotation": [0.32, 0.0, 0.0], "material": "proto_dark" },
+    { "name": "cylinder_mid",   "type": "cylinder", "position": [  1.5,  1.0,  -4.2], "size": [2.0, 1.0, 2.0],  "material": "proto_dark" },
+    { "name": "cylinder_east",  "type": "cylinder", "position": [  7.8,  0.75,  1.2], "size": [1.8, 0.75, 1.8], "material": "proto_dark" },
+
+    { "name": "cube_blue_l1",   "type": "box",      "position": [ -8.2,  0.55,  3.2], "size": [0.55, 0.55, 0.55], "material": "proto_blue" },
+    { "name": "cube_blue_c1",   "type": "box",      "position": [ -3.0,  0.55, -2.5], "size": [0.55, 0.55, 0.55], "material": "proto_blue" },
+    { "name": "cube_blue_c2",   "type": "box",      "position": [ -1.8,  0.55, -2.5], "size": [0.55, 0.55, 0.55], "material": "proto_blue" },
+    { "name": "cube_blue_top",  "type": "box",      "position": [ -2.4,  1.65, -2.5], "size": [0.55, 0.55, 0.55], "material": "proto_blue" },
+    { "name": "cube_blue_r",    "type": "box",      "position": [  4.8,  0.55,  1.6], "size": [0.55, 0.55, 0.55], "material": "proto_blue" },
+
+    { "name": "swatch_orange",  "type": "box",      "position": [ -3.5,  0.70,  4.8], "size": [0.70, 0.70, 0.70], "material": "proto_orange" },
+    { "name": "swatch_green",   "type": "box",      "position": [  0.0,  0.70,  4.8], "size": [0.70, 0.70, 0.70], "material": "proto_green" },
+    { "name": "swatch_yellow",  "type": "box",      "position": [  3.5,  0.70,  4.8], "size": [0.70, 0.70, 0.70], "material": "proto_yellow" }
+  ],
+  "lights": []
+}

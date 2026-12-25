@@ -1,0 +1,22 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+
+set "GLSL=tools\glslang.exe"
+if not exist "%GLSL%" (
+    where glslang >nul 2>nul
+    if %errorlevel%==0 (
+        set "GLSL=glslang"
+    ) else (
+        echo [RaySeed] glslang not found - auto-downloading from GitHub...
+        powershell -NoProfile -ExecutionPolicy Bypass -File "tools\setup_toolchain.ps1" -WantGlslang || exit /b 1
+    )
+)
+
+if not exist "shaders\rt" mkdir "shaders\rt"
+echo [RaySeed] Compiling SW-BVH + HW-RT shaders...
+for %%s in (gbuffer.comp pathtrace.comp pt_denoise.comp auto_exposure.comp postprocess.comp) do (
+    "%GLSL%" -V --target-env vulkan1.2 -Ishaders "shaders\%%s" -o "shaders\%%s.spv" || exit /b 1
+    "%GLSL%" -V --target-env vulkan1.2 -DAETHER_USE_HW_RT -Ishaders "shaders\%%s" -o "shaders\rt\%%s.spv" || exit /b 1
+)
+echo [RaySeed] Shaders compiled OK - press F5 in-engine to hot-reload

@@ -1,0 +1,37 @@
+{
+  "fabric": {
+    "slug": "fabric_pattern_07",
+    "display": "Fabric Pattern 07",
+    "normal": "assets/pbr/fabric/normal.jpg",
+    "rough": "assets/pbr/fabric/rough.jpg",
+    "albedo": "assets/pbr/fabric/albedo.jpg"
+  },
+  "wood": {
+    "slug": "plywood",
+    "display": "Plywood",
+    "albedo": "assets/pbr/wood/albedo.jpg",
+    "normal": "assets/pbr/wood/normal.jpg",
+    "rough": "assets/pbr/wood/rough.jpg"
+  },
+  "brick": {
+    "slug": "red_brick",
+    "display": "Red Brick",
+    "albedo": "assets/pbr/brick/albedo.jpg",
+    "normal": "assets/pbr/brick/normal.jpg",
+    "rough": "assets/pbr/brick/rough.jpg"
+  },
+  "metal": {
+    "slug": "metal_plate",
+    "display": "Metal Plate",
+    "albedo": "assets/pbr/metal/albedo.jpg",
+    "normal": "assets/pbr/metal/normal.jpg",
+    "rough": "assets/pbr/metal/rough.jpg"
+  },
+  "leather": {
+    "slug": "leather_red_02",
+    "display": "Leather Red 02",
+    "normal": "assets/pbr/leather/normal.jpg",
+    "rough": "assets/pbr/leather/rough.jpg",
+    "albedo": "assets/pbr/leather/albedo.jpg"
+  }
+}

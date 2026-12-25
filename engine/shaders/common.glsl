@@ -1,0 +1,703 @@
+#ifndef RAYSEED_COMMON_GLSL
+#define RAYSEED_COMMON_GLSL
+#ifdef AETHER_USE_HW_RT
+#extension GL_EXT_ray_query : require
+#endif
+
+// RaySeed Engine — Minimal Pure Path Tracing Core Shader Library
+// Supports Hardware RT (VK_KHR_ray_query) and Software Linear BVH fallback.
+
+const float PI = 3.14159265359;
+const float INV_PI = 0.31830988618;
+const float MAX_DIST = 600.0;
+
+struct GpuObject {
+    vec4 pos_type;    // xyz = center, w = type (0=box, 1=sphere, 2=cylinder)
+    vec4 size_param;  // xyz = halfExtents / radius, w = extra
+    vec4 rot_matId;   // xyz = euler rad, w = matId
+    vec4 anim_flags;  // x = animType, y = animSpeed, z = animAmp, w = solid
+};
+
+struct GpuMaterial {
+    vec4 albedo_metallic;    // rgb = base albedo, w = metallic
+    vec4 emissive_strength;  // rgb = emissive, w = emissiveIntensity
+    vec4 pbr_params;         // x = roughness, y = clearcoat, z = transmission(glass), w = detailId
+};
+
+struct GpuLight {
+    vec4 pos_radius;
+    vec4 color_intensity;
+    vec4 dir_type;
+    vec4 extra;
+};
+
+layout(std140, binding = 0) uniform SceneUBO {
+    vec4 camPos_fov;          // xyz = pos, w = tanHalfFov
+    vec4 camRight_aspect;     // xyz = right (with roll), w = aspect
+    vec4 camUp_time;          // xyz = up (with roll), w = time
+    vec4 camForward_frame;    // xyz = forward, w = frameIndex
+    mat4 prevViewProj;
+    mat4 currViewProj;        // Unjittered current ViewProj for exact MotionVectors
+    vec4 sunDir_intensity;    // xyz = sunDir, w = sunIntensity
+    vec4 sunColor_fogDensity; // rgb = sunColor, w = fogDensity
+    vec4 skyTop_giStrength;   // x = hdriYaw, y = jitterX, z = jitterY, w = giStrength
+    vec4 skyHorizon_reflStr;  // x = displayW, y = displayH, z = flags (bit0=useDlss), w = reflStrength
+    vec4 renderParams;        // x = renderW, y = renderH, z = objCount, w = lightCount
+    vec4 flags;               // x = debugMode, y = ptSpp, z = aoStrength, w = exposure
+    vec4 postParams;          // x = bloom, y = ptBounces, z = hdriExposure, w = temporalAlpha
+    vec4 colorParams;         // x = toneMapMode, y = manualEV, z = autoExpEnabled, w = lutIntensity
+    vec4 autoExpParams;       // x = adaptSpeedUp, y = adaptSpeedDown, z = minEV, w = maxEV
+    vec4 extraParams;         // x = dt, y = targetLum, z = lutSize, w = infiniteGround (0/1)
+    vec4 worldParams;         // x = maxTraceDist, y = groundProtoId (20..25), z = sunSpecScale, w = hazeDensity
+} ubo;
+
+layout(std430, binding = 1) readonly buffer ObjectBuffer   { GpuObject   objects[];   };
+layout(std430, binding = 2) readonly buffer MaterialBuffer { GpuMaterial materials[]; };
+layout(std430, binding = 3) readonly buffer LightBuffer    { GpuLight    lights[];    };
+
+layout(binding = 16) uniform sampler2D uHdriMap;
+layout(binding = 25) uniform sampler2DArray uPbrAlbedo;
+layout(binding = 26) uniform sampler2DArray uPbrNormal;
+layout(binding = 27) uniform sampler2DArray uPbrRough;
+
+struct GpuBvhNode {
+    vec4 aabbMin_leftFirst;
+    vec4 aabbMax_primCount;
+};
+layout(std430, binding = 28) readonly buffer BvhBuffer { GpuBvhNode bvhNodes[]; };
+
+#ifdef AETHER_USE_HW_RT
+layout(binding = 34) uniform accelerationStructureEXT topLevelAS;
+layout(std430, binding = 35) readonly buffer RtNormalBuffer { vec4 rtTriNormals[]; };
+#endif
+
+layout(std430, binding = 36) buffer AutoExpBuffer {
+    float adaptedExposure;
+    float avgLuminance;
+    float pad0;
+    float pad1;
+} autoExp;
+layout(binding = 37) uniform sampler3D uLut3D;
+
+struct HitInfo {
+    float t;
+    vec3  normal;
+    int   matId; // -1 = sky, -2 = infinite ground, >=0 = materials[matId]
+    int   objId;
+};
+
+// ---------------- Fast Math / RNG / Noise ----------------
+uint hashU32(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+float rand01(inout uint seed) {
+    seed = hashU32(seed);
+    return float(seed & 0x00FFFFFFu) / 16777216.0;
+}
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float valueNoise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float fbm2(vec2 p) {
+    float v = 0.0;
+    float a = 0.5;
+    mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+    for (int i = 0; i < 4; ++i) {
+        v += a * valueNoise2(p);
+        p = rot * p * 2.03 + vec2(13.1, 7.7);
+        a *= 0.5;
+    }
+    return v;
+}
+
+// ---------------- HDRI Sky ----------------
+vec3 sampleHdri(vec3 dir) {
+    vec3 d = normalize(dir);
+    float yaw = ubo.skyTop_giStrength.x;
+    float cy = cos(yaw), sy = sin(yaw);
+    vec3 rd = vec3(d.x * cy - d.z * sy, d.y, d.x * sy + d.z * cy);
+    float u = atan(rd.x, -rd.z) * (0.5 * INV_PI) + 0.5;
+    float v = acos(clamp(rd.y, -1.0, 1.0)) * INV_PI;
+    vec3 hdr = textureLod(uHdriMap, vec2(u, v), 0.0).rgb;
+    return max(hdr, vec3(0.0)) * ubo.postParams.z;
+}
+
+// ---------------- Orthonormal Basis & BRDF ----------------
+void buildBasis(vec3 n, out vec3 t, out vec3 b) {
+    vec3 up = abs(n.y) < 0.999 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    t = normalize(cross(up, n));
+    b = cross(n, t);
+}
+
+vec3 fresnelSchlick(float cosTheta, vec3 F0) {
+    return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+float distributionGGX(vec3 N, vec3 H, float rough) {
+    float a = max(rough * rough, 0.002);
+    float a2 = a * a;
+    float NdotH = max(dot(N, H), 0.0);
+    float d = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * d * d, 1e-6);
+}
+
+float geometrySchlickGGX(float NdotV, float rough) {
+    float r = rough + 1.0;
+    float k = (r * r) * 0.125;
+    return NdotV / max(NdotV * (1.0 - k) + k, 1e-6);
+}
+
+float geometrySmith(vec3 N, vec3 V, vec3 L, float rough) {
+    return geometrySchlickGGX(max(dot(N, V), 0.0), rough) * geometrySchlickGGX(max(dot(N, L), 0.0), rough);
+}
+
+mat3 eulerToMat3(vec3 r) {
+    float cx = cos(r.x), sx = sin(r.x);
+    float cy = cos(r.y), sy = sin(r.y);
+    float cz = cos(r.z), sz = sin(r.z);
+    mat3 rx = mat3(1, 0, 0, 0, cx, -sx, 0, sx, cx);
+    mat3 ry = mat3(cy, 0, sy, 0, 1, 0, -sy, 0, cy);
+    mat3 rz = mat3(cz, -sz, 0, sz, cz, 0, 0, 0, 1);
+    return ry * rx * rz;
+}
+
+// ---------------- Analytical Primitives & BVH ----------------
+float intersectAabbFast(vec3 ro, vec3 invRd, vec3 bMin, vec3 bMax, float maxT) {
+    vec3 t0 = (bMin - ro) * invRd;
+    vec3 t1 = (bMax - ro) * invRd;
+    vec3 tmin = min(t0, t1);
+    vec3 tmax = max(t0, t1);
+    float tNear = max(max(tmin.x, tmin.y), tmin.z);
+    float tFar  = min(min(tmax.x, tmax.y), tmax.z);
+    if (tFar < max(tNear, 0.0005) || tNear > maxT) return 1e30;
+    return max(tNear, 0.0);
+}
+
+bool intersectAABB(vec3 ro, vec3 invRd, vec3 bMin, vec3 bMax, float tMax, out float tHit, out vec3 nHit) {
+    vec3 t0 = (bMin - ro) * invRd;
+    vec3 t1 = (bMax - ro) * invRd;
+    vec3 tminV = min(t0, t1);
+    vec3 tmaxV = max(t0, t1);
+    float tNear = max(max(tminV.x, tminV.y), tminV.z);
+    float tFar  = min(min(tmaxV.x, tmaxV.y), tmaxV.z);
+    if (tFar < max(tNear, 0.0005) || tNear > tMax) return false;
+    tHit = (tNear > 0.0005) ? tNear : tFar;
+    if (tHit > tMax) return false;
+    vec3 s = step(tminV.yzx, tminV.xyz) * step(tminV.zxy, tminV.xyz);
+    nHit = -sign(invRd) * s;
+    return true;
+}
+
+bool intersectSphere(vec3 ro, vec3 rd, vec3 center, float rad, float tMax, out float tHit, out vec3 nHit) {
+    vec3 oc = ro - center;
+    float b = dot(oc, rd);
+    float c = dot(oc, oc) - rad * rad;
+    float h = b * b - c;
+    if (h < 0.0) return false;
+    h = sqrt(h);
+    float t = -b - h;
+    if (t < 0.0005) t = -b + h;
+    if (t < 0.0005 || t > tMax) return false;
+    tHit = t;
+    nHit = normalize((ro + rd * t) - center);
+    return true;
+}
+
+bool intersectCylinderY(vec3 ro, vec3 rd, vec3 center, float rad, float halfH, float tMax, out float tHit, out vec3 nHit) {
+    vec3 oc = ro - center;
+    float a = rd.x * rd.x + rd.z * rd.z;
+    float b = oc.x * rd.x + oc.z * rd.z;
+    float c = oc.x * oc.x + oc.z * oc.z - rad * rad;
+    float bestT = tMax;
+    vec3 bestN = vec3(0.0, 1.0, 0.0);
+    bool hit = false;
+    if (a > 1e-6) {
+        float disc = b * b - a * c;
+        if (disc >= 0.0) {
+            float s = sqrt(disc);
+            float t = (-b - s) / a;
+            if (t > 0.0005 && t < bestT) {
+                float y = oc.y + rd.y * t;
+                if (abs(y) <= halfH) {
+                    bestT = t;
+                    vec3 p = oc + rd * t;
+                    bestN = normalize(vec3(p.x, 0.0, p.z));
+                    hit = true;
+                }
+            }
+        }
+    }
+    if (abs(rd.y) > 1e-6) {
+        for (int sgn = -1; sgn <= 1; sgn += 2) {
+            float capY = float(sgn) * halfH;
+            float t = (capY - oc.y) / rd.y;
+            if (t > 0.0005 && t < bestT) {
+                vec2 xz = oc.xz + rd.xz * t;
+                if (dot(xz, xz) <= rad * rad) {
+                    bestT = t;
+                    bestN = vec3(0.0, float(sgn), 0.0);
+                    hit = true;
+                }
+            }
+        }
+    }
+    if (!hit) return false;
+    tHit = bestT;
+    nHit = bestN;
+    return true;
+}
+
+#ifdef AETHER_USE_HW_RT
+HitInfo traceSceneEx(vec3 ro, vec3 rd, float maxT, bool skipGlass) {
+    HitInfo best;
+    best.t = maxT;
+    best.normal = vec3(0.0, 1.0, 0.0);
+    best.matId = -1;
+    best.objId = -1;
+
+    uint cullMask = skipGlass ? 0x01u : 0xFFu;
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, cullMask, ro, 0.0008, rd, maxT);
+    while (rayQueryProceedEXT(rq)) {}
+
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        best.t = rayQueryGetIntersectionTEXT(rq, true);
+        int objIdx = int(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true));
+        int primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        float b0 = 1.0 - bary.x - bary.y;
+
+        GpuObject o = objects[objIdx];
+        best.objId = objIdx;
+        best.matId = int(o.rot_matId.w + 0.5);
+        int pType = int(o.pos_type.w + 0.5);
+        int triBase = (pType == 0) ? 0 : ((pType == 1) ? 12 : 972);
+        int baseIdx = (triBase + primIdx) * 3;
+        vec3 n0 = rtTriNormals[baseIdx + 0].xyz;
+        vec3 n1 = rtTriNormals[baseIdx + 1].xyz;
+        vec3 n2 = rtTriNormals[baseIdx + 2].xyz;
+        vec3 localN = normalize(n0 * b0 + n1 * bary.x + n2 * bary.y);
+
+        mat4x3 w2o = rayQueryGetIntersectionWorldToObjectEXT(rq, true);
+        vec3 worldN = vec3(
+            w2o[0][0] * localN.x + w2o[0][1] * localN.y + w2o[0][2] * localN.z,
+            w2o[1][0] * localN.x + w2o[1][1] * localN.y + w2o[1][2] * localN.z,
+            w2o[2][0] * localN.x + w2o[2][1] * localN.y + w2o[2][2] * localN.z
+        );
+        best.normal = normalize(worldN);
+    }
+
+    if (ubo.extraParams.w > 0.5 && abs(rd.y) > 1e-6) {
+        float tg = -ro.y / rd.y;
+        if (tg > 0.001 && tg < best.t) {
+            best.t = tg;
+            best.normal = vec3(0.0, rd.y < 0.0 ? 1.0 : -1.0, 0.0);
+            best.matId = -2;
+            best.objId = -2;
+        }
+    }
+    return best;
+}
+
+bool traceShadow(vec3 ro, vec3 rd, float maxT) {
+    if (ubo.extraParams.w > 0.5 && rd.y < -1e-5 && ro.y > 0.002) {
+        float tg = -ro.y / rd.y;
+        if (tg > 0.001 && tg < maxT) return true;
+    }
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, topLevelAS,
+        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT,
+        0x01u, ro, 0.0012, rd, maxT);
+    while (rayQueryProceedEXT(rq)) {}
+    return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+#else
+HitInfo traceSceneEx(vec3 ro, vec3 rd, float maxT, bool skipGlass) {
+    HitInfo best;
+    best.t = maxT;
+    best.normal = vec3(0.0, 1.0, 0.0);
+    best.matId = -1;
+    best.objId = -1;
+
+    int count = int(ubo.renderParams.z);
+    if (count > 0) {
+        vec3 safeRd = vec3(
+            abs(rd.x) < 1e-6 ? 1e-6 : rd.x,
+            abs(rd.y) < 1e-6 ? 1e-6 : rd.y,
+            abs(rd.z) < 1e-6 ? 1e-6 : rd.z
+        );
+        vec3 invRd = 1.0 / safeRd;
+
+        int stack[32];
+        int sp = 0;
+        if (intersectAabbFast(ro, invRd, bvhNodes[0].aabbMin_leftFirst.xyz, bvhNodes[0].aabbMax_primCount.xyz, best.t) < 1e29) {
+            stack[sp++] = 0;
+        }
+        while (sp > 0) {
+            int nodeIdx = stack[--sp];
+            GpuBvhNode node = bvhNodes[nodeIdx];
+            int primCount = int(node.aabbMax_primCount.w + 0.5);
+            if (primCount > 0) {
+                int firstPrim = int(node.aabbMin_leftFirst.w + 0.5);
+                for (int k = 0; k < primCount; ++k) {
+                    int i = firstPrim + k;
+                    GpuObject o = objects[i];
+                    int mid = int(o.rot_matId.w + 0.5);
+                    if (skipGlass && materials[mid].pbr_params.z > 0.5) continue;
+
+                    int pType = int(o.pos_type.w + 0.5);
+                    vec3 pos = o.pos_type.xyz;
+                    vec3 sz = o.size_param.xyz;
+                    float tHit; vec3 nHit; bool ok = false;
+                    if (pType == 0) {
+                        vec3 rot = o.rot_matId.xyz;
+                        if (dot(rot, rot) < 1e-6) {
+                            ok = intersectAABB(ro, invRd, pos - sz, pos + sz, best.t, tHit, nHit);
+                        } else {
+                            mat3 m = eulerToMat3(rot);
+                            mat3 invM = transpose(m);
+                            vec3 lro = invM * (ro - pos);
+                            vec3 lrd = invM * rd;
+                            vec3 lSafe = vec3(abs(lrd.x) < 1e-6 ? 1e-6 : lrd.x,
+                                              abs(lrd.y) < 1e-6 ? 1e-6 : lrd.y,
+                                              abs(lrd.z) < 1e-6 ? 1e-6 : lrd.z);
+                            ok = intersectAABB(lro, 1.0 / lSafe, -sz, sz, best.t, tHit, nHit);
+                            if (ok) nHit = normalize(m * nHit);
+                        }
+                    } else if (pType == 1) {
+                        ok = intersectSphere(ro, rd, pos, sz.x, best.t, tHit, nHit);
+                    } else if (pType == 2) {
+                        ok = intersectCylinderY(ro, rd, pos, sz.x, sz.y, best.t, tHit, nHit);
+                    }
+                    if (ok && tHit < best.t) {
+                        best.t = tHit;
+                        best.normal = nHit;
+                        best.matId = mid;
+                        best.objId = i;
+                    }
+                }
+            } else {
+                int leftIdx = nodeIdx + 1;
+                int rightIdx = int(node.aabbMin_leftFirst.w + 0.5);
+                float tL = intersectAabbFast(ro, invRd, bvhNodes[leftIdx].aabbMin_leftFirst.xyz, bvhNodes[leftIdx].aabbMax_primCount.xyz, best.t);
+                float tR = intersectAabbFast(ro, invRd, bvhNodes[rightIdx].aabbMin_leftFirst.xyz, bvhNodes[rightIdx].aabbMax_primCount.xyz, best.t);
+                if (tL < 1e29 && tR < 1e29) {
+                    if (tL < tR) { if (sp < 30) { stack[sp++] = rightIdx; stack[sp++] = leftIdx; } }
+                    else         { if (sp < 30) { stack[sp++] = leftIdx;  stack[sp++] = rightIdx; } }
+                } else if (tL < 1e29) { if (sp < 31) stack[sp++] = leftIdx; }
+                  else if (tR < 1e29) { if (sp < 31) stack[sp++] = rightIdx; }
+            }
+        }
+    }
+    if (ubo.extraParams.w > 0.5 && abs(rd.y) > 1e-6) {
+        float tg = -ro.y / rd.y;
+        if (tg > 0.001 && tg < best.t) {
+            best.t = tg;
+            best.normal = vec3(0.0, rd.y < 0.0 ? 1.0 : -1.0, 0.0);
+            best.matId = -2;
+            best.objId = -2;
+        }
+    }
+    return best;
+}
+
+bool traceShadow(vec3 ro, vec3 rd, float maxT) {
+    if (ubo.extraParams.w > 0.5 && rd.y < -1e-5 && ro.y > 0.002) {
+        float tg = -ro.y / rd.y;
+        if (tg > 0.001 && tg < maxT) return true;
+    }
+    int count = int(ubo.renderParams.z);
+    if (count <= 0) return false;
+    vec3 safeRd = vec3(
+        abs(rd.x) < 1e-6 ? 1e-6 : rd.x,
+        abs(rd.y) < 1e-6 ? 1e-6 : rd.y,
+        abs(rd.z) < 1e-6 ? 1e-6 : rd.z
+    );
+    vec3 invRd = 1.0 / safeRd;
+    int stack[32];
+    int sp = 0;
+    if (intersectAabbFast(ro, invRd, bvhNodes[0].aabbMin_leftFirst.xyz, bvhNodes[0].aabbMax_primCount.xyz, maxT) < 1e29) {
+        stack[sp++] = 0;
+    }
+    while (sp > 0) {
+        int nodeIdx = stack[--sp];
+        GpuBvhNode node = bvhNodes[nodeIdx];
+        int primCount = int(node.aabbMax_primCount.w + 0.5);
+        if (primCount > 0) {
+            int firstPrim = int(node.aabbMin_leftFirst.w + 0.5);
+            for (int k = 0; k < primCount; ++k) {
+                GpuObject o = objects[firstPrim + k];
+                int mid = int(o.rot_matId.w + 0.5);
+                if (materials[mid].pbr_params.z > 0.5) continue;
+                int pType = int(o.pos_type.w + 0.5);
+                vec3 pos = o.pos_type.xyz;
+                vec3 sz = o.size_param.xyz;
+                float tHit; vec3 nHit; bool ok = false;
+                if (pType == 0) {
+                    vec3 rot = o.rot_matId.xyz;
+                    if (dot(rot, rot) < 1e-6) {
+                        ok = intersectAABB(ro, invRd, pos - sz, pos + sz, maxT, tHit, nHit);
+                    } else {
+                        mat3 m = eulerToMat3(rot);
+                        mat3 invM = transpose(m);
+                        vec3 lro = invM * (ro - pos);
+                        vec3 lrd = invM * rd;
+                        vec3 lSafe = vec3(abs(lrd.x) < 1e-6 ? 1e-6 : lrd.x,
+                                          abs(lrd.y) < 1e-6 ? 1e-6 : lrd.y,
+                                          abs(lrd.z) < 1e-6 ? 1e-6 : lrd.z);
+                        ok = intersectAABB(lro, 1.0 / lSafe, -sz, sz, maxT, tHit, nHit);
+                    }
+                } else if (pType == 1) {
+                    ok = intersectSphere(ro, rd, pos, sz.x, maxT, tHit, nHit);
+                } else if (pType == 2) {
+                    ok = intersectCylinderY(ro, rd, pos, sz.x, sz.y, maxT, tHit, nHit);
+                }
+                if (ok) return true;
+            }
+        } else {
+            int leftIdx = nodeIdx + 1;
+            int rightIdx = int(node.aabbMin_leftFirst.w + 0.5);
+            if (intersectAabbFast(ro, invRd, bvhNodes[leftIdx].aabbMin_leftFirst.xyz, bvhNodes[leftIdx].aabbMax_primCount.xyz, maxT) < 1e29 && sp < 31) stack[sp++] = leftIdx;
+            if (intersectAabbFast(ro, invRd, bvhNodes[rightIdx].aabbMin_leftFirst.xyz, bvhNodes[rightIdx].aabbMax_primCount.xyz, maxT) < 1e29 && sp < 31) stack[sp++] = rightIdx;
+        }
+    }
+    return false;
+}
+#endif
+
+HitInfo traceScene(vec3 ro, vec3 rd, float maxT) {
+    return traceSceneEx(ro, rd, maxT, false);
+}
+
+// =========================================================================
+// Clean Unreal Engine 5-Style Prototype PBR Pack (detailId 20..25)
+//   - Calm, smooth matte architectural base colors (zero busy clutter!)
+//   - Razor-thin 1.0m metallic hairline grid lines (metallic=0.92, rough=0.16)
+//     that softly catch crisp sun specular & HDR sky glints!
+//   - Whisper-subtle 0.5m secondary grid + gentle chamfered seam normal
+//   - Analytic pixel-footprint AA: zero moire from 1 cm to the horizon
+// =========================================================================
+void evalPrototypePbr(int variant, vec3 p, inout vec3 n, float dist,
+                      out vec3 albedo, out float rough, out float metallic) {
+    vec3 geomN = normalize(n);
+    vec2 uv;
+    vec3 T, B;
+    if (abs(geomN.y) > 0.6) {
+        uv = p.xz;
+        T = vec3(1.0, 0.0, 0.0);
+        B = vec3(0.0, 0.0, geomN.y > 0.0 ? 1.0 : -1.0);
+    } else if (abs(geomN.x) > 0.6) {
+        uv = p.zy;
+        T = vec3(0.0, 0.0, geomN.x > 0.0 ? -1.0 : 1.0);
+        B = vec3(0.0, 1.0, 0.0);
+    } else {
+        uv = p.xy;
+        T = vec3(geomN.z > 0.0 ? 1.0 : -1.0, 0.0, 0.0);
+        B = vec3(0.0, 1.0, 0.0);
+    }
+
+    // Exact linear-space UE5-inspired solid palettes
+    vec3 baseCol, lineMaj, lineMin;
+    float baseRough = 0.78;
+    if (variant == 1) {
+        // proto_dark (21) — UE5 Mid/Dark Architectural Grey (walls, ramps, cylinders)
+        baseCol = vec3(0.115, 0.118, 0.124);
+        lineMaj = vec3(0.46,  0.49,  0.54);
+        lineMin = vec3(0.175, 0.180, 0.190);
+        baseRough = 0.82;
+    } else if (variant == 2) {
+        // proto_blue (22) — Signature UE5 Interactive Prototype Blue
+        baseCol = vec3(0.012, 0.155, 0.72);
+        lineMaj = vec3(0.36,  0.64,  1.00);
+        lineMin = vec3(0.030, 0.23,  0.80);
+        baseRough = 0.74;
+    } else if (variant == 3) {
+        // proto_orange (23) — Clean Safety Orange
+        baseCol = vec3(0.70,  0.145, 0.020);
+        lineMaj = vec3(0.95,  0.64,  0.40);
+        lineMin = vec3(0.56,  0.115, 0.016);
+        baseRough = 0.76;
+    } else if (variant == 4) {
+        // proto_green (24) — Calm Level-Design Emerald Green
+        baseCol = vec3(0.032, 0.34,  0.125);
+        lineMaj = vec3(0.42,  0.82,  0.54);
+        lineMin = vec3(0.022, 0.26,  0.095);
+        baseRough = 0.76;
+    } else if (variant == 5) {
+        // proto_yellow (25) — Clean Prototype Amber/Yellow
+        baseCol = vec3(0.78,  0.48,  0.022);
+        lineMaj = vec3(1.00,  0.84,  0.34);
+        lineMin = vec3(0.62,  0.36,  0.018);
+        baseRough = 0.74;
+    } else {
+        // proto_light (20, default) — Classic UE5 Clean Light Grey Floor
+        baseCol = vec3(0.55,  0.55,  0.54);
+        lineMaj = vec3(0.30,  0.32,  0.36);
+        lineMin = vec3(0.44,  0.44,  0.45);
+        baseRough = 0.80;
+    }
+
+    // Analytic world-space pixel footprint for silky-smooth zero-moire AA
+    float pxWorld = clamp(dist * ubo.camPos_fov.w / max(ubo.renderParams.y * 0.5, 1.0), 0.0008, 0.28);
+    float aa = pxWorld * 1.10;
+
+    // Tiny calm micro-variation so large matte surfaces still feel softly physical
+    float micro = (valueNoise2(uv * 3.5) * 0.6 + valueNoise2(uv * 16.0) * 0.4) - 0.5;
+    float microFade = 1.0 - smoothstep(10.0, 50.0, dist);
+
+    // 1.0m major hairline metallic grid inlay
+    vec2 f1 = fract(uv);
+    float d1 = min(min(f1.x, 1.0 - f1.x), min(f1.y, 1.0 - f1.y));
+    float majFade = 1.0 - smoothstep(0.14, 0.34, pxWorld);
+    float lineWidth1 = max(0.0085, pxWorld * 0.70);
+    float majorLine = (1.0 - smoothstep(lineWidth1 * 0.55, lineWidth1 + aa, d1)) * majFade;
+
+    // 0.5m whisper-subtle secondary hairline
+    vec2 f2 = abs(f1 - 0.5);
+    float d2 = min(f2.x, f2.y);
+    float minFade = 1.0 - smoothstep(0.032, 0.095, pxWorld);
+    float minorLine = (1.0 - smoothstep(0.0032, 0.0068 + aa, d2)) * (1.0 - majorLine) * minFade;
+
+    // Clean matte color + delicate metallic inlay contrast
+    vec3 alb = baseCol * (1.0 + micro * 0.035 * microFade);
+    alb = mix(alb, lineMin, minorLine * 0.52);
+    alb = mix(alb, lineMaj, majorLine * 0.90);
+
+    // Signature PBR contrast: calm smooth MATTE base vs glossy METALLIC hairline grid!
+    float rgh = baseRough + micro * 0.05 * microFade;
+    rgh = mix(rgh, 0.44, minorLine);
+    rgh = mix(rgh, 0.14, majorLine);
+    float met = clamp(max(majorLine * 0.94, minorLine * 0.32), 0.0, 1.0);
+
+    albedo = alb;
+    rough = clamp(rgh, 0.10, 0.94);
+    metallic = met;
+
+    // Subtle chamfered micro-groove normal right at the 1.0m inlay line (catches grazing sun!)
+    if (dist < 32.0) {
+        float nFade = 1.0 - smoothstep(10.0, 32.0, dist);
+        float du = min(f1.x, 1.0 - f1.x);
+        float dv = min(f1.y, 1.0 - f1.y);
+        vec2 eSign = vec2(f1.x < 0.5 ? 1.0 : -1.0, f1.y < 0.5 ? 1.0 : -1.0);
+        float slopeAmt = (smoothstep(0.003, 0.009, min(du, dv)) - smoothstep(0.009, 0.017, min(du, dv))) * 0.28 * nFade;
+        vec2 bevel = (du < dv) ? vec2(-eSign.x * slopeAmt, 0.0) : vec2(0.0, -eSign.y * slopeAmt);
+        n = normalize(geomN + T * bevel.x + B * bevel.y);
+    }
+}
+
+// ---------------- Material Detail Evaluator ----------------
+void evaluateMaterialDetailEx(int detailId, vec3 p, inout vec3 n, float dist,
+                              inout vec3 albedo, inout float rough, inout float metallic) {
+    // UE5-Style Prototype PBR Pack (20..25)
+    if (detailId >= 20 && detailId <= 25) {
+        evalPrototypePbr(detailId - 20, p, n, dist, albedo, rough, metallic);
+        return;
+    }
+
+    // Poly Haven PBR Texture2DArrays (10..15: fabric, wood, brick, metal, leather, mosaic)
+    if (detailId >= 10 && detailId <= 15) {
+        int layer = detailId - 10;
+        vec3 geomN = normalize(n);
+        vec2 uv; vec3 T, B;
+        if (abs(geomN.y) > 0.6)      { uv = p.xz; T = vec3(1, 0, 0); B = vec3(0, 0, geomN.y > 0.0 ? 1.0 : -1.0); }
+        else if (abs(geomN.x) > 0.6) { uv = p.zy; T = vec3(0, 0, geomN.x > 0.0 ? -1.0 : 1.0); B = vec3(0, 1, 0); }
+        else                         { uv = p.xy; T = vec3(geomN.z > 0.0 ? 1.0 : -1.0, 0, 0); B = vec3(0, 1, 0); }
+        uv *= (layer == 5) ? 1.25 : 0.95;
+
+        float mipLod = clamp(log2(max(dist * 0.14, 1.0)), 0.0, 5.5);
+        float normalFade = clamp(1.0 - max(dist - 8.0, 0.0) * 0.025, 0.45, 1.0);
+
+        vec3 texAlb  = textureLod(uPbrAlbedo, vec3(uv, float(layer)), mipLod).rgb;
+        vec4 texArmh = textureLod(uPbrRough,  vec3(uv, float(layer)), mipLod);
+        vec3 linAlb = pow(max(texAlb, vec3(0.002)), vec3(2.2));
+        float cavity = clamp(texArmh.r * (0.78 + 0.26 * texArmh.a), 0.22, 1.05);
+        albedo = linAlb * cavity;
+
+        if (layer == 0)      { rough = clamp(texArmh.g * 0.92 + 0.06, 0.35, 0.94); metallic = 0.0; }
+        else if (layer == 1) { rough = clamp(texArmh.g * 0.85, 0.22, 0.88); metallic = 0.0; }
+        else if (layer == 2) { rough = clamp(texArmh.g * 0.95, 0.45, 0.96); metallic = 0.0; }
+        else if (layer == 3) { rough = clamp(texArmh.g * 0.78, 0.12, 0.75); metallic = clamp(texArmh.b * 1.35 + 0.35, 0.25, 0.96); }
+        else if (layer == 4) { rough = clamp(texArmh.g * 0.82, 0.18, 0.78); metallic = 0.0; }
+        else {
+            vec2 tc = fract(uv * 3.0);
+            float gl = smoothstep(0.03, 0.075, min(tc.x, 1.0 - tc.x)) * smoothstep(0.03, 0.075, min(tc.y, 1.0 - tc.y));
+            albedo = mix(vec3(0.92, 0.94, 0.95), mix(vec3(0.76, 0.90, 0.94), linAlb * 1.35, 0.35), gl);
+            rough = mix(0.78, 0.14, gl);
+            metallic = 0.0;
+        }
+        vec3 mapN = textureLod(uPbrNormal, vec3(uv, float(layer)), mipLod).xyz * 2.0 - 1.0;
+        mapN.xy *= ((layer == 2 || layer == 5) ? 1.85 : 1.55) * normalFade;
+        n = normalize(T * mapN.x + B * mapN.y + geomN * max(mapN.z, 0.18));
+        return;
+    }
+
+    vec2 uv = abs(n.y) > 0.6 ? p.xz : (abs(n.x) > 0.6 ? p.zy : p.xy);
+    if (detailId == 1) {
+        float micro = fbm2(uv * 2.4) - 0.5;
+        vec2 panel = abs(fract(uv * 0.25 + 0.5) - 0.5);
+        albedo *= mix(0.93, 1.0, smoothstep(0.004, 0.011, min(panel.x, panel.y))) * (1.0 + micro * 0.04);
+        rough = clamp(rough + micro * 0.05, 0.58, 0.95);
+    } else if (detailId == 2) {
+        float n1 = fbm2(uv * 0.8);
+        vec2 slab = abs(fract(uv * 0.333 + 0.5) - 0.5);
+        albedo *= mix(0.82, 1.0, smoothstep(0.004, 0.010, min(slab.x, slab.y))) * (0.93 + n1 * 0.11);
+        rough = clamp(rough + (n1 - 0.5) * 0.14, 0.38, 0.85);
+    } else if (detailId == 3) {
+        float grain = sin(uv.x * 55.0 + fbm2(vec2(uv.x * 6.0, uv.y * 1.2)) * 8.0) * 0.5 + 0.5;
+        albedo *= (0.88 + grain * 0.16);
+        rough = clamp(rough + (1.0 - grain) * 0.10, 0.36, 0.68);
+    } else if (detailId == 4) {
+        float brush = valueNoise2(vec2(uv.x * 28.0, uv.y * 2.5));
+        albedo *= (0.92 + brush * 0.12);
+        rough = clamp(rough + (brush - 0.5) * 0.08, 0.12, 0.32);
+    } else if (detailId == 5) {
+        float vein = 1.0 - smoothstep(0.0, 0.14, abs(sin((uv.x + uv.y * 0.65) * 2.2 + fbm2(uv * 1.15) * 5.2)));
+        albedo = mix(albedo, albedo * vec3(0.72, 0.74, 0.78), vein * 0.60);
+        rough = clamp(rough + vein * 0.04, 0.08, 0.24);
+    } else if (detailId == 6) {
+        float n1 = fbm2(uv * 2.4);
+        albedo *= (0.86 + n1 * 0.24);
+        rough = clamp(rough + (n1 - 0.5) * 0.12, 0.40, 0.80);
+    } else if (detailId == 8) {
+        float brush = valueNoise2(vec2(uv.x * 32.0, uv.y * 4.0));
+        albedo *= (0.94 + brush * 0.10);
+        rough = clamp(rough + (brush - 0.5) * 0.06, 0.08, 0.25);
+    }
+}
+
+void evalInfiniteGround(vec3 p, inout vec3 n, float dist, out vec3 albedo, out float rough, out float metallic) {
+    int variant = clamp(int(ubo.worldParams.y + 0.5) - 20, 0, 5);
+    evalPrototypePbr(variant, p, n, dist, albedo, rough, metallic);
+}
+
+vec3 evalHitAlbedoFast(HitInfo h) {
+    if (h.matId == -2) {
+        vec3 n = h.normal; vec3 a; float r, m;
+        evalInfiniteGround(vec3(0.0), n, 10.0, a, r, m);
+        return a;
+    }
+    if (h.matId < 0) return vec3(0.5);
+    return materials[h.matId].albedo_metallic.rgb;
+}
+
+#endif

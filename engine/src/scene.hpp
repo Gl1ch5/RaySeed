@@ -1,0 +1,374 @@
+#pragma once
+#include "json_lite.hpp"
+#include "math_types.hpp"
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace aether {
+
+struct MaterialDef {
+    std::string name;
+    Vec3 albedo{0.76f, 0.76f, 0.75f};
+    float metallic = 0.0f;
+    float roughness = 0.78f;
+    float clearcoat = 0.0f;
+    float transmission = 0.0f;
+    Vec3 emissive{0.0f, 0.0f, 0.0f};
+    float emissiveIntensity = 0.0f;
+    std::string detail = "none";
+};
+
+struct ObjectDef {
+    std::string name;
+    std::string type = "box"; // box, sphere, cylinder
+    Vec3 position{0, 0, 0};
+    Vec3 size{1, 1, 1};
+    Vec3 rotation{0, 0, 0};
+    std::string material = "default";
+    bool solid = true;
+};
+
+struct LightDef {
+    std::string name;
+    std::string type = "point"; // point, spot
+    Vec3 position{0, 4, 0};
+    Vec3 color{1, 1, 1};
+    float intensity = 10.0f;
+    float radius = 18.0f;
+    Vec3 direction{0, -1, 0};
+    float innerAngleDeg = 20.0f;
+    float outerAngleDeg = 38.0f;
+};
+
+struct CameraDef {
+    Vec3 position{0.0f, 3.2f, 10.5f};
+    float yaw = 0.0f;
+    float pitch = -0.18f;
+    float roll = 0.0f;
+    float fovDeg = 70.0f;
+
+    void getBasis(Vec3& right, Vec3& up, Vec3& forward) const {
+        float cp = std::cos(pitch);
+        forward = normalize(Vec3(std::sin(yaw) * cp, std::sin(pitch), -std::cos(yaw) * cp));
+        Vec3 baseRight = normalize(cross(forward, Vec3(0, 1, 0)));
+        Vec3 baseUp = normalize(cross(baseRight, forward));
+        float cr = std::cos(roll), sr = std::sin(roll);
+        right = normalize(baseRight * cr + baseUp * sr);
+        up    = normalize(baseUp * cr - baseRight * sr);
+    }
+};
+
+struct EnvironmentDef {
+    std::string hdriPath = "engine/assets/sky/kloofendal_48d_partly_cloudy_puresky_2k.hdr";
+    float hdriExposure = 1.25f;
+    float hdriYaw = 0.65f;
+    Vec3 sunDir{0.52f, 0.56f, -0.64f};
+    float sunIntensity = 5.2f;
+    Vec3 sunColor{1.0f, 0.96f, 0.89f};
+    float giStrength = 1.15f;
+    float reflStrength = 1.0f;
+    float sunSpecScale = 1.0f;
+    float exposure = 0.95f;
+    float bloomStrength = 0.07f;
+    float hazeDensity = 0.0f;
+    int debugMode = 0;
+    bool infiniteGround = false;
+    std::string groundMaterial = "proto_light";
+};
+
+inline Vec3 jsonToVec3(const Json& j, Vec3 def) {
+    if (!j.isArray() || j.aval.size() < 3) return def;
+    return {j.at(0).asFloat(def.x), j.at(1).asFloat(def.y), j.at(2).asFloat(def.z)};
+}
+
+inline Json vec3ToJson(const Vec3& v) {
+    Json a = Json::array();
+    a.push(v.x); a.push(v.y); a.push(v.z);
+    return a;
+}
+
+class Scene {
+public:
+    std::string title = "RaySeed Starter Scene";
+    CameraDef camera;
+    EnvironmentDef env;
+    std::vector<MaterialDef> materials;
+    std::vector<ObjectDef> objects;
+    std::vector<LightDef> lights;
+    bool dirty = true;
+    bool lightsDirty = false;
+    bool hdriDirty = true;
+    bool resetHistory = true;
+    mutable std::mutex mtx;
+
+    static int primTypeToInt(const std::string& s) {
+        if (s == "sphere") return 1;
+        if (s == "cylinder") return 2;
+        return 0;
+    }
+
+    static int detailToInt(const std::string& s) {
+        if (s == "white_plaster") return 1;
+        if (s == "concrete")      return 2;
+        if (s == "wood_oak")      return 3;
+        if (s == "brushed_metal") return 4;
+        if (s == "marble_white")  return 5;
+        if (s == "dark_stone")    return 6;
+        if (s == "glass")         return 7;
+        if (s == "gold_brushed")  return 8;
+        if (s == "pbr_fabric")    return 10;
+        if (s == "pbr_wood")      return 11;
+        if (s == "pbr_brick")     return 12;
+        if (s == "pbr_metal")     return 13;
+        if (s == "pbr_leather")   return 14;
+        if (s == "pbr_mosaic")    return 15;
+        // Clean UE5-Style Prototype PBR Pack (20..25)
+        if (s == "proto_light")   return 20;
+        if (s == "proto_dark")    return 21;
+        if (s == "proto_blue")    return 22;
+        if (s == "proto_orange")  return 23;
+        if (s == "proto_green")   return 24;
+        if (s == "proto_yellow" || s == "proto_amber") return 25;
+        return 0;
+    }
+
+    static int lightTypeToInt(const std::string& s) { return (s == "spot") ? 1 : 0; }
+
+    bool loadFromJson(const Json& root) {
+        std::lock_guard<std::mutex> lock(mtx);
+        title = root["title"].asStr("RaySeed Scene");
+
+        if (root.has("camera")) {
+            const auto& c = root["camera"];
+            camera.position = jsonToVec3(c["position"], camera.position);
+            camera.yaw = c["yaw"].asFloat(camera.yaw);
+            camera.pitch = c["pitch"].asFloat(camera.pitch);
+            camera.roll = c["roll"].asFloat(0.0f);
+            camera.fovDeg = c["fov"].asFloat(70.0f);
+        }
+        if (root.has("environment")) {
+            const auto& e = root["environment"];
+            std::string newHdri = e["hdri"].asStr(env.hdriPath);
+            if (newHdri != env.hdriPath) { env.hdriPath = newHdri; hdriDirty = true; }
+            env.hdriExposure = e["hdriExposure"].asFloat(env.hdriExposure);
+            env.hdriYaw = e["hdriYaw"].asFloat(env.hdriYaw);
+            env.sunDir = normalize(jsonToVec3(e["sunDir"], env.sunDir));
+            env.sunIntensity = e["sunIntensity"].asFloat(env.sunIntensity);
+            env.sunColor = jsonToVec3(e["sunColor"], env.sunColor);
+            env.giStrength = e["giStrength"].asFloat(env.giStrength);
+            env.reflStrength = e["reflStrength"].asFloat(env.reflStrength);
+            env.sunSpecScale = e["sunSpecScale"].asFloat(env.sunSpecScale);
+            env.exposure = e["exposure"].asFloat(env.exposure);
+            env.bloomStrength = e["bloomStrength"].asFloat(env.bloomStrength);
+            env.hazeDensity = e["hazeDensity"].asFloat(env.hazeDensity);
+            env.debugMode = e["debugMode"].asInt(env.debugMode);
+            env.infiniteGround = e["infiniteGround"].asBool(false);
+            env.groundMaterial = e["groundMaterial"].asStr("proto_light");
+        }
+
+        materials.clear();
+        MaterialDef defMat; defMat.name = "default"; defMat.detail = "proto_light";
+        materials.push_back(defMat);
+        if (root["materials"].isArray()) {
+            for (const auto& jm : root["materials"].aval) {
+                MaterialDef m;
+                m.name = jm["name"].asStr("mat");
+                m.albedo = jsonToVec3(jm["albedo"], m.albedo);
+                m.metallic = jm["metallic"].asFloat(0.0f);
+                m.roughness = jm["roughness"].asFloat(0.75f);
+                m.clearcoat = jm["clearcoat"].asFloat(0.0f);
+                m.transmission = jm["transmission"].asFloat(0.0f);
+                m.emissive = jsonToVec3(jm["emissive"], {0, 0, 0});
+                m.emissiveIntensity = jm["emissiveIntensity"].asFloat(0.0f);
+                m.detail = jm["detail"].asStr("none");
+                materials.push_back(m);
+            }
+        }
+
+        objects.clear();
+        if (root["objects"].isArray()) {
+            for (const auto& jo : root["objects"].aval) {
+                ObjectDef o;
+                o.name = jo["name"].asStr("obj");
+                o.type = jo["type"].asStr("box");
+                o.position = jsonToVec3(jo["position"], o.position);
+                o.size = jsonToVec3(jo["size"], o.size);
+                o.rotation = jsonToVec3(jo["rotation"], o.rotation);
+                o.material = jo["material"].asStr("default");
+                o.solid = jo["solid"].asBool(true);
+                objects.push_back(o);
+            }
+        }
+
+        lights.clear();
+        if (root["lights"].isArray()) {
+            for (const auto& jl : root["lights"].aval) {
+                LightDef l;
+                l.name = jl["name"].asStr("light");
+                l.type = jl["type"].asStr("point");
+                l.position = jsonToVec3(jl["position"], l.position);
+                l.color = jsonToVec3(jl["color"], l.color);
+                l.intensity = jl["intensity"].asFloat(10.0f);
+                l.radius = jl["radius"].asFloat(18.0f);
+                l.direction = normalize(jsonToVec3(jl["direction"], {0, -1, 0}));
+                l.innerAngleDeg = jl["innerAngle"].asFloat(20.0f);
+                l.outerAngleDeg = jl["outerAngle"].asFloat(38.0f);
+                lights.push_back(l);
+            }
+        }
+
+        dirty = true;
+        resetHistory = true;
+        return true;
+    }
+
+    bool loadFromFile(const std::string& path, std::string& errOut) {
+        std::ifstream f(path);
+        if (!f.is_open()) { errOut = "Cannot open scene file: " + path; return false; }
+        std::stringstream ss; ss << f.rdbuf();
+        try { return loadFromJson(Json::parse(ss.str())); }
+        catch (const std::exception& e) { errOut = e.what(); return false; }
+    }
+
+    static void computeObjectAabb(const GpuObject& o, Vec3& outMin, Vec3& outMax) {
+        int pType = int(o.pos_type.w + 0.5f);
+        Vec3 pos(o.pos_type.x, o.pos_type.y, o.pos_type.z);
+        Vec3 sz(o.size_param.x, o.size_param.y, o.size_param.z);
+        Vec3 halfExt = sz;
+        if (pType == 0) {
+            Vec3 rot(o.rot_matId.x, o.rot_matId.y, o.rot_matId.z);
+            if (rot.x * rot.x + rot.y * rot.y + rot.z * rot.z > 1e-6f) {
+                float cx = std::cos(rot.x), sx = std::sin(rot.x);
+                float cy = std::cos(rot.y), sy = std::sin(rot.y);
+                float cz = std::cos(rot.z), szr = std::sin(rot.z);
+                float r00 = cz * cy, r01 = cz * sy * sx - szr * cx, r02 = cz * sy * cx + szr * sx;
+                float r10 = szr * cy, r11 = szr * sy * sx + cz * cx, r12 = szr * sy * cx - cz * sx;
+                float r20 = -sy, r21 = cy * sx, r22 = cy * cx;
+                halfExt.x = std::abs(r00)*sz.x + std::abs(r01)*sz.y + std::abs(r02)*sz.z;
+                halfExt.y = std::abs(r10)*sz.x + std::abs(r11)*sz.y + std::abs(r12)*sz.z;
+                halfExt.z = std::abs(r20)*sz.x + std::abs(r21)*sz.y + std::abs(r22)*sz.z;
+            }
+        } else if (pType == 1) halfExt = Vec3(sz.x, sz.x, sz.x);
+        else if (pType == 2)   halfExt = Vec3(sz.x, sz.y, sz.x);
+        constexpr float eps = 0.002f;
+        outMin = {pos.x - halfExt.x - eps, pos.y - halfExt.y - eps, pos.z - halfExt.z - eps};
+        outMax = {pos.x + halfExt.x + eps, pos.y + halfExt.y + eps, pos.z + halfExt.z + eps};
+    }
+
+    static void buildLinearBvh(std::vector<GpuObject>& objs, std::vector<GpuBvhNode>& nodes) {
+        nodes.clear();
+        int n = int(objs.size());
+        if (n == 0) {
+            GpuBvhNode empty{};
+            empty.aabbMin_leftFirst = {0,0,0,0};
+            empty.aabbMax_primCount = {0,0,0,0};
+            nodes.push_back(empty);
+            return;
+        }
+        struct PrimInfo { Vec3 bMin, bMax, centroid; GpuObject obj; };
+        std::vector<PrimInfo> prims(n);
+        for (int i = 0; i < n; ++i) {
+            prims[i].obj = objs[i];
+            computeObjectAabb(objs[i], prims[i].bMin, prims[i].bMax);
+            prims[i].centroid = (prims[i].bMin + prims[i].bMax) * 0.5f;
+        }
+        nodes.reserve(n * 2);
+        auto build = [&](auto& self, int first, int count) -> int {
+            int idx = int(nodes.size());
+            nodes.emplace_back();
+            Vec3 bMin(1e30f, 1e30f, 1e30f), bMax(-1e30f, -1e30f, -1e30f);
+            Vec3 cMin(1e30f, 1e30f, 1e30f), cMax(-1e30f, -1e30f, -1e30f);
+            for (int i = first; i < first + count; ++i) {
+                bMin = {std::min(bMin.x, prims[i].bMin.x), std::min(bMin.y, prims[i].bMin.y), std::min(bMin.z, prims[i].bMin.z)};
+                bMax = {std::max(bMax.x, prims[i].bMax.x), std::max(bMax.y, prims[i].bMax.y), std::max(bMax.z, prims[i].bMax.z)};
+                cMin = {std::min(cMin.x, prims[i].centroid.x), std::min(cMin.y, prims[i].centroid.y), std::min(cMin.z, prims[i].centroid.z)};
+                cMax = {std::max(cMax.x, prims[i].centroid.x), std::max(cMax.y, prims[i].centroid.y), std::max(cMax.z, prims[i].centroid.z)};
+            }
+            if (count <= 4) {
+                nodes[idx].aabbMin_leftFirst = Vec4(bMin, float(first));
+                nodes[idx].aabbMax_primCount = Vec4(bMax, float(count));
+                return idx;
+            }
+            Vec3 ext = cMax - cMin;
+            int axis = (ext.y > ext.x && ext.y >= ext.z) ? 1 : (ext.z > ext.x ? 2 : 0);
+            int mid = first + count / 2;
+            std::nth_element(prims.begin() + first, prims.begin() + mid, prims.begin() + first + count,
+                [&](const PrimInfo& a, const PrimInfo& b) {
+                    if (axis == 0) return a.centroid.x < b.centroid.x;
+                    if (axis == 1) return a.centroid.y < b.centroid.y;
+                    return a.centroid.z < b.centroid.z;
+                });
+            self(self, first, mid - first);
+            int rightIdx = self(self, mid, first + count - mid);
+            nodes[idx].aabbMin_leftFirst = Vec4(bMin, float(rightIdx));
+            nodes[idx].aabbMax_primCount = Vec4(bMax, 0.0f);
+            return idx;
+        };
+        build(build, 0, n);
+        for (int i = 0; i < n; ++i) objs[i] = prims[i].obj;
+    }
+
+    void packGpuLights(std::vector<GpuLight>& outLights) const {
+        std::lock_guard<std::mutex> lock(mtx);
+        outLights.clear();
+        for (const auto& l : lights) {
+            GpuLight gl{};
+            gl.pos_radius = Vec4(l.position, l.radius);
+            gl.color_intensity = Vec4(l.color, l.intensity);
+            gl.dir_type = Vec4(normalize(l.direction), float(lightTypeToInt(l.type)));
+            gl.extra = {std::cos(l.innerAngleDeg * 0.01745329f), std::cos(l.outerAngleDeg * 0.01745329f), 0.0f, 0.0f};
+            outLights.push_back(gl);
+        }
+    }
+
+    void packGpuBuffers(std::vector<GpuObject>& outObjs,
+                        std::vector<GpuMaterial>& outMats,
+                        std::vector<GpuLight>& outLights,
+                        std::vector<GpuBvhNode>& outBvh,
+                        CameraDef& outCam,
+                        EnvironmentDef& outEnv) const {
+        std::lock_guard<std::mutex> lock(mtx);
+        outCam = camera;
+        outEnv = env;
+        outMats.clear();
+        outObjs.clear();
+        outLights.clear();
+
+        for (const auto& m : materials) {
+            GpuMaterial gm{};
+            gm.albedo_metallic = Vec4(m.albedo, m.metallic);
+            gm.emissive_strength = Vec4(m.emissive, m.emissiveIntensity);
+            gm.pbr_params = {m.roughness, m.clearcoat, m.transmission, float(detailToInt(m.detail))};
+            outMats.push_back(gm);
+        }
+        auto findMatIdx = [&](const std::string& name) -> int {
+            for (size_t i = 0; i < materials.size(); ++i)
+                if (materials[i].name == name) return int(i);
+            return 0;
+        };
+        for (const auto& o : objects) {
+            GpuObject go{};
+            go.pos_type = Vec4(o.position, float(primTypeToInt(o.type)));
+            go.size_param = Vec4(o.size, 0.0f);
+            go.rot_matId = Vec4(o.rotation, float(findMatIdx(o.material)));
+            go.anim_flags = {0.0f, 0.0f, 0.0f, o.solid ? 1.0f : 0.0f};
+            outObjs.push_back(go);
+        }
+        for (const auto& l : lights) {
+            GpuLight gl{};
+            gl.pos_radius = Vec4(l.position, l.radius);
+            gl.color_intensity = Vec4(l.color, l.intensity);
+            gl.dir_type = Vec4(normalize(l.direction), float(lightTypeToInt(l.type)));
+            gl.extra = {std::cos(l.innerAngleDeg * 0.01745329f), std::cos(l.outerAngleDeg * 0.01745329f), 0.0f, 0.0f};
+            outLights.push_back(gl);
+        }
+        buildLinearBvh(outObjs, outBvh);
+    }
+};
+
+} // namespace aether
