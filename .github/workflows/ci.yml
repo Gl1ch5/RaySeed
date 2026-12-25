@@ -151,20 +151,78 @@ jobs:
           EOF
 
   windows-build:
-    name: Windows x64 (Build.bat + Export.bat)
+    name: Windows x64 (NRD 4.18.1 + Build.bat + Export.bat + Release)
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Build Dev (Build.bat)
-        shell: cmd
-        run: |
-          set RAYSEED_NO_TELEMETRY=1
-          call Build.bat
-          if not exist engine\bin\RaySeed.exe exit /b 1
+      - name: Restore cached prebuilt NRD 4.18.1 (win64)
+        id: cache-nrd
+        uses: actions/cache@v4
+        with:
+          path: engine/external/nrd-prebuilt
+          key: nrd-win64-4.18.1-8f54396289-v1
 
-      - name: Export Shipping (Export.bat)
+      - name: Build & package NVIDIA NRD 4.18.1 (win64) on cache miss
+        if: steps.cache-nrd.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command dxc -ErrorAction SilentlyContinue)) {
+            $kitDxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            if ($kitDxc) {
+              $dxcDir = Split-Path -Parent $kitDxc.FullName
+              Write-Host "Using Windows SDK dxc: $($kitDxc.FullName)"
+              Add-Content -Path $env:GITHUB_PATH -Value $dxcDir
+              $env:PATH = "$dxcDir;$env:PATH"
+            } else {
+              Write-Host "Downloading DirectXShaderCompiler (dxc) for Windows..."
+              $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/microsoft/DirectXShaderCompiler/releases/latest"
+              $asset = $rel.assets | Where-Object { $_.name -match "dxc_.*\.zip$" } | Select-Object -First 1
+              Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "$env:TEMP\dxc.zip" -UseBasicParsing
+              Expand-Archive -Path "$env:TEMP\dxc.zip" -DestinationPath "$env:TEMP\dxc" -Force
+              $dxcExe = Get-ChildItem "$env:TEMP\dxc" -Recurse -Filter "dxc.exe" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+              $dxcDir = Split-Path -Parent $dxcExe.FullName
+              Add-Content -Path $env:GITHUB_PATH -Value $dxcDir
+              $env:PATH = "$dxcDir;$env:PATH"
+            }
+          }
+          dxc --version
+          & engine\tools\setup_nrd.ps1 -FromSource -PackageZip "engine\external\nrd-prebuilt\NRD-4.18.1-win64.zip"
+          if (-not (Test-Path "engine\external\nrd-prebuilt\NRD-4.18.1-win64.zip")) {
+            throw "Failed to create NRD-4.18.1-win64.zip"
+          }
+
+      - name: Unpack prebuilt NRD-4.18.1-win64.zip into engine/external/nrd
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (Test-Path "engine\external\nrd") { Remove-Item -Recurse -Force "engine\external\nrd" }
+          New-Item -ItemType Directory -Force -Path "engine\external\nrd" | Out-Null
+          Expand-Archive -Path "engine\external\nrd-prebuilt\NRD-4.18.1-win64.zip" -DestinationPath "engine\external\nrd" -Force
+          Copy-Item -Force "engine\external\nrd\_Bin\Release\NRD.dll" "engine\bin\NRD.dll"
+          Get-ChildItem -Recurse "engine\external\nrd" | Select-Object FullName, Length
+
+      - name: Build Dev with NRD (Build.bat --nrd)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:RAYSEED_NO_TELEMETRY = "1"
+          $log = & cmd /c "Build.bat --nrd 2>&1"
+          $ec = $LASTEXITCODE
+          $log | ForEach-Object { Write-Host $_ }
+          if ($ec -ne 0) { throw "Build.bat --nrd failed with exit code $ec" }
+          $text = ($log -join "`n")
+          if ($text -notmatch "NRD_GLSL: ENABLED") { throw "Expected NRD_GLSL: ENABLED in Build_Shaders.bat output!" }
+          if ($text -notmatch "Enabling NVIDIA NRD") { throw "Expected Enabling NVIDIA NRD in Build.bat output!" }
+          if (-not (Test-Path "engine\bin\RaySeed.exe")) { throw "engine\bin\RaySeed.exe missing!" }
+          if (-not (Test-Path "engine\bin\NRD.dll")) { throw "engine\bin\NRD.dll missing!" }
+
+      - name: Export Shipping with NRD (Export.bat)
         shell: cmd
         run: |
           set RAYSEED_NO_TELEMETRY=1
@@ -174,10 +232,70 @@ jobs:
             dir dist\CI_Test
             exit /b 1
           )
+          if not exist dist\CI_Test\NRD.dll (
+            echo [CI] ERROR: Expected dist\CI_Test\NRD.dll not found!
+            dir dist\CI_Test
+            exit /b 1
+          )
 
-      - name: Upload Windows Dev Artifact
+      - name: Package RaySeed-nightly-experimental-win64.zip (with NRD 4.18.1)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = "dist\release_stage"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          foreach ($f in @("Build.bat", "Export.bat", "Run.bat", "README.md", "AGENTS.md")) {
+            if (Test-Path $f) { Copy-Item -Force $f $stage }
+          }
+          foreach ($d in @("scripts", "addons", "project", "recipes", "docs")) {
+            if (Test-Path $d) { Copy-Item -Recurse -Force $d (Join-Path $stage $d) }
+          }
+
+          # Copy engine/ cleanly (exclude build caches, downloaded toolchains, nrd-prebuilt, pdbs)
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "engine") | Out-Null
+          $skipDirs = @("build")
+          Get-ChildItem "engine" | ForEach-Object {
+            if ($_.PSIsContainer -and ($skipDirs -contains $_.Name)) { return }
+            Copy-Item -Recurse -Force $_.FullName (Join-Path $stage "engine\$($_.Name)")
+          }
+          foreach ($prune in @(
+            "engine\tools\zig",
+            "engine\tools\_download_tmp",
+            "engine\external\nrd-prebuilt"
+          )) {
+            $p = Join-Path $stage $prune
+            if (Test-Path $p) { Remove-Item -Recurse -Force $p }
+          }
+          Get-ChildItem -Path $stage -Recurse -Filter "*.pdb" -ErrorAction SilentlyContinue | Remove-Item -Force
+          Get-ChildItem -Path $stage -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+
+          $zipOut = "dist\RaySeed-nightly-experimental-win64.zip"
+          if (Test-Path $zipOut) { Remove-Item -Force $zipOut }
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipOut -CompressionLevel Optimal
+          $sz = [math]::Round((Get-Item $zipOut).Length / 1MB, 1)
+          $nrdSz = [math]::Round((Get-Item "engine\external\nrd-prebuilt\NRD-4.18.1-win64.zip").Length / 1MB, 2)
+          Write-Host "[CI] Packaged $zipOut ($sz MB) + NRD-4.18.1-win64.zip ($nrdSz MB)"
+
+      - name: Upload Windows Release Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: RaySeed-win64-dev
-          path: engine/bin/RaySeed.exe
+          name: RaySeed-win64-nrd-bundle
+          path: |
+            dist/RaySeed-nightly-experimental-win64.zip
+            engine/external/nrd-prebuilt/NRD-4.18.1-win64.zip
           retention-days: 7
+
+      - name: Publish to GitHub Release (nightly-experimental)
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          gh release upload nightly-experimental `
+            "dist\RaySeed-nightly-experimental-win64.zip" `
+            "engine\external\nrd-prebuilt\NRD-4.18.1-win64.zip" `
+            --clobber
+          Write-Host "[CI] Uploaded RaySeed-nightly-experimental-win64.zip and NRD-4.18.1-win64.zip to nightly-experimental release!"

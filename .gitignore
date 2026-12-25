@@ -19,3 +19,4 @@ dist/
 engine/external/nrd/
 engine/bin/NRD.dll
 engine/bin/amd_fidelityfx_*.dll
+engine/external/nrd-prebuilt/

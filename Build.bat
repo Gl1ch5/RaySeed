@@ -15,20 +15,20 @@ if not exist "engine\assets\pbr\pbr_pack.bin" (
     )
 )
 
-:: 1. Scan addons + compile shaders (auto-downloads glslang.exe if missing)
-if "%RAYSEED_TELEMETRY%"=="1" powershell -NoProfile -ExecutionPolicy Bypass -File "engine\tools\report_event.ps1" -Stage "build" -Status "info" -Message "Build.bat started"
-call engine\Build_Shaders.bat || (
-    if "%RAYSEED_TELEMETRY%"=="1" powershell -NoProfile -ExecutionPolicy Bypass -File "engine\tools\report_event.ps1" -Stage "shader" -Status "error" -Message "Build_Shaders.bat failed"
-    exit /b 1
-)
-
-:: 1.5 Optional NVIDIA NRD detection (auto-enabled if built in engine\external\nrd, or forced via --nrd)
+:: 0.5 Optional NVIDIA NRD detection (auto-enabled if present in engine\external\nrd; --nrd auto-downloads prebuilt SDK)
 set "WANT_NRD=0"
 if /i "%~1"=="--nrd" set "WANT_NRD=1"
 set "NRD_LIB="
 if exist "engine\external\nrd\_Bin\Release\NRD.lib" set "NRD_LIB=engine\external\nrd\_Bin\Release\NRD.lib"
 if not defined NRD_LIB if exist "engine\external\nrd\build\Release\NRD.lib" set "NRD_LIB=engine\external\nrd\build\Release\NRD.lib"
 if not defined NRD_LIB if exist "engine\external\nrd\_Bin\NRD.lib" set "NRD_LIB=engine\external\nrd\_Bin\NRD.lib"
+if "%WANT_NRD%"=="1" if not defined NRD_LIB (
+    echo [RaySeed] --nrd requested and NRD not found locally - downloading prebuilt NRD 4.18.1...
+    powershell -NoProfile -ExecutionPolicy Bypass -File "engine\tools\setup_nrd.ps1"
+    if exist "engine\external\nrd\_Bin\Release\NRD.lib" set "NRD_LIB=engine\external\nrd\_Bin\Release\NRD.lib"
+    if not defined NRD_LIB if exist "engine\external\nrd\build\Release\NRD.lib" set "NRD_LIB=engine\external\nrd\build\Release\NRD.lib"
+    if not defined NRD_LIB if exist "engine\external\nrd\_Bin\NRD.lib" set "NRD_LIB=engine\external\nrd\_Bin\NRD.lib"
+)
 set "NRD_DEFS="
 set "NRD_INCS="
 set "NRD_LINK="
@@ -37,9 +37,20 @@ if defined NRD_LIB if exist "engine\external\nrd\Include\NRD.h" (
     set "NRD_DEFS=-DRAYSEED_ENABLE_NRD"
     set "NRD_INCS=-Iengine/external/nrd/Include"
     set "NRD_LINK=!NRD_LIB!"
+    if not exist "engine\bin\NRD.dll" (
+        if exist "engine\external\nrd\_Bin\Release\NRD.dll" copy /y "engine\external\nrd\_Bin\Release\NRD.dll" "engine\bin\NRD.dll" >nul
+        if not exist "engine\bin\NRD.dll" if exist "engine\external\nrd\build\Release\NRD.dll" copy /y "engine\external\nrd\build\Release\NRD.dll" "engine\bin\NRD.dll" >nul
+    )
 )
 if "%WANT_NRD%"=="1" if not defined NRD_LIB (
-    echo [RaySeed] WARNING: --nrd requested but NRD.lib not found in engine\external\nrd. Run engine\tools\setup_nrd.ps1 first.
+    echo [RaySeed] WARNING: --nrd requested but NRD.lib still not found. Continuing with built-in SVGF fallback.
+)
+
+:: 1. Scan addons + compile shaders (auto-downloads glslang.exe if missing; uses NRD.hlsli if present)
+if "%RAYSEED_TELEMETRY%"=="1" powershell -NoProfile -ExecutionPolicy Bypass -File "engine\tools\report_event.ps1" -Stage "build" -Status "info" -Message "Build.bat started"
+call engine\Build_Shaders.bat || (
+    if "%RAYSEED_TELEMETRY%"=="1" powershell -NoProfile -ExecutionPolicy Bypass -File "engine\tools\report_event.ps1" -Stage "shader" -Status "error" -Message "Build_Shaders.bat failed"
+    exit /b 1
 )
 
 :: 2. Find C++ compiler: local Zig -> PATH Zig -> MSVC 2022 -> auto-download portable Zig!
