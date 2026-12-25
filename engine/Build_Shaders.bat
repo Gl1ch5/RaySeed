@@ -23,10 +23,12 @@ echo [RaySeed] ERROR: Failed to locate tools\glslang.exe after setup.
 exit /b 1
 
 :have_glslang
+powershell -NoProfile -ExecutionPolicy Bypass -File "tools\scan_addons.ps1" -RootDir ".." -Glslang "%GLSL%" || exit /b 1
+
 if not exist "shaders\rt" mkdir "shaders\rt"
 echo [RaySeed] Compiling SW-BVH + HW-RT shaders (%GLSL%)...
 for %%s in (gbuffer.comp pathtrace.comp pt_denoise.comp auto_exposure.comp postprocess.comp) do (
-    "%GLSL%" -V --target-env vulkan1.2 -Ishaders "shaders\%%s" -o "shaders\%%s.spv" || exit /b 1
-    "%GLSL%" -V --target-env vulkan1.2 -DAETHER_USE_HW_RT -Ishaders "shaders\%%s" -o "shaders\rt\%%s.spv" || exit /b 1
+    "%GLSL%" -V --target-env vulkan1.2 -Ishaders -Ibuild/hooks "shaders\%%s" -o "shaders\%%s.spv" || exit /b 1
+    "%GLSL%" -V --target-env vulkan1.2 -DAETHER_USE_HW_RT -Ishaders -Ibuild/hooks "shaders\%%s" -o "shaders\rt\%%s.spv" || exit /b 1
 )
 echo [RaySeed] Shaders compiled OK - press F5 in-engine to hot-reload

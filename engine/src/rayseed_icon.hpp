@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <cstdint>
+#include <string>
 
 namespace aether {
 
@@ -440,13 +441,23 @@ inline void applyRaySeedWindowChrome(HWND hwnd) {
     DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
     DwmSetWindowAttribute(hwnd, 19 /* Win10 1903 fallback */, &dark, sizeof(dark));
 
-    // Set both small (title bar) and big (taskbar / Alt+Tab) icons from embedded PNGs
-    HICON hSmall = CreateIconFromResourceEx(
-        const_cast<PBYTE>(kRaySeedIconPng16), DWORD(sizeof(kRaySeedIconPng16)),
-        TRUE, 0x00030000, 16, 16, LR_DEFAULTCOLOR);
-    HICON hBig = CreateIconFromResourceEx(
-        const_cast<PBYTE>(kRaySeedIconPng48), DWORD(sizeof(kRaySeedIconPng48)),
-        TRUE, 0x00030000, 48, 48, LR_DEFAULTCOLOR);
+    // 1. Prefer embedded .exe resource icon (ID 1, linked by Export.bat / game_icon.rc)
+    HINSTANCE hMod = GetModuleHandleW(nullptr);
+    HICON hBig = LoadIconW(hMod, MAKEINTRESOURCEW(1));
+    HICON hSmall = (HICON)LoadImageW(hMod, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR);
+    if (!hSmall) hSmall = hBig;
+
+    // 2. Fallback to built-in RaySeed PNG icons
+    if (!hSmall) {
+        hSmall = CreateIconFromResourceEx(
+            const_cast<PBYTE>(kRaySeedIconPng16), DWORD(sizeof(kRaySeedIconPng16)),
+            TRUE, 0x00030000, 16, 16, LR_DEFAULTCOLOR);
+    }
+    if (!hBig) {
+        hBig = CreateIconFromResourceEx(
+            const_cast<PBYTE>(kRaySeedIconPng48), DWORD(sizeof(kRaySeedIconPng48)),
+            TRUE, 0x00030000, 48, 48, LR_DEFAULTCOLOR);
+    }
 
     if (!hSmall) {
         hSmall = (HICON)LoadImageW(nullptr, L"engine\\assets\\rayseed.ico", IMAGE_ICON, 16, 16, LR_LOADFROMFILE);
@@ -461,6 +472,26 @@ inline void applyRaySeedWindowChrome(HWND hwnd) {
     if (hBig) {
         SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hBig));
         SetClassLongPtrW(hwnd, GCLP_HICON, reinterpret_cast<LONG_PTR>(hBig));
+    }
+}
+
+
+inline void applyCustomWindowChrome(HWND hwnd, const char* titleUtf8, const char* icoPath) {
+    applyRaySeedWindowChrome(hwnd);
+    if (!hwnd) return;
+    if (titleUtf8 && titleUtf8[0] != '\0') {
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, titleUtf8, -1, nullptr, 0);
+        if (wlen > 0) {
+            std::wstring wt(size_t(wlen), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, titleUtf8, -1, &wt[0], wlen);
+            SetWindowTextW(hwnd, wt.c_str());
+        }
+    }
+    if (icoPath && icoPath[0] != '\0') {
+        HICON hBig = (HICON)LoadImageA(nullptr, icoPath, IMAGE_ICON, 48, 48, LR_LOADFROMFILE);
+        HICON hSml = (HICON)LoadImageA(nullptr, icoPath, IMAGE_ICON, 16, 16, LR_LOADFROMFILE);
+        if (hBig) SendMessageA(hwnd, WM_SETICON, ICON_BIG, (LPARAM)hBig);
+        if (hSml) SendMessageA(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)hSml);
     }
 }
 

@@ -98,6 +98,21 @@ struct alignas(16) Mat4 {
         return out;
     }
 
+    static Mat4 trs(const Vec3& pos, const Vec3& rot, const Vec3& sc) {
+        float cx = std::cos(rot.x), sx = std::sin(rot.x);
+        float cy = std::cos(rot.y), sy = std::sin(rot.y);
+        float cz = std::cos(rot.z), szr = std::sin(rot.z);
+        float r00 = cz * cy, r01 = cz * sy * sx - szr * cx, r02 = cz * sy * cx + szr * sx;
+        float r10 = szr * cy, r11 = szr * sy * sx + cz * cx, r12 = szr * sy * cx - cz * sx;
+        float r20 = -sy,      r21 = cy * sx,                 r22 = cy * cx;
+        Mat4 out{};
+        out.m[0] = r00 * sc.x; out.m[4] = r01 * sc.y; out.m[8]  = r02 * sc.z; out.m[12] = pos.x;
+        out.m[1] = r10 * sc.x; out.m[5] = r11 * sc.y; out.m[9]  = r12 * sc.z; out.m[13] = pos.y;
+        out.m[2] = r20 * sc.x; out.m[6] = r21 * sc.y; out.m[10] = r22 * sc.z; out.m[14] = pos.z;
+        out.m[3] = 0.0f;       out.m[7] = 0.0f;       out.m[11] = 0.0f;       out.m[15] = 1.0f;
+        return out;
+    }
+
     static Mat4 lookAtPerspective(const Vec3& eye, const Vec3& right, const Vec3& up,
                                   const Vec3& forward, float tanHalfFov, float aspect,
                                   float zNear = 0.1f, float zFar = 600.0f) {
@@ -218,11 +233,12 @@ struct alignas(16) SceneUBO {
     Vec4 autoExpParams;       // 320
     Vec4 extraParams;         // 336  (w = infiniteGround 0/1)
     Vec4 worldParams;         // 352  (x = maxTraceDist, y = groundProtoId 20..25, z = sunSpecScale, w = hazeDensity)
+    Vec4 skyProcParams;       // 368  (x = skyMode 0=hdri/1=procedural, y = turbidity, z = sunElevationDeg, w = sunAzimuthDeg)
 };
 
 static_assert(sizeof(GpuObject) == 64, "GpuObject must be 64 bytes");
 static_assert(sizeof(GpuMaterial) == 48, "GpuMaterial must be 48 bytes");
 static_assert(sizeof(GpuLight) == 64, "GpuLight must be 64 bytes");
-static_assert(sizeof(SceneUBO) == 368, "SceneUBO must be 368 bytes");
+static_assert(sizeof(SceneUBO) == 384, "SceneUBO must be 384 bytes");
 
 } // namespace aether

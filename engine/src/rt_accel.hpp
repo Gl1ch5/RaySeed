@@ -49,7 +49,7 @@ public:
     static constexpr uint32_t SPHERE_TRI_OFFSET = 12;
     static constexpr uint32_t CYLINDER_TRI_OFFSET = 972; // 12 + 960
     static constexpr uint32_t VEH_FLAG_BIT = 0x800000u;
-    static constexpr int MAX_VEH_SLOTS = 8;
+    static constexpr int MAX_VEH_SLOTS = 32;
 
     VkApi* vk = nullptr;
     VkPhysicalDevice physDevice = VK_NULL_HANDLE;
@@ -548,7 +548,7 @@ public:
         uint32_t count = 0;
         for (uint32_t i = 0; i < objs.size() && count < maxInstances; ++i) {
             const GpuObject& o = objs[i];
-            int pType = std::max(0, std::min(2, int(o.pos_type.w + 0.5f)));
+            int pType = std::max(0, std::min(3, int(o.pos_type.w + 0.5f)));
             int mid = int(o.rot_matId.w + 0.5f);
             bool isGlass = (mid >= 0 && mid < int(mats.size()) && mats[mid].pbr_params.z > 0.5f);
 
@@ -569,11 +569,18 @@ public:
             inst.transform.matrix[0][0] = r00 * sc.x; inst.transform.matrix[0][1] = r01 * sc.y; inst.transform.matrix[0][2] = r02 * sc.z; inst.transform.matrix[0][3] = pos.x;
             inst.transform.matrix[1][0] = r10 * sc.x; inst.transform.matrix[1][1] = r11 * sc.y; inst.transform.matrix[1][2] = r12 * sc.z; inst.transform.matrix[1][3] = pos.y;
             inst.transform.matrix[2][0] = r20 * sc.x; inst.transform.matrix[2][1] = r21 * sc.y; inst.transform.matrix[2][2] = r22 * sc.z; inst.transform.matrix[2][3] = pos.z;
-            inst.instanceCustomIndex = i & 0x00FFFFFFu;
+            if (pType == 3) {
+                int mSlot = int(o.size_param.w + 0.5f);
+                if (mSlot < 0 || mSlot >= MAX_VEH_SLOTS || !vehSlots[mSlot].active) continue;
+                inst.instanceCustomIndex = VEH_FLAG_BIT | (i & 0x007FFFFFu);
+                inst.accelerationStructureReference = vehSlots[mSlot].blasAddr;
+            } else {
+                inst.instanceCustomIndex = i & 0x00FFFFFFu;
+                inst.accelerationStructureReference = blasAddr[pType];
+            }
             inst.mask = isGlass ? 0x02u : 0x01u;
             inst.instanceShaderBindingTableRecordOffset = 0;
             inst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
-            inst.accelerationStructureReference = blasAddr[pType];
             insts[count++] = inst;
         }
         for (const auto& vi : vehInsts) {

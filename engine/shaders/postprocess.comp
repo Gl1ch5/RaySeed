@@ -8,6 +8,8 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(rgba16f, binding = 4)  readonly  uniform image2D gAlbedoMetal;
 layout(rgba16f, binding = 5)  readonly  uniform image2D gNormalRough;
 layout(rgba32f, binding = 6)  readonly  uniform image2D gWorldPosDepth;
+layout(r32f,    binding = 11) readonly  uniform image2D gDepth;
+layout(rg16f,   binding = 12) readonly  uniform image2D gMotionVec;
 layout(rgba16f, binding = 21) readonly  uniform image2D imgHdrInput;
 layout(rgba16f, binding = 22) readonly  uniform image2D imgHdrOutput;
 layout(rgba8,   binding = 23) readonly  uniform image2D imgHud;
@@ -138,6 +140,13 @@ void main() {
         outSrgb = pow(clamp(imageLoad(gAlbedoMetal, renPx).rgb, 0.0, 1.0), vec3(1.0 / 2.2));
     } else if (debugMode == 5) {
         outSrgb = vec3(imageLoad(gNormalRough, renPx).w);
+    } else if (debugMode == 6) {
+        float linD = imageLoad(gWorldPosDepth, renPx).w;
+        float dVis = (linD < 0.0) ? 1.0 : clamp(1.0 - exp(-linD * 0.06), 0.0, 1.0);
+        outSrgb = vec3(dVis);
+    } else if (debugMode == 7) {
+        vec2 mv = imageLoad(gMotionVec, renPx).xy;
+        outSrgb = vec3(clamp(abs(mv.x) * 20.0, 0.0, 1.0), clamp(abs(mv.y) * 20.0, 0.0, 1.0), 0.0);
     } else {
         vec3 hdr = useDlss ? imageLoad(imgHdrOutput, hdrOutPx).rgb : imageLoad(imgHdrInput, renPx).rgb;
         float bloomStr = ubo.postParams.x;
@@ -177,6 +186,7 @@ void main() {
         if (debugMode == 0) outSrgb = applyLut3D(outSrgb, ubo.extraParams.z, ubo.colorParams.w);
     }
 
+    #include "hook_post.glsl"
     vec4 hud = imageLoad(imgHud, px);
     outSrgb = mix(outSrgb, hud.rgb, hud.a);
     imageStore(imgFinal, px, vec4(outSrgb, 1.0));

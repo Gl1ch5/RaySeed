@@ -1,0 +1,8 @@
+{
+  "name": "RaySeedGame",
+  "windowTitle": "RaySeed Game",
+  "version": "1.0.0",
+  "scene": "noclip_starter/scene.json",
+  "icon": "",
+  "fullscreen": false
+}

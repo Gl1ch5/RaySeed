@@ -41,6 +41,7 @@ public:
     uint32_t height = 720;
     std::vector<uint8_t> rgba;
     bool dirty = true;
+    bool clearedWhenHidden = false;
 
     bool fontMedLoaded = false;
     bool fontRegLoaded = false;
@@ -53,6 +54,8 @@ public:
         width = w;
         height = h;
         rgba.assign(size_t(w) * h * 4, 0);
+        clearedWhenHidden = false;
+        dirty = true;
         if (fontMedLoaded && fontRegLoaded) return true;
 
         fontMedLoaded = loadFontFile(fontDir + "/JetBrainsMono-Medium.ttf", fontMedData, fontMed);
@@ -69,11 +72,18 @@ public:
     }
 
     void render(const HudState& st) {
-        std::memset(rgba.data(), 0, rgba.size());
         if (!st.hudVisible) {
-            dirty = true;
+            if (!clearedWhenHidden) {
+                std::memset(rgba.data(), 0, rgba.size());
+                dirty = true;
+                clearedWhenHidden = true;
+            } else {
+                dirty = false;
+            }
             return;
         }
+        clearedWhenHidden = false;
+        std::memset(rgba.data(), 0, rgba.size());
 
         // Obsidian Mono v2.3 monochrome tokens (S = 0%, pure solid legibility)
         const uint8_t text1[4] = {245, 245, 245, 255}; // #F5F5F5 crisp primary

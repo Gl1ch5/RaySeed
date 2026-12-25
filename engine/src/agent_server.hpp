@@ -8,6 +8,7 @@
 #include <ws2tcpip.h>
 #include "json_lite.hpp"
 #include "scene.hpp"
+#include "addon_host.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -30,6 +31,30 @@ namespace aether {
 class AgentServer {
 public:
     Scene* scene = nullptr;
+    AddonHost* addonHost = nullptr;
+    std::atomic<uint64_t> frameId{0};
+
+    // Deterministic step control
+    std::mutex stepReqMtx;
+    std::atomic<int> stepFramesRemaining{0};
+    std::atomic<float> stepDt{0.016f};
+    std::atomic<uint64_t> stepRequestId{0};
+    std::atomic<uint64_t> stepCompletedId{0};
+
+    // Synthetic input injection (WASD/Shift/Space/etc. + mouse delta)
+    std::mutex inputMtx;
+    bool syntheticKeys[256] = {};
+    float syntheticMouseDx = 0.0f;
+    float syntheticMouseDy = 0.0f;
+
+    void consumeSyntheticInput(bool outKeys[256], float& outDx, float& outDy) {
+        std::lock_guard<std::mutex> lk(inputMtx);
+        std::memcpy(outKeys, syntheticKeys, sizeof(syntheticKeys));
+        outDx = syntheticMouseDx;
+        outDy = syntheticMouseDy;
+        syntheticMouseDx = 0.0f;
+        syntheticMouseDy = 0.0f;
+    }
     std::atomic<bool> running{false};
     std::atomic<float> currentFps{0.0f};
     std::atomic<float> currentFrameMs{0.0f};
@@ -266,7 +291,86 @@ private:
             if (cmd.has("sunDir")) e.sunDir = normalize(jsonToVec3(cmd["sunDir"], e.sunDir));
             if (cmd.has("exposure")) e.exposure = cmd["exposure"].asFloat(e.exposure);
             if (cmd.has("hdriYaw")) e.hdriYaw = cmd["hdriYaw"].asFloat(e.hdriYaw);
+            if (cmd.has("giStrength")) e.giStrength = cmd["giStrength"].asFloat(e.giStrength);
+            if (cmd.has("reflStrength")) e.reflStrength = cmd["reflStrength"].asFloat(e.reflStrength);
+            if (cmd.has("sunSpecScale")) e.sunSpecScale = cmd["sunSpecScale"].asFloat(e.sunSpecScale);
+            if (cmd.has("hdriExposure")) e.hdriExposure = cmd["hdriExposure"].asFloat(e.hdriExposure);
+            if (cmd.has("hazeDensity")) e.hazeDensity = cmd["hazeDensity"].asFloat(e.hazeDensity);
+            if (cmd.has("bloomStrength")) e.bloomStrength = cmd["bloomStrength"].asFloat(e.bloomStrength);
+            if (cmd.has("toneMapMode")) {
+                if (cmd["toneMapMode"].type == Json::Type::String) {
+                    std::string tm = cmd["toneMapMode"].asStr("agx");
+                    if (tm == "aces" || tm == "ACES") e.toneMapMode = 1;
+                    else if (tm == "pbr" || tm == "neutral" || tm == "khronos") e.toneMapMode = 2;
+                    else if (tm == "reinhard") e.toneMapMode = 3;
+                    else e.toneMapMode = 0;
+                } else {
+                    e.toneMapMode = std::clamp(cmd["toneMapMode"].asInt(e.toneMapMode), 0, 3);
+                }
+                self->scene->lutDirty = true;
+            }
+            if (cmd.has("skyMode")) {
+                if (cmd["skyMode"].type == Json::Type::String) {
+                    std::string sm = cmd["skyMode"].asStr("hdri");
+                    e.skyMode = (sm == "procedural" || sm == "nishita") ? 1 : 0;
+                } else {
+                    e.skyMode = cmd["skyMode"].asInt(e.skyMode) != 0 ? 1 : 0;
+                }
+            }
+            bool sunAnglesChanged = false;
+            if (cmd.has("sunElevation")) { e.sunElevation = std::clamp(cmd["sunElevation"].asFloat(e.sunElevation), -10.0f, 89.0f); sunAnglesChanged = true; }
+            if (cmd.has("sunAzimuth"))   { e.sunAzimuth   = cmd["sunAzimuth"].asFloat(e.sunAzimuth); sunAnglesChanged = true; }
+            if (sunAnglesChanged && !cmd.has("sunDir")) e.updateSunDirFromAngles();
+            if (cmd.has("turbidity")) e.turbidity = std::clamp(cmd["turbidity"].asFloat(e.turbidity), 1.0f, 10.0f);
+            if (cmd.has("lutName")) { e.lutName = cmd["lutName"].asStr("None"); self->scene->lutDirty = true; }
+            if (cmd.has("lutIntensity")) { e.lutIntensity = std::clamp(cmd["lutIntensity"].asFloat(e.lutIntensity), 0.0f, 1.0f); self->scene->lutDirty = true; }
             self->scene->resetHistory = true;
+            return ok.dump();
+        }
+        if (act == "step") {
+            std::lock_guard<std::mutex> stepLk(self->stepReqMtx);
+            float dt = std::clamp(cmd["dt"].asFloat(0.016f), 0.0001f, 0.25f);
+            int frames = std::clamp(cmd["frames"].asInt(1), 1, 600);
+            uint64_t reqId = self->stepRequestId.fetch_add(1) + 1;
+            self->stepDt.store(dt);
+            self->stepFramesRemaining.store(frames);
+            bool done = false;
+            for (int i = 0; i < 500 && self->running.load(); ++i) {
+                if (self->stepCompletedId.load() >= reqId) { done = true; break; }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            Json resp = Json::object();
+            resp["ok"] = Json(done);
+            resp["frames"] = Json(frames);
+            resp["dt"] = Json(dt);
+            resp["frameId"] = Json(double(self->frameId.load()));
+            if (!done) resp["error"] = Json("step timeout");
+            return resp.dump();
+        }
+        if (act == "injectInput") {
+            std::lock_guard<std::mutex> lk(self->inputMtx);
+            if (cmd.has("clear") && cmd["clear"].asBool(false)) {
+                std::memset(self->syntheticKeys, 0, sizeof(self->syntheticKeys));
+            }
+            if (cmd.has("key")) {
+                std::string k = cmd["key"].asStr("");
+                bool pressed = cmd["pressed"].asBool(true);
+                int vk = 0;
+                if (k.size() == 1) {
+                    char c = k[0];
+                    if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
+                    vk = int(uint8_t(c));
+                } else if (k == "Shift" || k == "SHIFT" || k == "LShift") vk = VK_SHIFT;
+                else if (k == "Ctrl" || k == "CTRL" || k == "Control") vk = VK_CONTROL;
+                else if (k == "Space" || k == "SPACE") vk = VK_SPACE;
+                else if (k == "Up") vk = VK_UP;
+                else if (k == "Down") vk = VK_DOWN;
+                else if (k == "Left") vk = VK_LEFT;
+                else if (k == "Right") vk = VK_RIGHT;
+                if (vk > 0 && vk < 256) self->syntheticKeys[vk] = pressed;
+            }
+            if (cmd.has("mouseDx")) self->syntheticMouseDx += cmd["mouseDx"].asFloat(0.0f);
+            if (cmd.has("mouseDy")) self->syntheticMouseDy += cmd["mouseDy"].asFloat(0.0f);
             return ok.dump();
         }
         if (act == "spawn" && self->scene) {
@@ -277,15 +381,11 @@ private:
                 err["error"] = Json("Scene exceeds MAX_OBJECTS (" + std::to_string(MAX_OBJECTS) + ")");
                 return err.dump();
             }
-            ObjectDef o;
-            o.name = cmd["name"].asStr("obj_" + std::to_string(self->scene->objects.size()));
-            o.type = cmd["type"].asStr("box");
-            o.position = jsonToVec3(cmd["position"], {0, 1, 0});
-            o.size = jsonToVec3(cmd["size"], {0.5f, 0.5f, 0.5f});
-            o.rotation = jsonToVec3(cmd["rotation"], {0, 0, 0});
-            o.material = cmd["material"].asStr("default");
+            ObjectDef o = self->scene->parseObjectJson(cmd);
+            if (o.name.empty()) o.name = "obj_" + std::to_string(self->scene->objects.size());
             self->scene->objects.push_back(o);
-            self->scene->dirty = true; self->scene->resetHistory = true;
+            self->scene->geometryDirty = true; self->scene->dirty = true; self->scene->resetHistory = true;
+            ok["id"] = Json(int(o.id));
             return ok.dump();
         }
         if (act == "remove" && self->scene) {
@@ -293,8 +393,14 @@ private:
             std::string name = cmd["name"].asStr("");
             self->scene->objects.erase(std::remove_if(self->scene->objects.begin(), self->scene->objects.end(),
                 [&](const ObjectDef& o) { return o.name == name; }), self->scene->objects.end());
-            self->scene->dirty = true; self->scene->resetHistory = true;
+            self->scene->geometryDirty = true; self->scene->dirty = true; self->scene->resetHistory = true;
             return ok.dump();
+        }
+        if (self->addonHost) {
+            std::string addonResp;
+            if (self->addonHost->dispatchHttpCommand(act, body, addonResp)) {
+                return addonResp;
+            }
         }
         Json err = Json::object(); err["ok"] = Json(false); err["error"] = Json("Unknown action: " + act);
         return err.dump();
@@ -332,6 +438,13 @@ private:
             st["gpu"] = Json(gpuName);
             st["fps"] = Json(currentFps.load());
             st["frameMs"] = Json(currentFrameMs.load());
+            st["frameId"] = Json(double(frameId.load()));
+            st["renderW"] = Json(int(renderW.load()));
+            st["renderH"] = Json(int(renderH.load()));
+            st["displayW"] = Json(int(displayW.load()));
+            st["displayH"] = Json(int(displayH.load()));
+            st["dlssMode"] = Json(dlssMode.load());
+            st["reflexMode"] = Json(reflexMode.load());
             st["hwRt"] = Json(hwRtSupported.load());
             st["dlssRR"] = Json(dlssRRSupported.load());
             st["reconstructMode"] = Json(reconstructMode.load());
@@ -374,7 +487,18 @@ private:
             std::lock_guard<std::mutex> reqLk(screenshotReqMtx);
             int pass = -1;
             size_t qp = path.find("pass=");
-            if (qp != std::string::npos) pass = std::atoi(path.c_str() + qp + 5);
+            if (qp != std::string::npos) {
+                std::string pv = path.substr(qp + 5);
+                size_t amp = pv.find('&');
+                if (amp != std::string::npos) pv = pv.substr(0, amp);
+                if (pv == "final") pass = 0;
+                else if (pv == "normals" || pv == "normal") pass = 3;
+                else if (pv == "albedo") pass = 4;
+                else if (pv == "roughness") pass = 5;
+                else if (pv == "depth") pass = 6;
+                else if (pv == "motion" || pv == "motion_vectors") pass = 7;
+                else pass = std::atoi(pv.c_str());
+            }
             uint64_t reqId = screenshotRequestId.fetch_add(1) + 1;
             screenshotPassOverride = pass;
             screenshotRequested = true;

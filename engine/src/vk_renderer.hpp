@@ -4,6 +4,7 @@
 #include "math_types.hpp"
 #include "hud_overlay.hpp"
 #include "scene.hpp"
+#include "addon_host.hpp"
 #include "streamline_bridge.hpp"
 #include "vk_loader.hpp"
 #include "rt_accel.hpp"
@@ -93,6 +94,12 @@ public:
     GpuBuffer readbackBuf;
     GpuBuffer hudStagingBuf;
     GpuBuffer autoExpBuf; // 16-byte SSBO: adaptedExposure, avgLuminance
+    GpuBuffer objMotionBuf; // per-object prevFromCurr Mat4 for motion vectors
+    GpuBuffer swMeshVertBuf;
+    GpuBuffer swMeshNormalBuf;
+    GpuBuffer swMeshUvBuf;
+    GpuBuffer swMeshIndexBuf;
+    bool hasUploadedGeometryOnce = false;
 
     // Render-resolution images (renderW x renderH)
     GpuImage gAlbedoMetal;
@@ -321,7 +328,7 @@ public:
     }
 
     bool loadPbrPack(const std::string& path = "engine/assets/pbr/pbr_pack.bin") {
-        uint32_t layers = 6, baseSize = 4, mips = 1;
+        uint32_t layers = 5, baseSize = 4, mips = 1;
         std::vector<uint8_t> raw;
         std::ifstream f(path, std::ios::binary);
         bool okFile = false;
@@ -334,7 +341,7 @@ public:
             f.read(reinterpret_cast<char*>(&baseSize), 4);
             f.read(reinterpret_cast<char*>(&mips), 4);
             if (f.good() && std::memcmp(magic, "APBR", 4) == 0 && ver == 1 &&
-                layers >= 6 && layers <= 64 && baseSize >= 4 && baseSize <= 4096 && mips >= 1 && mips <= 13) {
+                layers >= 5 && layers <= 64 && baseSize >= 4 && baseSize <= 4096 && mips >= 1 && mips <= 13) {
                 size_t perLayerBytes = 0;
                 for (uint32_t m = 0; m < mips; ++m) {
                     uint32_t sz = std::max(1u, baseSize >> m);
@@ -1015,6 +1022,20 @@ public:
             float initAE[4] = {1.0f, 0.18f, 0.0f, 0.0f};
             std::memcpy(autoExpBuf.mapped, initAE, sizeof(initAE));
         }
+        createBuffer(objMotionBuf, sizeof(Mat4) * MAX_OBJECTS, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hostProps);
+        {
+            Mat4 ident{};
+            auto* dst = static_cast<Mat4*>(objMotionBuf.mapped);
+            for (size_t i = 0; i < MAX_OBJECTS; ++i) dst[i] = ident;
+        }
+        createBuffer(swMeshVertBuf,   sizeof(Vec4) * 4,     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hostProps);
+        createBuffer(swMeshNormalBuf, sizeof(Vec4) * 4,     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hostProps);
+        createBuffer(swMeshUvBuf,     sizeof(Vec4) * 4,     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hostProps);
+        createBuffer(swMeshIndexBuf,  sizeof(uint32_t) * 6, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hostProps);
+        std::memset(swMeshVertBuf.mapped,   0, sizeof(Vec4) * 4);
+        std::memset(swMeshNormalBuf.mapped, 0, sizeof(Vec4) * 4);
+        std::memset(swMeshUvBuf.mapped,     0, sizeof(Vec4) * 4);
+        std::memset(swMeshIndexBuf.mapped,  0, sizeof(uint32_t) * 6);
 
         createDisplayResTargets();
         createRenderResTargets();
@@ -1438,6 +1459,11 @@ public:
         }
         bindings.push_back({36, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         bindings.push_back({37, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        bindings.push_back({38, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        bindings.push_back({39, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        bindings.push_back({40, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        bindings.push_back({41, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        bindings.push_back({42, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
 
         VkDescriptorSetLayoutCreateInfo dlci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         dlci.bindingCount = uint32_t(bindings.size());
@@ -1451,7 +1477,7 @@ public:
 
         std::vector<VkDescriptorPoolSize> sizes = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 84},
             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 28}
         };
@@ -1506,7 +1532,7 @@ public:
                 {pbrSampler, imgPbrRough.view,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
             };
 
-            std::vector<VkWriteDescriptorSet> writes(hwRtSupported ? 37 : 35);
+            std::vector<VkWriteDescriptorSet> writes(hwRtSupported ? 42 : 40);
             uint32_t wi = 0;
             uint32_t bufBindings[5] = {0, 1, 2, 3, 28};
             for (int i = 0; i < 5; ++i) {
@@ -1582,8 +1608,81 @@ public:
             writes[wi].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             writes[wi].pImageInfo = &lutInfo;
             wi++;
+
+            VkDescriptorBufferInfo meshBufInfos[5] = {
+                {swMeshVertBuf.buffer,   0, swMeshVertBuf.size},
+                {swMeshNormalBuf.buffer, 0, swMeshNormalBuf.size},
+                {swMeshUvBuf.buffer,     0, swMeshUvBuf.size},
+                {swMeshIndexBuf.buffer,  0, swMeshIndexBuf.size},
+                {objMotionBuf.buffer,    0, objMotionBuf.size}
+            };
+            for (int k = 0; k < 5; ++k) {
+                writes[wi].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[wi].dstSet = descSets[p];
+                writes[wi].dstBinding = 38 + uint32_t(k);
+                writes[wi].descriptorCount = 1;
+                writes[wi].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                writes[wi].pBufferInfo = &meshBufInfos[k];
+                wi++;
+            }
             vk.vkUpdateDescriptorSets(device, wi, writes.data(), 0, nullptr);
         }
+    }
+
+    void syncMeshesToGpu(Scene& scene) {
+        std::vector<Vec4> verts, normals, uvs;
+        std::vector<uint32_t> indices;
+        std::vector<std::tuple<uint32_t,uint32_t,uint32_t,uint32_t,bool>> slotDefs;
+        {
+            std::lock_guard<std::mutex> lock(scene.mtx);
+            verts = scene.meshVerts;
+            normals = scene.meshNormals;
+            uvs = scene.meshUvs;
+            indices = scene.meshIndices;
+            for (const auto& ma : scene.meshAssets) {
+                slotDefs.emplace_back(ma.vertOffset, ma.vertCount, ma.triOffset, ma.triCount, false);
+            }
+            scene.meshesDirty = false;
+        }
+        if (verts.empty() || indices.empty()) return;
+        vk.vkQueueWaitIdle(queue);
+        VkMemoryPropertyFlags hostProps = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        auto uploadVec4 = [&](GpuBuffer& buf, const std::vector<Vec4>& data) {
+            VkDeviceSize need = std::max<VkDeviceSize>(sizeof(Vec4) * 4, VkDeviceSize(data.size()) * sizeof(Vec4));
+            if (buf.size < need) {
+                destroyBuffer(buf);
+                createBuffer(buf, need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hostProps);
+            }
+            std::memcpy(buf.mapped, data.data(), data.size() * sizeof(Vec4));
+        };
+        uploadVec4(swMeshVertBuf, verts);
+        uploadVec4(swMeshNormalBuf, normals);
+        uploadVec4(swMeshUvBuf, uvs);
+        {
+            VkDeviceSize need = std::max<VkDeviceSize>(sizeof(uint32_t) * 6, VkDeviceSize(indices.size()) * sizeof(uint32_t));
+            if (swMeshIndexBuf.size < need) {
+                destroyBuffer(swMeshIndexBuf);
+                createBuffer(swMeshIndexBuf, need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hostProps);
+            }
+            std::memcpy(swMeshIndexBuf.mapped, indices.data(), indices.size() * sizeof(uint32_t));
+        }
+        if (hwRtSupported && !slotDefs.empty()) {
+            rtAccel.initVehicleMeshBuffers(verts, normals, uvs, indices, slotDefs);
+        }
+        updateAllDescriptorSets();
+    }
+
+    int findLutIndexByName(const std::string& name) const {
+        if (name.empty() || name == "None" || name == "none") return 0;
+        for (size_t i = 0; i < lutFiles.size(); ++i) {
+            std::string fn = lutFiles[i];
+            size_t sl = fn.find_last_of("/\\");
+            std::string base = (sl != std::string::npos) ? fn.substr(sl + 1) : fn;
+            if (base == name || fn == name || base.find(name) != std::string::npos) {
+                return int(i) + 1;
+            }
+        }
+        return 0;
     }
 
     void syncSceneToGpu(Scene& scene, float elapsedTime, CameraDef& outCam, float& outJitterX, float& outJitterY, bool& outReset,
@@ -1591,15 +1690,28 @@ public:
         std::vector<GpuObject> objs;
         std::vector<GpuMaterial> mats;
         std::vector<GpuLight> lts;
-        bool needUpload = false;
+        bool needGeomUpload = false;
         bool needLightsOnly = false;
         bool needHdri = false;
+        bool needMeshes = false;
+        bool needLut = false;
         std::string hdriToLoad;
+        std::string lutToLoad;
+        float lutIntToSet = colorGrading.lutIntensity;
+        int tmToSet = int(colorGrading.toneMapMode);
         outReset = false;
         {
             std::lock_guard<std::mutex> lock(scene.mtx);
-            needUpload = scene.dirty;
+            needGeomUpload = scene.geometryDirty || scene.dirty || !hasUploadedGeometryOnce;
             needLightsOnly = scene.lightsDirty;
+            needMeshes = scene.meshesDirty;
+            if (scene.lutDirty) {
+                needLut = true;
+                lutToLoad = scene.env.lutName;
+                lutIntToSet = scene.env.lutIntensity;
+                tmToSet = scene.env.toneMapMode;
+                scene.lutDirty = false;
+            }
             if (scene.hdriDirty || scene.env.hdriPath != loadedHdriPath) {
                 needHdri = true;
                 hdriToLoad = scene.env.hdriPath;
@@ -1615,13 +1727,22 @@ public:
                 outReset = true;
                 dlssResetPending = false;
             }
+            scene.geometryDirty = false;
             scene.dirty = false;
             scene.lightsDirty = false;
         }
+        if (needMeshes) syncMeshesToGpu(scene);
+        if (needLut) {
+            int lidx = findLutIndexByName(lutToLoad);
+            loadLut3D(lidx);
+            colorGrading.lutIntensity = lutIntToSet;
+            if (tmToSet >= 0 && tmToSet <= 3) colorGrading.toneMapMode = static_cast<ToneMapMode>(tmToSet);
+        }
         if (needHdri) uploadHdriTexture(hdriToLoad);
-        if (needUpload || frameIndex == 0) {
+        if (needGeomUpload) {
             std::vector<GpuBvhNode> bvhNodes; CameraDef _tmpC; EnvironmentDef _tmpE;
-            scene.packGpuBuffers(objs, mats, lts, bvhNodes, _tmpC, _tmpE);
+            std::vector<Mat4> objMotions;
+            scene.packGpuBuffers(objs, mats, lts, bvhNodes, _tmpC, _tmpE, &objMotions);
             if (objs.size() > MAX_OBJECTS) objs.resize(MAX_OBJECTS);
             size_t oc = objs.size();
             size_t mc = std::min(mats.size(), MAX_MATERIALS);
@@ -1631,6 +1752,10 @@ public:
             if (mc > 0) std::memcpy(matBuf.mapped, mats.data(), mc * sizeof(GpuMaterial));
             if (lc > 0) std::memcpy(lightBuf.mapped, lts.data(), lc * sizeof(GpuLight));
             if (bc > 0) std::memcpy(bvhBuf.mapped, bvhNodes.data(), bc * sizeof(GpuBvhNode));
+            if (!objMotions.empty()) {
+                size_t omc = std::min(objMotions.size(), MAX_OBJECTS);
+                std::memcpy(objMotionBuf.mapped, objMotions.data(), omc * sizeof(Mat4));
+            }
             cachedGpuObjs = objs;
             cachedGpuMats = mats;
             if (hwRtSupported) {
@@ -1639,8 +1764,9 @@ public:
             }
             lastObjCount = uint32_t(oc);
             lastLightCount = uint32_t(lc);
+            hasUploadedGeometryOnce = true;
         }
-        if (needLightsOnly && !(needUpload || frameIndex == 0)) {
+        if (needLightsOnly && !needGeomUpload) {
             scene.packGpuLights(lts);
             size_t lc = std::min(lts.size(), MAX_LIGHTS);
             if (lc > 0) std::memcpy(lightBuf.mapped, lts.data(), lc * sizeof(GpuLight));
@@ -1702,13 +1828,16 @@ public:
         float gProto = float(Scene::detailToInt(env.groundMaterial));
         if (gProto < 20.0f || gProto > 25.0f) gProto = 20.0f;
         ubo.worldParams = Vec4(maxD, gProto, env.sunSpecScale, env.hazeDensity);
+        ubo.skyProcParams = Vec4(float(env.skyMode), env.turbidity,
+                                 env.sunElevation * 3.14159265f / 180.0f,
+                                 env.sunAzimuth * 3.14159265f / 180.0f);
         std::memcpy(uboBuf.mapped, &ubo, sizeof(SceneUBO));
 
         prevViewProj = outCurrVP;
     }
 
     bool renderFrame(Scene& scene, Ps1Hud* hud, float elapsedTime, bool captureReadback = false,
-                     bool drawImGui = false, float dt = 0.016f) {
+                     bool drawImGui = false, float dt = 0.016f, AddonHost* addonHost = nullptr) {
         if (deviceLost) return false;
         lastDeltaTime = dt;
         if (fenceInFlight) {
@@ -1833,7 +1962,39 @@ public:
             rtAccel.recordFrameAccelUpdates(cmdBuf, pendingTlasCount);
         }
 
+        auto runAddonStage = [&](RaySeedRenderStage stage) {
+            if (!addonHost || !addonHost->hasPasses(stage)) return;
+            RaySeedPassCtx pctx{};
+            pctx.struct_size = sizeof(RaySeedPassCtx);
+            pctx.cmd_buffer = (void*)cmdBuf;
+            pctx.device = (void*)device;
+            pctx.physical_device = (void*)physDevice;
+            pctx.graphics_queue = (void*)queue;
+            pctx.queue_family_index = queueFamily;
+            pctx.width = renderW;
+            pctx.height = renderH;
+            pctx.display_width = displayW;
+            pctx.display_height = displayH;
+            pctx.frame_index = frameIndex;
+            pctx.dt = dt;
+            pctx.time = elapsedTime;
+            pctx.color_view = (void*)imgHdrInput.view;
+            pctx.color_image = (void*)imgHdrInput.image;
+            pctx.depth_view = (void*)gDepth.view;
+            pctx.normal_view = (void*)gNormalRough.view;
+            pctx.motion_view = (void*)gMotionVec.view;
+            pctx.reactive_mask_view = (void*)gReactiveMask.view;
+            pctx.post_view = (void*)imgFinal.view;
+            pctx.post_image = (void*)imgFinal.image;
+            pctx.vk_get_device_proc_addr = (void*)vk.vkGetDeviceProcAddr;
+            computeBarrier();
+            addonHost->dispatchPasses(stage, pctx);
+            computeBarrier();
+            vk.vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &descSets[pingPong], 0, nullptr);
+        };
+
         vk.vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &descSets[pingPong], 0, nullptr);
+        runAddonStage(RS_STAGE_PRE_GBUFFER);
 
         // Pass 1: Analytical G-Buffer + Real Glass Fresnel/Refraction + Depth/MVec/ReactiveMask
         vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeGBuffer);
@@ -1845,6 +2006,7 @@ public:
         vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipePathTrace);
         vk.vkCmdDispatch(cmdBuf, rgx, rgy, 1);
         computeBarrier();
+        runAddonStage(RS_STAGE_POST_PT);
         writeTs(2);
 
         // Pass 3: Reconstruction (NVIDIA DLSS Ray Reconstruction -> automatic built-in SVGF fallback)
@@ -1934,17 +2096,21 @@ public:
         }
         writeTs(3);
 
-        // Pass 5.5: Compute Auto-Exposure (64-bin log2 luminance histogram + smooth adaptation)
-        if (pipeAutoExp) {
+        // Pass 5.5: Compute Auto-Exposure (skipped completely when autoExposure == false)
+        if (pipeAutoExp && colorGrading.autoExposure) {
             vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeAutoExp);
             vk.vkCmdDispatch(cmdBuf, 1, 1, 1);
             computeBarrier();
+        } else {
+            gpuMsAutoExp = 0.0f;
         }
         writeTs(4);
 
         // Pass 6: Mini-ReShade Tone Mapping + 3D LUT + Direct Vulkan PS1-Era HUD Overlay
         vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipePost);
         vk.vkCmdDispatch(cmdBuf, dgx, dgy, 1);
+        runAddonStage(RS_STAGE_POST_TONEMAP);
+        runAddonStage(RS_STAGE_PRE_IMGUI);
         writeTs(5);
 
         transitionImage(cmdBuf, imgFinal.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -2144,6 +2310,11 @@ public:
         destroyBuffer(readbackBuf);
         destroyBuffer(hudStagingBuf);
         destroyBuffer(autoExpBuf);
+        destroyBuffer(objMotionBuf);
+        destroyBuffer(swMeshVertBuf);
+        destroyBuffer(swMeshNormalBuf);
+        destroyBuffer(swMeshUvBuf);
+        destroyBuffer(swMeshIndexBuf);
 #ifdef _WIN32
         destroySwapchainViewsAndFramebuffers();
         if (imguiRenderPass) vk.vkDestroyRenderPass(device, imguiRenderPass, nullptr);

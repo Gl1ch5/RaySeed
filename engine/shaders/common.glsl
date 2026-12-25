@@ -49,6 +49,7 @@ layout(std140, binding = 0) uniform SceneUBO {
     vec4 autoExpParams;       // x = adaptSpeedUp, y = adaptSpeedDown, z = minEV, w = maxEV
     vec4 extraParams;         // x = dt, y = targetLum, z = lutSize, w = infiniteGround (0/1)
     vec4 worldParams;         // x = maxTraceDist, y = groundProtoId (20..25), z = sunSpecScale, w = hazeDensity
+    vec4 skyProcParams;       // x = skyMode (0=hdri,1=procedural), y = turbidity, z = sunElevRad, w = sunAzimRad
 } ubo;
 
 layout(std430, binding = 1) readonly buffer ObjectBuffer   { GpuObject   objects[];   };
@@ -78,6 +79,11 @@ layout(std430, binding = 36) buffer AutoExpBuffer {
     float pad1;
 } autoExp;
 layout(binding = 37) uniform sampler3D uLut3D;
+layout(std430, binding = 38) readonly buffer MeshVertBuffer   { vec4 meshVerts[]; };
+layout(std430, binding = 39) readonly buffer MeshNormalBuffer { vec4 meshNormals[]; };
+layout(std430, binding = 40) readonly buffer MeshUvBuffer     { vec4 meshUvs[]; };
+layout(std430, binding = 41) readonly buffer MeshIndexBuffer  { uint meshIndices[]; };
+layout(std430, binding = 42) readonly buffer ObjMotionBuffer  { mat4 objPrevFromCurr[]; };
 
 struct HitInfo {
     float t;
@@ -135,16 +141,68 @@ float fbm2(vec2 p) {
     return v;
 }
 
-// ---------------- HDRI Sky ----------------
+// ---------------- Procedural Physical Sky (Nishita-style) & HDRI Sky ----------------
+vec3 sampleProceduralSky(vec3 d) {
+    vec3 sunDir = normalize(ubo.sunDir_intensity.xyz);
+    float turb = clamp(ubo.skyProcParams.y, 1.0, 10.0);
+    float sunEl = clamp(sunDir.y, -0.15, 1.0);
+    float viewY = max(d.y, 0.001);
+
+    // Optical air mass (Kasten-Young approximation)
+    float mView = 1.0 / (viewY + 0.15 * pow(max(viewY * 90.0 + 3.885, 0.5), -1.253));
+    float mSun  = 1.0 / (max(sunEl, 0.02) + 0.15 * pow(max(max(sunEl, 0.02) * 90.0 + 3.885, 0.5), -1.253));
+
+    // Rayleigh & Mie scattering coefficients
+    vec3 betaR = vec3(5.8e-3, 1.35e-2, 3.31e-2);
+    vec3 betaM = vec3(2.1e-3) * (0.45 + 0.55 * turb);
+
+    float cosTheta = dot(d, sunDir);
+    float phaseR = (3.0 / (16.0 * PI)) * (1.0 + cosTheta * cosTheta);
+    float g = clamp(0.72 + 0.02 * turb, 0.65, 0.88);
+    float g2 = g * g;
+    float phaseM = (1.0 / (4.0 * PI)) * ((1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * cosTheta, 0.001), 1.5));
+
+    vec3 tauView = exp(-(betaR * 12.0 + betaM * 4.0) * mView);
+    vec3 tauSun  = exp(-(betaR * 6.0  + betaM * 2.5) * mSun);
+    vec3 scatter = (betaR * 12.0 * phaseR + betaM * 4.0 * phaseM) / max(betaR * 12.0 + betaM * 4.0, vec3(1e-4));
+    vec3 sky = scatter * (1.0 - tauView) * tauSun * 18.0;
+
+    // Zenith tint & sunset/twilight warm horizon gradient
+    float horizon = pow(1.0 - clamp(d.y, 0.0, 1.0), 4.0);
+    vec3 zenithCol = mix(vec3(0.06, 0.14, 0.34), vec3(0.14, 0.34, 0.72), clamp(sunEl * 2.2 + 0.15, 0.0, 1.0));
+    vec3 horizCol  = mix(vec3(0.85, 0.42, 0.22), vec3(0.55, 0.68, 0.86), clamp(sunEl * 2.5, 0.0, 1.0));
+    sky += mix(zenithCol, horizCol, horizon) * (0.45 + 0.55 * clamp(sunEl * 2.0 + 0.2, 0.05, 1.0));
+
+    // Soft solar disc + aureole
+    float sunDisc = smoothstep(0.99945, 0.99985, cosTheta);
+    float sunGlow = pow(max(cosTheta, 0.0), 64.0) * (0.25 + 0.08 * turb);
+    vec3 sunCol = ubo.sunColor_fogDensity.rgb * tauSun;
+    sky += sunCol * (sunGlow + sunDisc * 24.0) * clamp(sunEl * 5.0 + 0.2, 0.0, 1.0);
+
+    // Lower hemisphere ground bounce
+    if (d.y < 0.0) {
+        vec3 groundAlb = vec3(0.16, 0.16, 0.17) * max(sunEl + 0.15, 0.05);
+        sky = mix(horizCol * 0.35, groundAlb, clamp(-d.y * 4.0, 0.0, 1.0));
+    }
+    return max(sky, vec3(0.0)) * ubo.postParams.z;
+}
+
 vec3 sampleHdri(vec3 dir) {
     vec3 d = normalize(dir);
-    float yaw = ubo.skyTop_giStrength.x;
-    float cy = cos(yaw), sy = sin(yaw);
-    vec3 rd = vec3(d.x * cy - d.z * sy, d.y, d.x * sy + d.z * cy);
-    float u = atan(rd.x, -rd.z) * (0.5 * INV_PI) + 0.5;
-    float v = acos(clamp(rd.y, -1.0, 1.0)) * INV_PI;
-    vec3 hdr = textureLod(uHdriMap, vec2(u, v), 0.0).rgb;
-    return max(hdr, vec3(0.0)) * ubo.postParams.z;
+    vec3 skyCol;
+    if (ubo.skyProcParams.x > 0.5) {
+        skyCol = sampleProceduralSky(d);
+    } else {
+        float yaw = ubo.skyTop_giStrength.x;
+        float cy = cos(yaw), sy = sin(yaw);
+        vec3 rd = vec3(d.x * cy - d.z * sy, d.y, d.x * sy + d.z * cy);
+        float u = atan(rd.x, -rd.z) * (0.5 * INV_PI) + 0.5;
+        float v = acos(clamp(rd.y, -1.0, 1.0)) * INV_PI;
+        vec3 hdr = textureLod(uHdriMap, vec2(u, v), 0.0).rgb;
+        skyCol = max(hdr, vec3(0.0)) * ubo.postParams.z;
+    }
+    #include "hook_sky.glsl"
+    return max(skyCol, vec3(0.0));
 }
 
 // ---------------- Orthonormal Basis & BRDF ----------------
@@ -283,6 +341,49 @@ bool intersectCylinderY(vec3 ro, vec3 rd, vec3 center, float rad, float halfH, f
     return true;
 }
 
+bool intersectMeshLocal(vec3 lro, vec3 lrd, int triOff, int triCount, float tMax, out float tHit, out vec3 nHit) {
+    bool hit = false;
+    float bestT = tMax;
+    vec3 bestN = vec3(0.0, 1.0, 0.0);
+    for (int t = 0; t < triCount; ++t) {
+        int base = (triOff + t) * 3;
+        uint i0 = meshIndices[base + 0];
+        uint i1 = meshIndices[base + 1];
+        uint i2 = meshIndices[base + 2];
+        vec3 v0 = meshVerts[i0].xyz;
+        vec3 v1 = meshVerts[i1].xyz;
+        vec3 v2 = meshVerts[i2].xyz;
+        vec3 e1 = v1 - v0;
+        vec3 e2 = v2 - v0;
+        vec3 pvec = cross(lrd, e2);
+        float det = dot(e1, pvec);
+        if (abs(det) < 1e-7) continue;
+        float invDet = 1.0 / det;
+        vec3 tvec = lro - v0;
+        float u = dot(tvec, pvec) * invDet;
+        if (u < 0.0 || u > 1.0) continue;
+        vec3 qvec = cross(tvec, e1);
+        float v = dot(lrd, qvec) * invDet;
+        if (v < 0.0 || (u + v) > 1.0) continue;
+        float dist = dot(e2, qvec) * invDet;
+        if (dist > 0.0005 && dist < bestT) {
+            bestT = dist;
+            float w = 1.0 - u - v;
+            vec3 n0 = meshNormals[i0].xyz;
+            vec3 n1 = meshNormals[i1].xyz;
+            vec3 n2 = meshNormals[i2].xyz;
+            vec3 nn = n0 * w + n1 * u + n2 * v;
+            float nl = length(nn);
+            bestN = (nl > 1e-5) ? (nn / nl) : normalize(cross(e1, e2));
+            hit = true;
+        }
+    }
+    if (!hit) return false;
+    tHit = bestT;
+    nHit = bestN;
+    return true;
+}
+
 #ifdef AETHER_USE_HW_RT
 HitInfo traceSceneEx(vec3 ro, vec3 rd, float maxT, bool skipGlass) {
     HitInfo best;
@@ -298,7 +399,9 @@ HitInfo traceSceneEx(vec3 ro, vec3 rd, float maxT, bool skipGlass) {
 
     if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
         best.t = rayQueryGetIntersectionTEXT(rq, true);
-        int objIdx = int(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true));
+        uint customIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        bool isMesh = (customIdx & 0x800000u) != 0u;
+        int objIdx = int(customIdx & 0x007FFFFFu);
         int primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
         vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
         float b0 = 1.0 - bary.x - bary.y;
@@ -307,12 +410,27 @@ HitInfo traceSceneEx(vec3 ro, vec3 rd, float maxT, bool skipGlass) {
         best.objId = objIdx;
         best.matId = safeMatId(int(o.rot_matId.w + 0.5));
         int pType = int(o.pos_type.w + 0.5);
-        int triBase = (pType == 0) ? 0 : ((pType == 1) ? 12 : 972);
-        int baseIdx = (triBase + primIdx) * 3;
-        vec3 n0 = rtTriNormals[baseIdx + 0].xyz;
-        vec3 n1 = rtTriNormals[baseIdx + 1].xyz;
-        vec3 n2 = rtTriNormals[baseIdx + 2].xyz;
-        vec3 localN = normalize(n0 * b0 + n1 * bary.x + n2 * bary.y);
+        vec3 localN;
+        if (isMesh || pType == 3) {
+            int triOff = int(o.anim_flags.x + 0.5);
+            int idxBase = (triOff + primIdx) * 3;
+            uint i0 = meshIndices[idxBase + 0];
+            uint i1 = meshIndices[idxBase + 1];
+            uint i2 = meshIndices[idxBase + 2];
+            vec3 n0 = meshNormals[i0].xyz;
+            vec3 n1 = meshNormals[i1].xyz;
+            vec3 n2 = meshNormals[i2].xyz;
+            vec3 nn = n0 * b0 + n1 * bary.x + n2 * bary.y;
+            float nl = length(nn);
+            localN = (nl > 1e-5) ? (nn / nl) : vec3(0.0, 1.0, 0.0);
+        } else {
+            int triBase = (pType == 0) ? 0 : ((pType == 1) ? 12 : 972);
+            int baseIdx = (triBase + primIdx) * 3;
+            vec3 n0 = rtTriNormals[baseIdx + 0].xyz;
+            vec3 n1 = rtTriNormals[baseIdx + 1].xyz;
+            vec3 n2 = rtTriNormals[baseIdx + 2].xyz;
+            localN = normalize(n0 * b0 + n1 * bary.x + n2 * bary.y);
+        }
 
         mat4x3 w2o = rayQueryGetIntersectionWorldToObjectEXT(rq, true);
         vec3 worldN = vec3(
@@ -414,6 +532,18 @@ HitInfo traceSceneEx(vec3 ro, vec3 rd, float maxT, bool skipGlass) {
                             ok = intersectCylinderY(lro, lrd, vec3(0.0), sz.x, sz.y, best.t, tHit, nHit);
                             if (ok) nHit = normalize(m * nHit);
                         }
+                    } else if (pType == 3) {
+                        int triOff = int(o.anim_flags.x + 0.5);
+                        int triCnt = int(o.anim_flags.y + 0.5);
+                        if (triCnt > 0) {
+                            mat3 m = eulerToMat3(o.rot_matId.xyz);
+                            mat3 invM = transpose(m);
+                            vec3 invSc = 1.0 / max(abs(sz), vec3(1e-5));
+                            vec3 lro = (invM * (ro - pos)) * invSc;
+                            vec3 lrd = (invM * rd) * invSc;
+                            ok = intersectMeshLocal(lro, lrd, triOff, triCnt, best.t, tHit, nHit);
+                            if (ok) nHit = normalize(m * (nHit * invSc));
+                        }
                     }
                     if (ok && tHit < best.t) {
                         best.t = tHit;
@@ -505,6 +635,17 @@ bool traceShadow(vec3 ro, vec3 rd, float maxT) {
                         vec3 lro = invM * (ro - pos);
                         vec3 lrd = invM * rd;
                         ok = intersectCylinderY(lro, lrd, vec3(0.0), sz.x, sz.y, maxT, tHit, nHit);
+                    }
+                } else if (pType == 3) {
+                    int triOff = int(o.anim_flags.x + 0.5);
+                    int triCnt = int(o.anim_flags.y + 0.5);
+                    if (triCnt > 0) {
+                        mat3 m = eulerToMat3(o.rot_matId.xyz);
+                        mat3 invM = transpose(m);
+                        vec3 invSc = 1.0 / max(abs(sz), vec3(1e-5));
+                        vec3 lro = (invM * (ro - pos)) * invSc;
+                        vec3 lrd = (invM * rd) * invSc;
+                        ok = intersectMeshLocal(lro, lrd, triOff, triCnt, maxT, tHit, nHit);
                     }
                 }
                 if (ok) return true;
@@ -649,15 +790,15 @@ void evaluateMaterialDetailEx(int detailId, vec3 p, inout vec3 n, float dist,
         return;
     }
 
-    // Poly Haven PBR Texture2DArrays (10..15: fabric, wood, brick, metal, leather, mosaic)
-    if (detailId >= 10 && detailId <= 15) {
+    // Poly Haven PBR Texture2DArrays (10..14: fabric, wood, brick, metal, leather)
+    if (detailId >= 10 && detailId <= 14) {
         int layer = detailId - 10;
         vec3 geomN = normalize(n);
         vec2 uv; vec3 T, B;
         if (abs(geomN.y) > 0.6)      { uv = p.xz; T = vec3(1, 0, 0); B = vec3(0, 0, geomN.y > 0.0 ? 1.0 : -1.0); }
         else if (abs(geomN.x) > 0.6) { uv = p.zy; T = vec3(0, 0, geomN.x > 0.0 ? -1.0 : 1.0); B = vec3(0, 1, 0); }
         else                         { uv = p.xy; T = vec3(geomN.z > 0.0 ? 1.0 : -1.0, 0, 0); B = vec3(0, 1, 0); }
-        uv *= (layer == 5) ? 1.25 : 0.95;
+        uv *= 0.95;
 
         float mipLod = clamp(log2(max(dist * 0.14, 1.0)), 0.0, 5.5);
         float normalFade = clamp(1.0 - max(dist - 8.0, 0.0) * 0.025, 0.45, 1.0);
@@ -672,16 +813,9 @@ void evaluateMaterialDetailEx(int detailId, vec3 p, inout vec3 n, float dist,
         else if (layer == 1) { rough = clamp(texArmh.g * 0.85, 0.22, 0.88); metallic = 0.0; }
         else if (layer == 2) { rough = clamp(texArmh.g * 0.95, 0.45, 0.96); metallic = 0.0; }
         else if (layer == 3) { rough = clamp(texArmh.g * 0.78, 0.12, 0.75); metallic = clamp(texArmh.b * 1.35 + 0.35, 0.25, 0.96); }
-        else if (layer == 4) { rough = clamp(texArmh.g * 0.82, 0.18, 0.78); metallic = 0.0; }
-        else {
-            vec2 tc = fract(uv * 3.0);
-            float gl = smoothstep(0.03, 0.075, min(tc.x, 1.0 - tc.x)) * smoothstep(0.03, 0.075, min(tc.y, 1.0 - tc.y));
-            albedo = mix(vec3(0.92, 0.94, 0.95), mix(vec3(0.76, 0.90, 0.94), linAlb * 1.35, 0.35), gl);
-            rough = mix(0.78, 0.14, gl);
-            metallic = 0.0;
-        }
+        else                 { rough = clamp(texArmh.g * 0.82, 0.18, 0.78); metallic = 0.0; }
         vec3 mapN = textureLod(uPbrNormal, vec3(uv, float(layer)), mipLod).xyz * 2.0 - 1.0;
-        mapN.xy *= ((layer == 2 || layer == 5) ? 1.85 : 1.55) * normalFade;
+        mapN.xy *= ((layer == 2) ? 1.85 : 1.55) * normalFade;
         n = normalize(T * mapN.x + B * mapN.y + geomN * max(mapN.z, 0.18));
         return;
     }

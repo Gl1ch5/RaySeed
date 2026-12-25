@@ -11,3 +11,6 @@ __pycache__/
 # Runtime logs & UI state
 *.log
 imgui.ini
+
+# Standalone exported builds
+dist/

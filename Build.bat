@@ -1,10 +1,21 @@
 @echo off
-setlocal
+setlocal EnableDelayedExpansion
 cd /d "%~dp0"
 if not exist "engine\build\obj" mkdir "engine\build\obj"
 if not exist "engine\bin" mkdir "engine\bin"
 
-:: 1. Compile shaders (auto-downloads glslang.exe if missing)
+:: 0. Build PBR texture pack if missing (optional; clean warning if Python/Pillow unavailable)
+if not exist "engine\assets\pbr\pbr_pack.bin" (
+    where python >nul 2>nul
+    if not errorlevel 1 (
+        echo [RaySeed] Building engine\assets\pbr\pbr_pack.bin...
+        python "engine\assets\pbr\build_pbr_pack.py" || echo [RaySeed] WARNING: pbr_pack.bin build skipped ^(install Pillow or run build_pbr_pack.py manually^).
+    ) else (
+        echo [RaySeed] WARNING: engine\assets\pbr\pbr_pack.bin missing and Python not found - using procedural fallback.
+    )
+)
+
+:: 1. Scan addons + compile shaders (auto-downloads glslang.exe if missing)
 if "%RAYSEED_TELEMETRY%"=="1" powershell -NoProfile -ExecutionPolicy Bypass -File "engine\tools\report_event.ps1" -Stage "build" -Status "info" -Message "Build.bat started"
 call engine\Build_Shaders.bat || (
     if "%RAYSEED_TELEMETRY%"=="1" powershell -NoProfile -ExecutionPolicy Bypass -File "engine\tools\report_event.ps1" -Stage "shader" -Status "error" -Message "Build_Shaders.bat failed"
@@ -37,7 +48,7 @@ goto :build_fail
 :use_zig
 echo [RaySeed] Using Zig C++: %ZIG%
 set "DEFS=-std=c++17 -O2 -DNDEBUG -DNOMINMAX -DIMGUI_IMPL_VULKAN_NO_PROTOTYPES -DVK_USE_PLATFORM_WIN32_KHR -D_CRT_SECURE_NO_WARNINGS"
-set "INCS=-Iengine/src -Iengine/external/vulkan_include -Iengine/external/imgui -Iengine/external/streamline/include"
+set "INCS=-Iengine/src -Iengine/include -Iengine/external -Iengine/external/vulkan_include -Iengine/external/imgui -Iengine/external/streamline/include"
 for %%f in (imgui imgui_draw imgui_tables imgui_widgets) do (
     if not exist "engine\build\obj\%%f.o" (
         echo   [ImGui cache] %%f.cpp
@@ -56,12 +67,28 @@ for %%f in (imgui_impl_win32 imgui_impl_vulkan) do (
         )
     )
 )
+set "ADDON_OBJS="
+if exist "engine\build\addons_sources.txt" (
+    for /f "usebackq tokens=1,2 delims=|" %%a in ("engine\build\addons_sources.txt") do (
+        set "AID=%%a"
+        set "ASRC=%%b"
+        for %%n in ("%%b") do set "ASTEM=%%~nn"
+        if not exist "engine\build\addons\!AID!" mkdir "engine\build\addons\!AID!"
+        set "AOBJ=engine/build/addons/!AID!/!ASTEM!.o"
+        echo   [Addon] !AID!/!ASTEM!.cpp
+        "%ZIG%" c++ %DEFS% -Iengine/include -Iengine/external/vulkan_include -c "!ASRC!" -o "!AOBJ!" || (
+            set "FAIL_MSG=Zig C++ addon compile failed: !AID!/!ASTEM!.cpp"
+            goto :build_fail
+        )
+        set "ADDON_OBJS=!ADDON_OBJS! !AOBJ!"
+    )
+)
 echo   [Build] engine/src/main.cpp -^> engine/bin/RaySeed.exe
 "%ZIG%" c++ %DEFS% %INCS% -c "engine/src/main.cpp" -o "engine/build/obj/main.o" || (
     set "FAIL_MSG=Zig C++ compile failed: engine/src/main.cpp"
     goto :build_fail
 )
-"%ZIG%" c++ -O2 engine/build/obj/main.o engine/build/obj/imgui.o engine/build/obj/imgui_draw.o engine/build/obj/imgui_tables.o engine/build/obj/imgui_widgets.o engine/build/obj/imgui_impl_win32.o engine/build/obj/imgui_impl_vulkan.o -o engine/bin/RaySeed.exe -luser32 -lgdi32 -lws2_32 -ladvapi32 -lole32 -lshell32 -limm32 -ldwmapi || (
+"%ZIG%" c++ -O2 engine/build/obj/main.o !ADDON_OBJS! engine/build/obj/imgui.o engine/build/obj/imgui_draw.o engine/build/obj/imgui_tables.o engine/build/obj/imgui_widgets.o engine/build/obj/imgui_impl_win32.o engine/build/obj/imgui_impl_vulkan.o -o engine/bin/RaySeed.exe -luser32 -lgdi32 -lws2_32 -ladvapi32 -lole32 -lshell32 -limm32 -ldwmapi || (
     set "FAIL_MSG=Zig C++ link failed: engine/bin/RaySeed.exe"
     goto :build_fail
 )
@@ -76,7 +103,7 @@ call "%VCVARS%" >nul || (
     goto :build_fail
 )
 set "DEFS=/std:c++17 /O2 /EHsc /MD /DNDEBUG /DNOMINMAX /DIMGUI_IMPL_VULKAN_NO_PROTOTYPES /DVK_USE_PLATFORM_WIN32_KHR /D_CRT_SECURE_NO_WARNINGS /utf-8"
-set "INCS=/Iengine\src /Iengine\external\vulkan_include /Iengine\external\imgui /Iengine\external\streamline\include"
+set "INCS=/Iengine\src /Iengine\include /Iengine\external /Iengine\external\vulkan_include /Iengine\external\imgui /Iengine\external\streamline\include"
 for %%f in (imgui imgui_draw imgui_tables imgui_widgets) do (
     if not exist "engine\build\obj\%%f.obj" (
         echo   [ImGui cache] %%f.cpp
@@ -95,12 +122,28 @@ for %%f in (imgui_impl_win32 imgui_impl_vulkan) do (
         )
     )
 )
+set "ADDON_OBJS="
+if exist "engine\build\addons_sources.txt" (
+    for /f "usebackq tokens=1,2 delims=|" %%a in ("engine\build\addons_sources.txt") do (
+        set "AID=%%a"
+        set "ASRC=%%b"
+        for %%n in ("%%b") do set "ASTEM=%%~nn"
+        if not exist "engine\build\addons\!AID!" mkdir "engine\build\addons\!AID!"
+        set "AOBJ=engine\build\addons\!AID!\!ASTEM!.obj"
+        echo   [Addon] !AID!\!ASTEM!.cpp
+        cl /nologo %DEFS% /Iengine\include /Iengine\external\vulkan_include /c "!ASRC!" /Fo:"!AOBJ!" || (
+            set "FAIL_MSG=MSVC addon compile failed: !AID!/!ASTEM!.cpp"
+            goto :build_fail
+        )
+        set "ADDON_OBJS=!ADDON_OBJS! "!AOBJ!""
+    )
+)
 echo   [Build] engine\src\main.cpp -^> engine\bin\RaySeed.exe
 cl /nologo %DEFS% %INCS% /c "engine\src\main.cpp" /Fo:"engine\build\obj\main.obj" || (
     set "FAIL_MSG=MSVC compile failed: engine/src/main.cpp"
     goto :build_fail
 )
-link /nologo /OUT:engine\bin\RaySeed.exe /SUBSYSTEM:CONSOLE engine\build\obj\main.obj engine\build\obj\imgui.obj engine\build\obj\imgui_draw.obj engine\build\obj\imgui_tables.obj engine\build\obj\imgui_widgets.obj engine\build\obj\imgui_impl_win32.obj engine\build\obj\imgui_impl_vulkan.obj user32.lib gdi32.lib ws2_32.lib advapi32.lib ole32.lib shell32.lib imm32.lib dwmapi.lib || (
+link /nologo /OUT:engine\bin\RaySeed.exe /SUBSYSTEM:CONSOLE engine\build\obj\main.obj !ADDON_OBJS! engine\build\obj\imgui.obj engine\build\obj\imgui_draw.obj engine\build\obj\imgui_tables.obj engine\build\obj\imgui_widgets.obj engine\build\obj\imgui_impl_win32.obj engine\build\obj\imgui_impl_vulkan.obj user32.lib gdi32.lib ws2_32.lib advapi32.lib ole32.lib shell32.lib imm32.lib dwmapi.lib || (
     set "FAIL_MSG=MSVC link failed: engine/bin/RaySeed.exe"
     goto :build_fail
 )

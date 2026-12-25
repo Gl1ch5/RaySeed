@@ -1,0 +1,8 @@
+{
+  "name": "PrototypeShowcase",
+  "windowTitle": "RaySeed Prototype Showcase",
+  "version": "1.0.0",
+  "scene": "scene.json",
+  "icon": "",
+  "fullscreen": false
+}

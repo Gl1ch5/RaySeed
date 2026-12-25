@@ -1,0 +1,8 @@
+{
+  "name": "NoclipStarter",
+  "windowTitle": "Noclip Starter",
+  "version": "1.0.0",
+  "scene": "scene.json",
+  "icon": "",
+  "fullscreen": false
+}
