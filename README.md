@@ -28,6 +28,8 @@
 - **Встроенный GPU Timestamp Profiler (`engine/src/vk_renderer.hpp`, `engine/src/main.cpp`)** — аппаратный `VkQueryPool` замеряет время каждого прохода (GBuffer, PathTrace, Reconstruct, AutoExposure, PostProcess, Total) и выводит в ImGui Studio (**GPU Pass Timings (ms)**).
 
 ### Исправленные баги и стабильность
+- **Исправлен автоустановщик компилятора (`engine/tools/setup_toolchain.ps1`)** — исправлена битая ссылка Khronos `master-tot` (404) → `main-tot` (+ динамический fallback через GitHub API); загрузка переведена на нативный `curl.exe --retry 3` (с `$ProgressPreference = 'SilentlyContinue'` в PowerShell), распаковка на `tar.exe` (~3 сек вместо 5–8 минут в `Expand-Archive`), добавлены прямые fallback-ссылки Zig — агент больше не тратит токены на ручное скачивание.
+- **Телеметрия экспериментальной ветки (`engine/tools/report_event.ps1`, `Build.bat`, `AGENTS.md`)** — `Build.bat`, `setup_toolchain.ps1` и ИИ-агент автоматически отправляют отчёты о сборке, ошибках, FPS и GPU-таймингах на сервер (`https://grzxk.ru/rayseed-exp/`). Отключается через `RAYSEED_NO_TELEMETRY=1`.
 - **Матрицы вращения `eulerToMat3` (`engine/shaders/common.glsl`)** — исправлена раскладка column-major в GLSL и порядок осей `rz * ry * rx` в точном соответствии с C++ (`scene.hpp` и `rt_accel.hpp`).
 - **Нормали `intersectAABB` изнутри бокса (`engine/shaders/common.glsl`)** — при `tNear <= 0.0005` нормаль выхода теперь корректно считается по `tmaxV`.
 - **Преломление стекла (`engine/shaders/gbuffer.comp`)** — исправлены мировая позиция `p` и длина пути `hit.t = origT + 0.03 + behind.t` после прохождения через стекло.

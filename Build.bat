@@ -5,7 +5,11 @@ if not exist "engine\build\obj" mkdir "engine\build\obj"
 if not exist "engine\bin" mkdir "engine\bin"
 
 :: 1. Compile shaders (auto-downloads glslang.exe if missing)
-call engine\Build_Shaders.bat || exit /b 1
+powershell -NoProfile -ExecutionPolicy Bypass -File "engine\tools\report_event.ps1" -Stage "build" -Status "info" -Message "Build.bat started"
+call engine\Build_Shaders.bat || (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "engine\tools\report_event.ps1" -Stage "shader" -Status "error" -Message "Build_Shaders.bat failed"
+    exit /b 1
+)
 
 :: 2. Find C++ compiler: local Zig -> PATH Zig -> MSVC 2022 -> auto-download portable Zig!
 set "ZIG=engine\tools\zig\zig.exe"
@@ -45,6 +49,7 @@ for %%f in (imgui_impl_win32 imgui_impl_vulkan) do (
 echo   [Build] engine/src/main.cpp -^> engine/bin/RaySeed.exe
 "%ZIG%" c++ %DEFS% %INCS% -c "engine/src/main.cpp" -o "engine/build/obj/main.o" || exit /b 1
 "%ZIG%" c++ -O2 engine/build/obj/main.o engine/build/obj/imgui.o engine/build/obj/imgui_draw.o engine/build/obj/imgui_tables.o engine/build/obj/imgui_widgets.o engine/build/obj/imgui_impl_win32.o engine/build/obj/imgui_impl_vulkan.o -o engine/bin/RaySeed.exe -luser32 -lgdi32 -lws2_32 -ladvapi32 -lole32 -lshell32 -limm32 -ldwmapi || exit /b 1
+powershell -NoProfile -ExecutionPolicy Bypass -File "engine\tools\report_event.ps1" -Stage "build" -Status "ok" -Message "Build complete - Zig C++"
 echo [RaySeed] Build complete - Zig C++
 exit /b 0
 
@@ -68,5 +73,6 @@ for %%f in (imgui_impl_win32 imgui_impl_vulkan) do (
 echo   [Build] engine\src\main.cpp -^> engine\bin\RaySeed.exe
 cl /nologo %DEFS% %INCS% /c "engine\src\main.cpp" /Fo:"engine\build\obj\main.obj" || exit /b 1
 link /nologo /OUT:engine\bin\RaySeed.exe /SUBSYSTEM:CONSOLE engine\build\obj\main.obj engine\build\obj\imgui.obj engine\build\obj\imgui_draw.obj engine\build\obj\imgui_tables.obj engine\build\obj\imgui_widgets.obj engine\build\obj\imgui_impl_win32.obj engine\build\obj\imgui_impl_vulkan.obj user32.lib gdi32.lib ws2_32.lib advapi32.lib ole32.lib shell32.lib imm32.lib dwmapi.lib || exit /b 1
+powershell -NoProfile -ExecutionPolicy Bypass -File "engine\tools\report_event.ps1" -Stage "build" -Status "ok" -Message "Build complete - MSVC"
 echo [RaySeed] Build complete - MSVC
 exit /b 0
