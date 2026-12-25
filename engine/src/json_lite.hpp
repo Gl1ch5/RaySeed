@@ -78,7 +78,17 @@ struct Json {
                 case '\n': out += "\\n"; break;
                 case '\r': out += "\\r"; break;
                 case '\t': out += "\\t"; break;
-                default: out += c; break;
+                case '\b': out += "\\b"; break;
+                case '\f': out += "\\f"; break;
+                default:
+                    if ((unsigned char)c < 0x20) {
+                        char buf[8];
+                        std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned int)(unsigned char)c);
+                        out += buf;
+                    } else {
+                        out += c;
+                    }
+                    break;
             }
         }
         out += "\"";
@@ -173,6 +183,38 @@ struct Json {
                         case 'n': out += '\n'; break;
                         case 'r': out += '\r'; break;
                         case 't': out += '\t'; break;
+                        case 'b': out += '\b'; break;
+                        case 'f': out += '\f'; break;
+                        case 'u': {
+                            if (i + 4 <= s.size()) {
+                                unsigned int cp = 0;
+                                bool hexOk = true;
+                                for (int k = 0; k < 4; ++k) {
+                                    char hc = s[i + k];
+                                    cp <<= 4;
+                                    if (hc >= '0' && hc <= '9') cp |= unsigned(hc - '0');
+                                    else if (hc >= 'a' && hc <= 'f') cp |= unsigned(hc - 'a' + 10);
+                                    else if (hc >= 'A' && hc <= 'F') cp |= unsigned(hc - 'A' + 10);
+                                    else { hexOk = false; break; }
+                                }
+                                if (hexOk) {
+                                    i += 4;
+                                    if (cp < 0x80) {
+                                        out += char(cp);
+                                    } else if (cp < 0x800) {
+                                        out += char(0xC0 | (cp >> 6));
+                                        out += char(0x80 | (cp & 0x3F));
+                                    } else {
+                                        out += char(0xE0 | (cp >> 12));
+                                        out += char(0x80 | ((cp >> 6) & 0x3F));
+                                        out += char(0x80 | (cp & 0x3F));
+                                    }
+                                    break;
+                                }
+                            }
+                            out += e;
+                            break;
+                        }
                         default: out += e; break;
                     }
                 } else {

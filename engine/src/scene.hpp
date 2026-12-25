@@ -294,15 +294,77 @@ public:
                 nodes[idx].aabbMax_primCount = Vec4(bMax, float(count));
                 return idx;
             }
+            auto surfArea = [](const Vec3& mn, const Vec3& mx) -> float {
+                Vec3 d = mx - mn;
+                return (d.x > 0.0f && d.y > 0.0f && d.z > 0.0f) ? 2.0f * (d.x * d.y + d.y * d.z + d.z * d.x) : 0.0f;
+            };
+            auto comp = [](const Vec3& v, int a) -> float { return a == 0 ? v.x : (a == 1 ? v.y : v.z); };
             Vec3 ext = cMax - cMin;
-            int axis = (ext.y > ext.x && ext.y >= ext.z) ? 1 : (ext.z > ext.x ? 2 : 0);
+            int bestAxis = (ext.y > ext.x && ext.y >= ext.z) ? 1 : (ext.z > ext.x ? 2 : 0);
+            float bestCost = 1e30f;
+            float bestSplit = 0.0f;
+            bool foundSah = false;
+            constexpr int NUM_BINS = 8;
+            for (int axis = 0; axis < 3; ++axis) {
+                float axLen = comp(ext, axis);
+                if (axLen < 1e-5f) continue;
+                struct Bin { Vec3 bMin{1e30f,1e30f,1e30f}, bMax{-1e30f,-1e30f,-1e30f}; int cnt = 0; };
+                Bin bins[NUM_BINS];
+                float c0 = comp(cMin, axis);
+                float invLen = float(NUM_BINS) / axLen;
+                for (int i = first; i < first + count; ++i) {
+                    int bi = std::clamp(int((comp(prims[i].centroid, axis) - c0) * invLen), 0, NUM_BINS - 1);
+                    bins[bi].cnt++;
+                    bins[bi].bMin = {std::min(bins[bi].bMin.x, prims[i].bMin.x), std::min(bins[bi].bMin.y, prims[i].bMin.y), std::min(bins[bi].bMin.z, prims[i].bMin.z)};
+                    bins[bi].bMax = {std::max(bins[bi].bMax.x, prims[i].bMax.x), std::max(bins[bi].bMax.y, prims[i].bMax.y), std::max(bins[bi].bMax.z, prims[i].bMax.z)};
+                }
+                float leftArea[NUM_BINS - 1], rightArea[NUM_BINS - 1];
+                int leftCnt[NUM_BINS - 1], rightCnt[NUM_BINS - 1];
+                Vec3 lMin(1e30f,1e30f,1e30f), lMax(-1e30f,-1e30f,-1e30f);
+                int lc = 0;
+                for (int b = 0; b < NUM_BINS - 1; ++b) {
+                    if (bins[b].cnt > 0) {
+                        lc += bins[b].cnt;
+                        lMin = {std::min(lMin.x, bins[b].bMin.x), std::min(lMin.y, bins[b].bMin.y), std::min(lMin.z, bins[b].bMin.z)};
+                        lMax = {std::max(lMax.x, bins[b].bMax.x), std::max(lMax.y, bins[b].bMax.y), std::max(lMax.z, bins[b].bMax.z)};
+                    }
+                    leftCnt[b] = lc;
+                    leftArea[b] = lc > 0 ? surfArea(lMin, lMax) : 0.0f;
+                }
+                Vec3 rMin(1e30f,1e30f,1e30f), rMax(-1e30f,-1e30f,-1e30f);
+                int rc = 0;
+                for (int b = NUM_BINS - 1; b >= 1; --b) {
+                    if (bins[b].cnt > 0) {
+                        rc += bins[b].cnt;
+                        rMin = {std::min(rMin.x, bins[b].bMin.x), std::min(rMin.y, bins[b].bMin.y), std::min(rMin.z, bins[b].bMin.z)};
+                        rMax = {std::max(rMax.x, bins[b].bMax.x), std::max(rMax.y, bins[b].bMax.y), std::max(rMax.z, bins[b].bMax.z)};
+                    }
+                    rightCnt[b - 1] = rc;
+                    rightArea[b - 1] = rc > 0 ? surfArea(rMin, rMax) : 0.0f;
+                }
+                for (int b = 0; b < NUM_BINS - 1; ++b) {
+                    if (leftCnt[b] == 0 || rightCnt[b] == 0) continue;
+                    float cost = leftArea[b] * float(leftCnt[b]) + rightArea[b] * float(rightCnt[b]);
+                    if (cost < bestCost) {
+                        bestCost = cost;
+                        bestAxis = axis;
+                        bestSplit = c0 + axLen * (float(b + 1) / float(NUM_BINS));
+                        foundSah = true;
+                    }
+                }
+            }
             int mid = first + count / 2;
-            std::nth_element(prims.begin() + first, prims.begin() + mid, prims.begin() + first + count,
-                [&](const PrimInfo& a, const PrimInfo& b) {
-                    if (axis == 0) return a.centroid.x < b.centroid.x;
-                    if (axis == 1) return a.centroid.y < b.centroid.y;
-                    return a.centroid.z < b.centroid.z;
-                });
+            if (foundSah) {
+                auto it = std::partition(prims.begin() + first, prims.begin() + first + count,
+                    [&](const PrimInfo& p) { return comp(p.centroid, bestAxis) < bestSplit; });
+                int partMid = int(it - prims.begin());
+                if (partMid > first && partMid < first + count) mid = partMid;
+            }
+            if (!foundSah || mid == first || mid == first + count) {
+                mid = first + count / 2;
+                std::nth_element(prims.begin() + first, prims.begin() + mid, prims.begin() + first + count,
+                    [&](const PrimInfo& a, const PrimInfo& b) { return comp(a.centroid, bestAxis) < comp(b.centroid, bestAxis); });
+            }
             self(self, first, mid - first);
             int rightIdx = self(self, mid, first + count - mid);
             nodes[idx].aabbMin_leftFirst = Vec4(bMin, float(rightIdx));

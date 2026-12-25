@@ -52,8 +52,11 @@ struct HdriImage {
         if (!line.empty() && line.back() == '\r') line.pop_back();
 
         int h = 0, w = 0;
+        bool flipY = false;
         if (sscanf(line.c_str(), "-Y %d +X %d", &h, &w) != 2) {
-            if (sscanf(line.c_str(), "+Y %d +X %d", &h, &w) != 2) {
+            if (sscanf(line.c_str(), "+Y %d +X %d", &h, &w) == 2) {
+                flipY = true;
+            } else {
                 std::cerr << "[Aether] Unsupported HDRI resolution header: " << line << "\n";
                 return false;
             }
@@ -110,7 +113,8 @@ struct HdriImage {
                 }
             }
 
-            float* dst = rgba.data() + size_t(y) * width * 4;
+            uint32_t outY = flipY ? (height - 1u - y) : y;
+            float* dst = rgba.data() + size_t(outY) * width * 4;
             for (uint32_t x = 0; x < width; ++x) {
                 float r, g, b;
                 rgbeToRgb(scanline[x * 4 + 0], scanline[x * 4 + 1], scanline[x * 4 + 2], scanline[x * 4 + 3], r, g, b);

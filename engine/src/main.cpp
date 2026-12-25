@@ -172,8 +172,17 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
             if (ImGui::SliderInt("Bounces", &bnc, 1, 4)) renderer.setPtBounces(bnc);
 
             const char* aovs[] = {"0: Beauty", "1: Indirect GI+Refl", "2: Spec Hit Dist", "3: Normals", "4: Albedo", "5: Roughness", "6: Direct"};
-            int dbg = scene.env.debugMode;
+            int dbg = 0;
+            { std::lock_guard<std::mutex> lk(scene.mtx); dbg = scene.env.debugMode; }
             if (ImGui::Combo("AOV", &dbg, aovs, 7)) { std::lock_guard<std::mutex> lk(scene.mtx); scene.env.debugMode = dbg; }
+        }
+        if (renderer.gpuTimingsValid && ImGui::CollapsingHeader("GPU Pass Timings (ms)")) {
+            ImGui::Text("GBuffer     : %5.2f ms", renderer.gpuMsGBuffer);
+            ImGui::Text("PathTrace   : %5.2f ms", renderer.gpuMsPathTrace);
+            ImGui::Text("Reconstruct : %5.2f ms", renderer.gpuMsReconstruct);
+            ImGui::Text("AutoExposure: %5.2f ms", renderer.gpuMsAutoExp);
+            ImGui::Text("PostProcess : %5.2f ms", renderer.gpuMsPost);
+            ImGui::Text("Total GPU   : %5.2f ms", renderer.gpuMsTotal);
         }
 
         if (ImGui::CollapsingHeader("Lighting, Sky & World", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -205,8 +214,11 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
             int tm = int(renderer.colorGrading.toneMapMode);
             if (ImGui::Combo("Tone Mapper", &tm, tms, 4)) renderer.colorGrading.toneMapMode = ToneMapMode(tm);
             ImGui::SliderFloat("EV Comp", &renderer.colorGrading.manualEV, -4.0f, 4.0f, "%+.2f");
-            ImGui::SliderFloat("Exposure", &scene.env.exposure, 0.2f, 2.5f, "%.2f");
-            ImGui::SliderFloat("Bloom", &scene.env.bloomStrength, 0.0f, 0.5f, "%.2f");
+            {
+                std::lock_guard<std::mutex> lk(scene.mtx);
+                ImGui::SliderFloat("Exposure", &scene.env.exposure, 0.2f, 2.5f, "%.2f");
+                ImGui::SliderFloat("Bloom", &scene.env.bloomStrength, 0.0f, 0.5f, "%.2f");
+            }
             ImGui::Checkbox("Auto-Exposure", &renderer.colorGrading.autoExposure);
             ImGui::SliderFloat("LUT Intensity", &renderer.colorGrading.lutIntensity, 0.0f, 1.0f, "%.2f");
         }
@@ -395,10 +407,13 @@ int main(int argc, char** argv) {
         }
 
         bool wantShot = server.screenshotRequested.exchange(false);
-        int oldDbg = scene.env.debugMode;
-        if (wantShot && server.screenshotPassOverride.load() >= 0) {
+        int oldDbg = 0;
+        {
             std::lock_guard<std::mutex> lk(scene.mtx);
-            scene.env.debugMode = server.screenshotPassOverride.load();
+            oldDbg = scene.env.debugMode;
+            if (wantShot && server.screenshotPassOverride.load() >= 0) {
+                scene.env.debugMode = server.screenshotPassOverride.load();
+            }
         }
         if (renderer.renderFrame(scene, &hud, elapsed, wantShot, drawImGui, dt)) {
             if (wantShot) {

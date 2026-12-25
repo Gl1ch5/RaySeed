@@ -79,6 +79,9 @@ public:
         running = false;
         if (listenSock != INVALID_SOCKET) { closesocket(listenSock); listenSock = INVALID_SOCKET; }
         if (worker.joinable()) worker.join();
+        for (int i = 0; i < 100 && activeClients.load() > 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
         WSACleanup();
     }
 
@@ -116,6 +119,17 @@ public:
 private:
     SOCKET listenSock = INVALID_SOCKET;
     std::thread worker;
+    std::atomic<int> activeClients{0};
+
+    static void sendAll(SOCKET s, const char* ptr, size_t len) {
+        size_t sent = 0;
+        while (sent < len) {
+            int chunk = int(std::min<size_t>(len - sent, 65536));
+            int n = send(s, ptr + sent, chunk, 0);
+            if (n <= 0) break;
+            sent += size_t(n);
+        }
+    }
 
     static void sendHttp(SOCKET s, int code, const std::string& ctype, const void* data, size_t len) {
         std::ostringstream hdr;
@@ -125,8 +139,8 @@ private:
             << "Access-Control-Allow-Origin: *\r\n"
             << "Connection: close\r\n\r\n";
         std::string h = hdr.str();
-        send(s, h.data(), int(h.size()), 0);
-        if (len > 0) send(s, reinterpret_cast<const char*>(data), int(len), 0);
+        sendAll(s, h.data(), h.size());
+        if (len > 0) sendAll(s, reinterpret_cast<const char*>(data), len);
     }
 
     static std::string handleCommand(AgentServer* self, const std::string& body) {
@@ -289,7 +303,11 @@ private:
             sockaddr_in cli{}; int clen = sizeof(cli);
             SOCKET cs = accept(listenSock, (sockaddr*)&cli, &clen);
             if (cs == INVALID_SOCKET) break;
-            std::thread([this, cs]() { handleClient(cs); }).detach();
+            activeClients.fetch_add(1);
+            std::thread([this, cs]() {
+                handleClient(cs);
+                activeClients.fetch_sub(1);
+            }).detach();
         }
     }
 };

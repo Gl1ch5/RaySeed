@@ -464,7 +464,7 @@ public:
         viewToWorld.m[2] = camRight.z;  viewToWorld.m[6] = camUp.z;  viewToWorld.m[10] = -camFwd.z; viewToWorld.m[14] = camPos.z;
         viewToWorld.m[3] = 0.0f;        viewToWorld.m[7] = 0.0f;     viewToWorld.m[11] = 0.0f;      viewToWorld.m[15] = 1.0f;
 
-        Mat4 viewToClip = Mat4::projMatrix(tanHalfFov, aspect, 0.1f, 200.0f);
+        Mat4 viewToClip = Mat4::projMatrix(tanHalfFov, aspect, 0.1f, 600.0f);
         Mat4 clipToView = Mat4::inverse(viewToClip);
         Mat4 invCurrVP  = Mat4::inverse(currViewProj);
         Mat4 invPrevVP  = Mat4::inverse(prevViewProj);
@@ -510,7 +510,7 @@ public:
         consts.cameraUp         = {camUp.x, camUp.y, camUp.z};
         consts.cameraFwd        = {camFwd.x, camFwd.y, camFwd.z};
         consts.cameraNear       = 0.1f;
-        consts.cameraFar        = 200.0f;
+        consts.cameraFar        = 600.0f;
         consts.cameraFOV        = fovRad;
         consts.cameraAspectRatio = aspect;
         consts.depthInverted    = sl::Boolean::eFalse;

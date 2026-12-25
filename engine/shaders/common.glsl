@@ -175,10 +175,11 @@ mat3 eulerToMat3(vec3 r) {
     float cx = cos(r.x), sx = sin(r.x);
     float cy = cos(r.y), sy = sin(r.y);
     float cz = cos(r.z), sz = sin(r.z);
-    mat3 rx = mat3(1, 0, 0, 0, cx, -sx, 0, sx, cx);
-    mat3 ry = mat3(cy, 0, sy, 0, 1, 0, -sy, 0, cy);
-    mat3 rz = mat3(cz, -sz, 0, sz, cz, 0, 0, 0, 1);
-    return ry * rx * rz;
+    // GLSL mat3 constructor takes columns; matches C++ Rz * Ry * Rx in scene.hpp & rt_accel.hpp
+    mat3 rx = mat3(1.0, 0.0, 0.0,  0.0, cx, sx,   0.0, -sx, cx);
+    mat3 ry = mat3(cy, 0.0, -sy,   0.0, 1.0, 0.0, sy, 0.0, cy);
+    mat3 rz = mat3(cz, sz, 0.0,    -sz, cz, 0.0,  0.0, 0.0, 1.0);
+    return rz * ry * rx;
 }
 
 // ---------------- Analytical Primitives & BVH ----------------
@@ -201,10 +202,16 @@ bool intersectAABB(vec3 ro, vec3 invRd, vec3 bMin, vec3 bMax, float tMax, out fl
     float tNear = max(max(tminV.x, tminV.y), tminV.z);
     float tFar  = min(min(tmaxV.x, tmaxV.y), tmaxV.z);
     if (tFar < max(tNear, 0.0005) || tNear > tMax) return false;
-    tHit = (tNear > 0.0005) ? tNear : tFar;
+    bool hitNear = (tNear > 0.0005);
+    tHit = hitNear ? tNear : tFar;
     if (tHit > tMax) return false;
-    vec3 s = step(tminV.yzx, tminV.xyz) * step(tminV.zxy, tminV.xyz);
-    nHit = -sign(invRd) * s;
+    if (hitNear) {
+        vec3 s = step(tminV.yzx, tminV.xyz) * step(tminV.zxy, tminV.xyz);
+        nHit = -sign(invRd) * s;
+    } else {
+        vec3 s = step(tmaxV.xyz, tmaxV.yzx) * step(tmaxV.xyz, tmaxV.zxy);
+        nHit = sign(invRd) * s;
+    }
     return true;
 }
 

@@ -2,7 +2,9 @@
 
 #define VK_NO_PROTOTYPES
 #ifdef _WIN32
-  #define VK_USE_PLATFORM_WIN32_KHR
+  #ifndef VK_USE_PLATFORM_WIN32_KHR
+    #define VK_USE_PLATFORM_WIN32_KHR
+  #endif
   #ifndef WIN32_LEAN_AND_MEAN
     #define WIN32_LEAN_AND_MEAN
   #endif
@@ -52,6 +54,15 @@ struct VkApi {
     PFN_vkCreateCommandPool vkCreateCommandPool = nullptr;
     PFN_vkDestroyCommandPool vkDestroyCommandPool = nullptr;
     PFN_vkAllocateCommandBuffers vkAllocateCommandBuffers = nullptr;
+    PFN_vkFreeCommandBuffers vkFreeCommandBuffers = nullptr;
+    PFN_vkCreateQueryPool vkCreateQueryPool = nullptr;
+    PFN_vkDestroyQueryPool vkDestroyQueryPool = nullptr;
+    PFN_vkCmdResetQueryPool vkCmdResetQueryPool = nullptr;
+    PFN_vkCmdWriteTimestamp vkCmdWriteTimestamp = nullptr;
+    PFN_vkGetQueryPoolResults vkGetQueryPoolResults = nullptr;
+    PFN_vkCreatePipelineCache vkCreatePipelineCache = nullptr;
+    PFN_vkGetPipelineCacheData vkGetPipelineCacheData = nullptr;
+    PFN_vkDestroyPipelineCache vkDestroyPipelineCache = nullptr;
     PFN_vkBeginCommandBuffer vkBeginCommandBuffer = nullptr;
     PFN_vkEndCommandBuffer vkEndCommandBuffer = nullptr;
     PFN_vkResetCommandBuffer vkResetCommandBuffer = nullptr;
@@ -234,6 +245,15 @@ struct VkApi {
         LOAD_D(vkCreateCommandPool);
         LOAD_D(vkDestroyCommandPool);
         LOAD_D(vkAllocateCommandBuffers);
+        LOAD_D(vkFreeCommandBuffers);
+        LOAD_D(vkCreateQueryPool);
+        LOAD_D(vkDestroyQueryPool);
+        LOAD_D(vkCmdResetQueryPool);
+        LOAD_D(vkCmdWriteTimestamp);
+        LOAD_D(vkGetQueryPoolResults);
+        LOAD_D(vkCreatePipelineCache);
+        LOAD_D(vkGetPipelineCacheData);
+        LOAD_D(vkDestroyPipelineCache);
         LOAD_D(vkBeginCommandBuffer);
         LOAD_D(vkEndCommandBuffer);
         LOAD_D(vkResetCommandBuffer);

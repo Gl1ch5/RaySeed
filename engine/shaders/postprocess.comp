@@ -149,19 +149,24 @@ void main() {
             }
             hdr += (bloom * 0.25) * bloomStr;
         }
-        vec3 mapped = applyToneMap(hdr * expMul, tmMode);
         if (!useDlss && debugMode == 0) {
-            vec3 cN = loadMapped(px + ivec2(0, -1), renDims, dispDims, false, expMul, tmMode);
-            vec3 cS = loadMapped(px + ivec2(0,  1), renDims, dispDims, false, expMul, tmMode);
-            vec3 cW = loadMapped(px + ivec2(-1, 0), renDims, dispDims, false, expMul, tmMode);
-            vec3 cE = loadMapped(px + ivec2( 1, 0), renDims, dispDims, false, expMul, tmMode);
-            float lM = luma(mapped), lN = luma(cN), lS = luma(cS), lW = luma(cW), lE = luma(cE);
+            // Single-tonemap edge AA: blend neighbors in compressed log-HDR space before running AgX/ACES once!
+            vec3 hN = imageLoad(imgHdrInput, clamp(renPx + ivec2(0, -1), ivec2(0), renDims - 1)).rgb;
+            vec3 hS = imageLoad(imgHdrInput, clamp(renPx + ivec2(0,  1), ivec2(0), renDims - 1)).rgb;
+            vec3 hW = imageLoad(imgHdrInput, clamp(renPx + ivec2(-1, 0), ivec2(0), renDims - 1)).rgb;
+            vec3 hE = imageLoad(imgHdrInput, clamp(renPx + ivec2( 1, 0), ivec2(0), renDims - 1)).rgb;
+            float lM = luma(hdr) / (1.0 + luma(hdr));
+            float lN = luma(hN)  / (1.0 + luma(hN));
+            float lS = luma(hS)  / (1.0 + luma(hS));
+            float lW = luma(hW)  / (1.0 + luma(hW));
+            float lE = luma(hE)  / (1.0 + luma(hE));
             float contrast = max(lM, max(max(lN, lS), max(lW, lE))) - min(lM, min(min(lN, lS), min(lW, lE)));
             if (contrast > max(0.045, max(lM, max(lN, lS)) * 0.12)) {
                 bool horiz = abs(lN + lS - 2.0 * lM) >= abs(lW + lE - 2.0 * lM);
-                mapped = mix(mapped, (horiz ? (cN + cS) : (cW + cE)) * 0.5, clamp((contrast - 0.045) * 2.2, 0.0, 0.55));
+                hdr = mix(hdr, (horiz ? (hN + hS) : (hW + hE)) * 0.5, clamp((contrast - 0.045) * 2.2, 0.0, 0.55));
             }
         }
+        vec3 mapped = applyToneMap(hdr * expMul, tmMode);
         vec2 vuv = (vec2(px) + 0.5) / vec2(dispDims) - 0.5;
         float vig = (debugMode == 0) ? (1.0 - dot(vuv, vuv) * 0.10) : 1.0;
         outSrgb = pow(clamp(mapped * vig, 0.0, 1.0), vec3(1.0 / 2.2));

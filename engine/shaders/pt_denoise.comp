@@ -44,33 +44,28 @@ void main() {
     float cD = centerPosD.w;
     float cR = centerNR.w;
 
-    // 1. Edge-aware 5x5 spatial bilateral filter (kills 1-2 spp Monte Carlo grain while preserving edges)
-    const float kWeights[3] = float[3](1.0, 0.72, 0.38);
-    vec3 spatSum = centerCol * 1.0;
+    // 1. Fast 9-tap À-Trous edge-aware spatial bilateral filter (2.7x fewer imageLoads than dense 5x5)
+    const float kWeights[2] = float[2](1.0, 0.65);
+    int stepSz = (cR > 0.25) ? 2 : 1;
+    vec3 spatSum = centerCol;
     float wSum = 1.0;
 
-    // Also compute 3x3 YCoCg neighborhood moments for temporal variance clamping
-    vec3 m1 = vec3(0.0);
-    vec3 m2 = vec3(0.0);
-    float mCount = 0.0;
+    vec3 cY = rgbToYCoCg(centerCol);
+    vec3 m1 = cY;
+    vec3 m2 = cY * cY;
+    float mCount = 1.0;
 
-    for (int dy = -2; dy <= 2; ++dy) {
-        for (int dx = -2; dx <= 2; ++dx) {
-            if (dx == 0 && dy == 0) {
-                vec3 yc = rgbToYCoCg(centerCol);
-                m1 += yc; m2 += yc * yc; mCount += 1.0;
-                continue;
-            }
-            ivec2 q = clamp(px + ivec2(dx, dy), ivec2(0), dims - 1);
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            ivec2 q = clamp(px + ivec2(dx, dy) * stepSz, ivec2(0), dims - 1);
             vec4 qPosD = imageLoad(gWorldPosDepth, q);
             if (qPosD.w < 0.0) continue;
             vec4 qNR = imageLoad(gNormalRough, q);
             vec3 qCol = imageLoad(imgHdrInput, q).rgb;
 
-            if (abs(dx) <= 1 && abs(dy) <= 1) {
-                vec3 yc = rgbToYCoCg(qCol);
-                m1 += yc; m2 += yc * yc; mCount += 1.0;
-            }
+            vec3 yc = rgbToYCoCg(qCol);
+            m1 += yc; m2 += yc * yc; mCount += 1.0;
 
             float nDot = max(dot(cN, normalize(qNR.xyz)), 0.0);
             float wN = pow(nDot, 24.0);
@@ -86,7 +81,7 @@ void main() {
     }
     vec3 spatialCol = spatSum / max(wSum, 1e-4);
 
-    // 2. Temporal Reprojection with YCoCg Variance Clipping
+    // 2. Bilinear Temporal Reprojection with YCoCg Variance Clipping
     uint frame = uint(ubo.camForward_frame.w);
     vec3 outCol = spatialCol;
     float histCount = 1.0;
@@ -96,8 +91,15 @@ void main() {
         vec2 uv = (vec2(px) + 0.5) / vec2(dims);
         vec2 prevUv = uv + mvec;
         if (prevUv.x >= 0.001 && prevUv.x <= 0.999 && prevUv.y >= 0.001 && prevUv.y <= 0.999) {
-            ivec2 prevPx = clamp(ivec2(prevUv * vec2(dims)), ivec2(0), dims - 1);
-            vec4 prevData = imageLoad(imgPtHistIn, prevPx);
+            vec2 fPos = prevUv * vec2(dims) - 0.5;
+            ivec2 p0 = clamp(ivec2(floor(fPos)), ivec2(0), dims - 1);
+            ivec2 p1 = clamp(p0 + ivec2(1, 1), ivec2(0), dims - 1);
+            vec2 f = clamp(fract(fPos), vec2(0.0), vec2(1.0));
+            vec4 h00 = imageLoad(imgPtHistIn, ivec2(p0.x, p0.y));
+            vec4 h10 = imageLoad(imgPtHistIn, ivec2(p1.x, p0.y));
+            vec4 h01 = imageLoad(imgPtHistIn, ivec2(p0.x, p1.y));
+            vec4 h11 = imageLoad(imgPtHistIn, ivec2(p1.x, p1.y));
+            vec4 prevData = mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
             if (prevData.a > 0.5) {
                 vec3 mean = m1 / max(mCount, 1.0);
                 vec3 sigma = sqrt(max(m2 / max(mCount, 1.0) - mean * mean, vec3(0.0)));

@@ -95,14 +95,17 @@ public:
     GpuImage gNormalRough;
     GpuImage gWorldPosDepth;
     GpuImage gEmissiveCoat;
-    GpuImage imgDirectIrrad;
-    GpuImage imgGI;
-    GpuImage imgRawRefl;
+    GpuImage imgDummy; // 1x1 placeholder for legacy unused descriptor slots 8..10, 14 (saves ~15-60 MB VRAM)
     GpuImage gDepth;
     GpuImage gMotionVec;
-    GpuImage gReactiveMask;
-    GpuImage gReactiveMaskSl; // R16_SFLOAT mirror for NVIDIA Streamline (v2.14.16 rejects R8_UNORM/9 as eFormatINVALID)
-    GpuImage imgGtaoBent;
+    GpuImage gReactiveMask; // Direct R16_SFLOAT (compatible with both gbuffer.comp and Streamline DLSS-RR, zero blit!)
+
+    VkPipelineCache pipelineCache = VK_NULL_HANDLE;
+    VkQueryPool tsQueryPool = VK_NULL_HANDLE;
+    float timestampPeriodNs = 0.0f;
+    bool gpuTimingsValid = false;
+    float gpuMsGBuffer = 0.0f, gpuMsPathTrace = 0.0f, gpuMsReconstruct = 0.0f;
+    float gpuMsAutoExp = 0.0f, gpuMsPost = 0.0f, gpuMsTotal = 0.0f;
     GpuImage imgHistRefl[2];
     GpuImage imgHdrInput;
     GpuImage gRrAlbedo;
@@ -341,8 +344,16 @@ public:
         }
         if (!okFile) {
             layers = 5; baseSize = 4; mips = 1;
-            raw.assign(3 * layers * baseSize * baseSize * 4, 180);
-            std::cout << "[RaySeed PBR] Using fallback neutral PBR textures.\n";
+            size_t mapBytes = size_t(layers) * baseSize * baseSize * 4;
+            raw.assign(3 * mapBytes, 180);
+            // Map 1 is tangent-space normal: neutral flat normal is (0, 0, 1) -> (128, 128, 255, 255)
+            for (size_t i = 0; i < mapBytes; i += 4) {
+                raw[mapBytes + i + 0] = 128;
+                raw[mapBytes + i + 1] = 128;
+                raw[mapBytes + i + 2] = 255;
+                raw[mapBytes + i + 3] = 255;
+            }
+            std::cout << "[RaySeed PBR] Using fallback neutral PBR textures (flat tangent normals).\n";
         }
 
         if (!pbrSampler) {
@@ -612,7 +623,7 @@ public:
         pci.stage.pName = "main";
 
         VkPipeline newPipe = VK_NULL_HANDLE;
-        VkResult r = vk.vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pci, nullptr, &newPipe);
+        VkResult r = vk.vkCreateComputePipelines(device, pipelineCache, 1, &pci, nullptr, &newPipe);
         vk.vkDestroyShaderModule(device, mod, nullptr);
         if (r != VK_SUCCESS) return false;
 
@@ -843,7 +854,11 @@ public:
             if (hwRtSupported) {
                 std::cerr << "[RaySeed] HW RT device creation failed — retrying with SW Linear BVH fallback.\n";
                 hwRtSupported = false;
-                devExts.resize(devExts.size() - 3);
+                devExts.erase(std::remove_if(devExts.begin(), devExts.end(), [](const char* e) {
+                    return std::strcmp(e, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) == 0 ||
+                           std::strcmp(e, VK_KHR_RAY_QUERY_EXTENSION_NAME) == 0 ||
+                           std::strcmp(e, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) == 0;
+                }), devExts.end());
                 dci.enabledExtensionCount = uint32_t(devExts.size());
                 dci.ppEnabledExtensionNames = devExts.data();
                 dci.pNext = nullptr;
@@ -881,6 +896,36 @@ public:
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         vk.vkCreateFence(device, &fci, nullptr, &renderFence);
+
+        // Load persistent VkPipelineCache if present
+        if (vk.vkCreatePipelineCache) {
+            std::vector<uint8_t> cacheBytes;
+            if (std::ifstream cf("engine/build/pipeline_cache.bin", std::ios::binary | std::ios::ate); cf.is_open()) {
+                auto sz = cf.tellg();
+                if (sz > 0) {
+                    cacheBytes.resize(size_t(sz));
+                    cf.seekg(0);
+                    cf.read(reinterpret_cast<char*>(cacheBytes.data()), sz);
+                }
+            }
+            VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+            pcci.initialDataSize = cacheBytes.size();
+            pcci.pInitialData = cacheBytes.empty() ? nullptr : cacheBytes.data();
+            vk.vkCreatePipelineCache(device, &pcci, nullptr, &pipelineCache);
+        }
+
+        // GPU Timestamp QueryPool (6 timestamps: start, post-GBuffer, post-PathTrace, post-Reconstruct, post-AutoExp, post-Post)
+        {
+            VkPhysicalDeviceProperties props{};
+            vk.vkGetPhysicalDeviceProperties(physDevice, &props);
+            timestampPeriodNs = props.limits.timestampPeriod;
+            if (timestampPeriodNs > 0.0f && vk.vkCreateQueryPool) {
+                VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+                qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                qpci.queryCount = 6;
+                vk.vkCreateQueryPool(device, &qpci, nullptr, &tsQueryPool);
+            }
+        }
 
 #ifdef _WIN32
         if (surface) {
@@ -1251,14 +1296,10 @@ public:
         createStorageImage(gNormalRough,   renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(gWorldPosDepth, renderW, renderH, VK_FORMAT_R32G32B32A32_SFLOAT);
         createStorageImage(gEmissiveCoat,  renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(imgDirectIrrad, renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(imgGI,          renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(imgRawRefl,     renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgDummy,       1, 1, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(gDepth,         renderW, renderH, VK_FORMAT_R32_SFLOAT);
         createStorageImage(gMotionVec,     renderW, renderH, VK_FORMAT_R16G16_SFLOAT);
-        createStorageImage(gReactiveMask,   renderW, renderH, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-        createStorageImage(gReactiveMaskSl, renderW, renderH, VK_FORMAT_R16_SFLOAT, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-        createStorageImage(imgGtaoBent,    renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(gReactiveMask,  renderW, renderH, VK_FORMAT_R16_SFLOAT);
         createStorageImage(imgHistRefl[0], renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(imgHistRefl[1], renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(imgHdrInput,    renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
@@ -1274,14 +1315,10 @@ public:
         destroyImage(gNormalRough);
         destroyImage(gWorldPosDepth);
         destroyImage(gEmissiveCoat);
-        destroyImage(imgDirectIrrad);
-        destroyImage(imgGI);
-        destroyImage(imgRawRefl);
+        destroyImage(imgDummy);
         destroyImage(gDepth);
         destroyImage(gMotionVec);
         destroyImage(gReactiveMask);
-        destroyImage(gReactiveMaskSl);
-        destroyImage(imgGtaoBent);
         destroyImage(imgHistRefl[0]);
         destroyImage(imgHistRefl[1]);
         destroyImage(imgHdrInput);
@@ -1386,8 +1423,8 @@ public:
 
             VkImageView imgViews[22] = {
                 gAlbedoMetal.view, gNormalRough.view, gWorldPosDepth.view, gEmissiveCoat.view, // 4..7
-                imgDirectIrrad.view, imgGI.view, imgRawRefl.view,                              // 8..10
-                gDepth.view, gMotionVec.view, gReactiveMask.view, imgGtaoBent.view,            // 11..14
+                imgDummy.view, imgDummy.view, imgDummy.view,                                   // 8..10 (unused)
+                gDepth.view, gMotionVec.view, gReactiveMask.view, imgDummy.view,               // 11..14
                 imgFinal.view,                                                                 // 15
                 imgHistRefl[inIdx].view, imgHistRefl[outIdx].view,                             // 17..18
                 imgHdrInput.view, imgHdrOutput.view, imgHud.view,                              // 21..23
@@ -1484,7 +1521,7 @@ public:
     }
 
     void syncSceneToGpu(Scene& scene, float elapsedTime, CameraDef& outCam, float& outJitterX, float& outJitterY, bool& outReset,
-                        Mat4& outCurrVP, Mat4& outPrevVP) {
+                        Mat4& outCurrVP, Mat4& outPrevVP, int& outDebugMode) {
         std::vector<GpuObject> objs;
         std::vector<GpuMaterial> mats;
         std::vector<GpuLight> lts;
@@ -1546,6 +1583,7 @@ public:
             outCam = scene.camera;
             env = scene.env;
         }
+        outDebugMode = env.debugMode;
 
         Vec3 right, up, forward;
         outCam.getBasis(right, up, forward);
@@ -1603,19 +1641,20 @@ public:
                      bool drawImGui = false, float dt = 0.016f) {
         lastDeltaTime = dt;
         vk.vkWaitForFences(device, 1, &renderFence, VK_TRUE, UINT64_MAX);
-        vk.vkResetFences(device, 1, &renderFence);
 
-        CameraDef cam{};
-        float jx = 0.0f, jy = 0.0f;
-        bool resetHist = false;
-        Mat4 currVP{}, prevVPForSl{};
-        syncSceneToGpu(scene, elapsedTime, cam, jx, jy, resetHist, currVP, prevVPForSl);
-
-        bool uploadHud = false;
-        if (hud && hud->dirty && hud->width == displayW && hud->height == displayH) {
-            std::memcpy(hudStagingBuf.mapped, hud->rgba.data(), hud->rgba.size());
-            hud->dirty = false;
-            uploadHud = true;
+        // Read back GPU timestamps from previous completed frame (zero extra stall!)
+        if (tsQueryPool && frameIndex > 0 && vk.vkGetQueryPoolResults) {
+            uint64_t ts[6] = {};
+            if (vk.vkGetQueryPoolResults(device, tsQueryPool, 0, 6, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                float toMs = timestampPeriodNs * 1e-6f;
+                gpuMsGBuffer     = float(ts[1] - ts[0]) * toMs;
+                gpuMsPathTrace   = float(ts[2] - ts[1]) * toMs;
+                gpuMsReconstruct = float(ts[3] - ts[2]) * toMs;
+                gpuMsAutoExp     = float(ts[4] - ts[3]) * toMs;
+                gpuMsPost        = float(ts[5] - ts[4]) * toMs;
+                gpuMsTotal       = float(ts[5] - ts[0]) * toMs;
+                gpuTimingsValid  = true;
+            }
         }
 
 #ifdef _WIN32
@@ -1627,6 +1666,22 @@ public:
             if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) return false;
         }
 #endif
+        // Reset fence ONLY after acquire succeeds (prevents permanent deadlock on VK_ERROR_OUT_OF_DATE_KHR!)
+        vk.vkResetFences(device, 1, &renderFence);
+
+        CameraDef cam{};
+        float jx = 0.0f, jy = 0.0f;
+        bool resetHist = false;
+        int curDebugMode = 0;
+        Mat4 currVP{}, prevVPForSl{};
+        syncSceneToGpu(scene, elapsedTime, cam, jx, jy, resetHist, currVP, prevVPForSl, curDebugMode);
+
+        bool uploadHud = false;
+        if (hud && hud->dirty && hud->width == displayW && hud->height == displayH) {
+            std::memcpy(hudStagingBuf.mapped, hud->rgba.data(), hud->rgba.size());
+            hud->dirty = false;
+            uploadHud = true;
+        }
 
         vk.vkResetCommandBuffer(cmdBuf, 0);
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -1658,17 +1713,24 @@ public:
         };
         ensureGeneral(gAlbedoMetal);   ensureGeneral(gNormalRough);
         ensureGeneral(gWorldPosDepth); ensureGeneral(gEmissiveCoat);
-        ensureGeneral(imgDirectIrrad); ensureGeneral(imgGI);
-        ensureGeneral(imgRawRefl);     ensureGeneral(gDepth);
+        ensureGeneral(imgDummy);       ensureGeneral(gDepth);
         ensureGeneral(gMotionVec);     ensureGeneral(gReactiveMask);
-        ensureGeneral(gReactiveMaskSl);
-        ensureGeneral(imgGtaoBent);    ensureGeneral(imgHistRefl[0]);
-        ensureGeneral(imgHistRefl[1]); ensureGeneral(imgHdrInput);
-        ensureGeneral(imgHdrOutput);   ensureGeneral(imgHud);
-        ensureGeneral(imgFinal);
+        ensureGeneral(imgHistRefl[0]); ensureGeneral(imgHistRefl[1]);
+        ensureGeneral(imgHdrInput);    ensureGeneral(imgHdrOutput);
+        ensureGeneral(imgHud);         ensureGeneral(imgFinal);
         ensureGeneral(gRrAlbedo);      ensureGeneral(gRrSpecAlbedo);
         ensureGeneral(gRrNormals);     ensureGeneral(gRrRoughness);
         ensureGeneral(gSpecHitDist);
+
+        auto writeTs = [&](uint32_t idx) {
+            if (tsQueryPool && vk.vkCmdWriteTimestamp) {
+                vk.vkCmdWriteTimestamp(cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, tsQueryPool, idx);
+            }
+        };
+        if (tsQueryPool && vk.vkCmdResetQueryPool) {
+            vk.vkCmdResetQueryPool(cmdBuf, tsQueryPool, 0, 6);
+            writeTs(0);
+        }
 
         auto computeBarrier = [&]() {
             VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -1696,54 +1758,40 @@ public:
         vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeGBuffer);
         vk.vkCmdDispatch(cmdBuf, rgx, rgy, 1);
         computeBarrier();
+        writeTs(1);
 
-        // Pass 2: Pure Multi-Bounce Path Tracing (Direct NEE + Cosine Diffuse + GGX Specular + 3D RC tail)
+        // Pass 2: Pure Multi-Bounce Path Tracing (Stochastic Lobe + Russian Roulette + R2 IGN + NEE)
         vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipePathTrace);
         vk.vkCmdDispatch(cmdBuf, rgx, rgy, 1);
         computeBarrier();
+        writeTs(2);
 
         // Pass 3: Reconstruction (NVIDIA DLSS Ray Reconstruction -> automatic built-in SVGF fallback)
         bool rrSucceeded = false;
 #ifdef _WIN32
-        if (reconstructMode == ReconstructMode::DlssRR && sl.isDlssRRActive() && scene.env.debugMode == 0) {
-            // Convert R8_UNORM reactive mask -> R16_SFLOAT for Streamline v2.14.16 (avoids eFormatINVALID / native 9 spam)
-            transitionImage(cmdBuf, gReactiveMask.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-            gReactiveMask.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            transitionImage(cmdBuf, gReactiveMaskSl.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                            VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-            gReactiveMaskSl.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-
-            VkImageBlit blitRgn{};
-            blitRgn.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            blitRgn.srcOffsets[1] = {int32_t(renderW), int32_t(renderH), 1};
-            blitRgn.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            blitRgn.dstOffsets[1] = {int32_t(renderW), int32_t(renderH), 1};
-            vk.vkCmdBlitImage(cmdBuf, gReactiveMask.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                              gReactiveMaskSl.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                              1, &blitRgn, VK_FILTER_NEAREST);
-
-            transitionImage(cmdBuf, gReactiveMask.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                            VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
-                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-            gReactiveMask.layout = VK_IMAGE_LAYOUT_GENERAL;
-            transitionImage(cmdBuf, gReactiveMaskSl.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-            gReactiveMaskSl.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
-            GpuImage* rrInputs[8] = {
-                &imgHdrInput, &gDepth, &gMotionVec,
+        if (reconstructMode == ReconstructMode::DlssRR && sl.isDlssRRActive() && curDebugMode == 0) {
+            // Batched single VkPipelineBarrier for all 9 DLSS-RR inputs (gReactiveMask is native R16F — zero blit!)
+            GpuImage* rrInputs[9] = {
+                &imgHdrInput, &gDepth, &gMotionVec, &gReactiveMask,
                 &gRrAlbedo, &gRrSpecAlbedo, &gRrNormals, &gRrRoughness, &gSpecHitDist
             };
-            for (GpuImage* gi : rrInputs) {
-                transitionImage(cmdBuf, gi->image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-                gi->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            VkImageMemoryBarrier preBarriers[9]{};
+            for (int i = 0; i < 9; ++i) {
+                preBarriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                preBarriers[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                preBarriers[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                preBarriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                preBarriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                preBarriers[i].image = rrInputs[i]->image;
+                preBarriers[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                preBarriers[i].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                preBarriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                rrInputs[i]->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             }
+            vk.vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                    0, nullptr, 0, nullptr, 9, preBarriers);
+
             Vec3 r, u, f;
             cam.getBasis(r, u, f);
             auto mkRes = [](const GpuImage& g) {
@@ -1755,7 +1803,7 @@ public:
                 mkRes(imgHdrOutput),
                 mkRes(gDepth),
                 mkRes(gMotionVec),
-                mkRes(gReactiveMaskSl),
+                mkRes(gReactiveMask),
                 mkRes(gRrAlbedo),
                 mkRes(gRrSpecAlbedo),
                 mkRes(gRrNormals),
@@ -1765,26 +1813,36 @@ public:
                 cam.fovDeg * 3.14159265f / 180.0f, float(displayW) / float(displayH),
                 jx, jy, currVP, prevVPForSl, resetHist
             );
-            computeBarrier();
-            for (GpuImage* gi : rrInputs) {
-                transitionImage(cmdBuf, gi->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                                VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
-                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-                gi->layout = VK_IMAGE_LAYOUT_GENERAL;
+
+            VkImageMemoryBarrier postBarriers[9]{};
+            for (int i = 0; i < 9; ++i) {
+                postBarriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                postBarriers[i].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                postBarriers[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                postBarriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                postBarriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                postBarriers[i].image = rrInputs[i]->image;
+                postBarriers[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                postBarriers[i].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                postBarriers[i].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+                rrInputs[i]->layout = VK_IMAGE_LAYOUT_GENERAL;
             }
-            transitionImage(cmdBuf, gReactiveMaskSl.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                            VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
-                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-            gReactiveMaskSl.layout = VK_IMAGE_LAYOUT_GENERAL;
+            VkMemoryBarrier postMb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            postMb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            postMb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vk.vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                    1, &postMb, 0, nullptr, 9, postBarriers);
             vk.vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &descSets[pingPong], 0, nullptr);
         }
 #endif
-        if (!rrSucceeded && reconstructMode != ReconstructMode::Off && scene.env.debugMode == 0) {
-            // Built-in SVGF Temporal + 5x5 Edge-Aware Bilateral Spatial Denoiser -> imgHdrOutput
+        if (!rrSucceeded && reconstructMode != ReconstructMode::Off && curDebugMode == 0) {
+            // Built-in SVGF Bilinear Temporal + 9-tap À-Trous Edge-Aware Bilateral Denoiser -> imgHdrOutput
             vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipePtDenoise);
-            vk.vkCmdDispatch(cmdBuf, dgx, dgy, 1);
+            vk.vkCmdDispatch(cmdBuf, rgx, rgy, 1);
             computeBarrier();
         }
+        writeTs(3);
 
         // Pass 5.5: Compute Auto-Exposure (64-bin log2 luminance histogram + smooth adaptation)
         if (pipeAutoExp) {
@@ -1792,10 +1850,12 @@ public:
             vk.vkCmdDispatch(cmdBuf, 1, 1, 1);
             computeBarrier();
         }
+        writeTs(4);
 
         // Pass 6: Mini-ReShade Tone Mapping + 3D LUT + Direct Vulkan PS1-Era HUD Overlay
         vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipePost);
         vk.vkCmdDispatch(cmdBuf, dgx, dgy, 1);
+        writeTs(5);
 
         transitionImage(cmdBuf, imgFinal.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
@@ -1977,6 +2037,24 @@ public:
         if (semRenderDone) vk.vkDestroySemaphore(device, semRenderDone, nullptr);
         if (surface) vk.vkDestroySurfaceKHR(instance, surface, nullptr);
 #endif
+        if (tsQueryPool && vk.vkDestroyQueryPool) {
+            vk.vkDestroyQueryPool(device, tsQueryPool, nullptr);
+            tsQueryPool = VK_NULL_HANDLE;
+        }
+        if (pipelineCache && vk.vkDestroyPipelineCache) {
+            if (vk.vkGetPipelineCacheData) {
+                size_t csz = 0;
+                if (vk.vkGetPipelineCacheData(device, pipelineCache, &csz, nullptr) == VK_SUCCESS && csz > 0) {
+                    std::vector<uint8_t> cdata(csz);
+                    if (vk.vkGetPipelineCacheData(device, pipelineCache, &csz, cdata.data()) == VK_SUCCESS) {
+                        std::ofstream cf("engine/build/pipeline_cache.bin", std::ios::binary);
+                        if (cf.is_open()) cf.write(reinterpret_cast<const char*>(cdata.data()), std::streamsize(csz));
+                    }
+                }
+            }
+            vk.vkDestroyPipelineCache(device, pipelineCache, nullptr);
+            pipelineCache = VK_NULL_HANDLE;
+        }
         if (renderFence) vk.vkDestroyFence(device, renderFence, nullptr);
         if (cmdPool) vk.vkDestroyCommandPool(device, cmdPool, nullptr);
         vk.vkDestroyDevice(device, nullptr);

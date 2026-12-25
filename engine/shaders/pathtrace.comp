@@ -48,7 +48,8 @@ void evalDirectNEE(vec3 p, vec3 N, vec3 V, vec3 F0, float rough,
     vec3 sunRad = ubo.sunColor_fogDensity.rgb * ubo.sunDir_intensity.w;
     float NdotV = max(dot(N, V), 0.001);
     float ndl = max(dot(N, sunDir), 0.0);
-    if (ndl > 0.001 && !traceShadow(p + N * 0.015, sunDir, 120.0)) {
+    float sunMaxT = max(ubo.worldParams.x, 250.0);
+    if (ndl > 0.001 && !traceShadow(p + N * 0.015, sunDir, sunMaxT)) {
         outDiff += sunRad * ndl * INV_PI;
         vec3 H = normalize(V + sunDir);
         float D = distributionGGX(N, H, max(rough, 0.04));
@@ -154,7 +155,13 @@ vec3 traceIndirectPath(vec3 ro, vec3 rd, int maxBounces, inout uint seed, out fl
         }
         ro = hp + hn * 0.015;
         throughput = min(throughput, vec3(2.0));
-        if (max(throughput.r, max(throughput.g, throughput.b)) < 0.01) break;
+        float maxTp = max(throughput.r, max(throughput.g, throughput.b));
+        if (maxTp < 0.01) break;
+        if (b >= 1) {
+            float rrProb = clamp(maxTp, 0.15, 0.95);
+            if (rand01(seed) > rrProb) break;
+            throughput /= rrProb;
+        }
     }
     return min(rad, vec3(16.0));
 }
@@ -202,44 +209,55 @@ void main() {
     vec3 directDiff, directSpec;
     evalDirectNEE(p, N, V, F0, rough, directDiff, directSpec);
 
+    float NdotV = clamp(dot(N, V), 0.0, 1.0);
+    vec3 F = F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(1.0 - NdotV, 5.0);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+
+    float diffWeight = max(kD.r * albedo.r, max(kD.g * albedo.g, kD.b * albedo.b)) * ubo.skyTop_giStrength.w;
+    float specWeight = max(F.r, max(F.g, F.b)) * ubo.skyHorizon_reflStr.w;
+    bool skipDiff = (diffWeight < 0.005);
+    bool skipSpec = (specWeight < 0.035 && rough > 0.55);
+    float pSpec = skipDiff ? 1.0 : (skipSpec ? 0.0 : clamp(specWeight / max(diffWeight + specWeight, 1e-4), 0.15, 0.85));
+
     vec3 diffAccum = vec3(0.0);
     vec3 specAccum = vec3(0.0);
     float specDistAccum = 0.0;
+    float specSamples = 0.0;
 
     uint seed = hashU32(uint(px.x) * 1973u + uint(px.y) * 9277u + frame * 26699u + 911u);
-    float ignBase = ignNoise(vec2(px), frame);
+    float ign1 = ignNoise(vec2(px), frame);
+    float ign2 = ignNoise(vec2(px) + vec2(17.0, 31.0), frame);
 
     for (int s = 0; s < spp; ++s) {
-        float u1 = fract(ignBase + (float(s) + 0.5) / float(spp));
-        float u2 = rand01(seed);
-        float u3 = fract(ignBase + 0.381966 + (float(s) + 0.5) / float(spp));
-        float u4 = rand01(seed);
+        // R2 low-discrepancy quasi-random sequence + IGN spatiotemporal offset
+        float u1 = fract(ign1 + float(s) * 0.7548776662);
+        float u2 = fract(ign2 + float(s) * 0.5698402909);
+        float uLobe = fract(ign1 * 1.6180339 + (float(s) + 0.5) / float(spp));
 
-        vec3 diffDir = sampleCosineHemisphere(N, u1, u2);
-        float dHit = 0.0;
-        diffAccum += traceIndirectPath(p + N * 0.015, diffDir, maxBounces, seed, dHit);
-
-        vec3 specDir;
-        if (rough < 0.04) {
-            specDir = reflect(-V, N);
+        if (uLobe < pSpec) {
+            vec3 specDir;
+            if (rough < 0.04) {
+                specDir = reflect(-V, N);
+            } else {
+                vec3 H = sampleGGXHalfVector(N, rough, u1, u2);
+                specDir = reflect(-V, H);
+                if (dot(specDir, N) <= 0.001) specDir = reflect(-V, N);
+            }
+            float sHit = MAX_DIST;
+            specAccum += traceIndirectPath(p + N * 0.015, specDir, maxBounces, seed, sHit) / max(pSpec, 0.15);
+            specDistAccum += sHit;
+            specSamples += 1.0;
         } else {
-            vec3 H = sampleGGXHalfVector(N, rough, u3, u4);
-            specDir = reflect(-V, H);
-            if (dot(specDir, N) <= 0.001) specDir = reflect(-V, N);
+            vec3 diffDir = sampleCosineHemisphere(N, u1, u2);
+            float dHit = 0.0;
+            diffAccum += traceIndirectPath(p + N * 0.015, diffDir, maxBounces, seed, dHit) / max(1.0 - pSpec, 0.15);
         }
-        float sHit = MAX_DIST;
-        specAccum += traceIndirectPath(p + N * 0.015, specDir, maxBounces, seed, sHit);
-        specDistAccum += sHit;
     }
 
     float invSpp = 1.0 / float(spp);
     vec3 diffGI = diffAccum * invSpp * ubo.skyTop_giStrength.w;
     vec3 specRefl = specAccum * invSpp * ubo.skyHorizon_reflStr.w;
-    float specHitDist = specDistAccum * invSpp;
-
-    float NdotV = clamp(dot(N, V), 0.0, 1.0);
-    vec3 F = F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(1.0 - NdotV, 5.0);
-    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    float specHitDist = (specSamples > 0.5) ? (specDistAccum / specSamples) : MAX_DIST;
 
     vec3 hdr = albedo * kD * (directDiff + diffGI) + directSpec * ubo.worldParams.z + specRefl * F + emissive;
 

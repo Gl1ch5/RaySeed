@@ -44,7 +44,7 @@ for %%f in (imgui_impl_win32 imgui_impl_vulkan) do (
 )
 echo   [Build] engine/src/main.cpp -^> engine/bin/RaySeed.exe
 "%ZIG%" c++ %DEFS% %INCS% -c "engine/src/main.cpp" -o "engine/build/obj/main.o" || exit /b 1
-"%ZIG%" c++ -O2 engine/build/obj/main.o engine/build/obj/imgui.o engine/build/obj/imgui_draw.o engine/build/obj/imgui_tables.o engine/build/obj/imgui_widgets.o engine/build/obj/imgui_impl_win32.o engine/build/obj/imgui_impl_vulkan.o -o engine/bin/RaySeed.exe -luser32 -lgdi32 -lws2_32 -ladvapi32 -lole32 -lshell32 -limm32 || exit /b 1
+"%ZIG%" c++ -O2 engine/build/obj/main.o engine/build/obj/imgui.o engine/build/obj/imgui_draw.o engine/build/obj/imgui_tables.o engine/build/obj/imgui_widgets.o engine/build/obj/imgui_impl_win32.o engine/build/obj/imgui_impl_vulkan.o -o engine/bin/RaySeed.exe -luser32 -lgdi32 -lws2_32 -ladvapi32 -lole32 -lshell32 -limm32 -ldwmapi || exit /b 1
 echo [RaySeed] Build complete - Zig C++
 exit /b 0
 
@@ -67,6 +67,6 @@ for %%f in (imgui_impl_win32 imgui_impl_vulkan) do (
 )
 echo   [Build] engine\src\main.cpp -^> engine\bin\RaySeed.exe
 cl /nologo %DEFS% %INCS% /c "engine\src\main.cpp" /Fo:"engine\build\obj\main.obj" || exit /b 1
-link /nologo /OUT:engine\bin\RaySeed.exe /SUBSYSTEM:CONSOLE engine\build\obj\main.obj engine\build\obj\imgui.obj engine\build\obj\imgui_draw.obj engine\build\obj\imgui_tables.obj engine\build\obj\imgui_widgets.obj engine\build\obj\imgui_impl_win32.obj engine\build\obj\imgui_impl_vulkan.obj user32.lib gdi32.lib ws2_32.lib advapi32.lib ole32.lib shell32.lib imm32.lib || exit /b 1
+link /nologo /OUT:engine\bin\RaySeed.exe /SUBSYSTEM:CONSOLE engine\build\obj\main.obj engine\build\obj\imgui.obj engine\build\obj\imgui_draw.obj engine\build\obj\imgui_tables.obj engine\build\obj\imgui_widgets.obj engine\build\obj\imgui_impl_win32.obj engine\build\obj\imgui_impl_vulkan.obj user32.lib gdi32.lib ws2_32.lib advapi32.lib ole32.lib shell32.lib imm32.lib dwmapi.lib || exit /b 1
 echo [RaySeed] Build complete - MSVC
 exit /b 0

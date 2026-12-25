@@ -257,6 +257,9 @@ public:
         si.pCommandBuffers = &cmd;
         vk->vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
         vk->vkQueueWaitIdle(queue);
+        if (vk->vkFreeCommandBuffers) {
+            vk->vkFreeCommandBuffers(device, cmdPool, 1, &cmd);
+        }
     }
 
     bool buildSingleBlas(int slot, const RtMeshData& mesh) {
