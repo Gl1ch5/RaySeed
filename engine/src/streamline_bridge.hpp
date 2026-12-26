@@ -804,8 +804,8 @@ public:
             Mat4 clipToView = Mat4::inverse(viewToClip);
             Mat4 invCurrVP  = Mat4::inverse(currViewProj);
             Mat4 invPrevVP  = Mat4::inverse(prevViewProj);
-            Mat4 clipToPrev = prevViewProj * invCurrVP;
-            Mat4 prevToClip = currViewProj * invPrevVP;
+            Mat4 clipToPrev = Mat4::mul(prevViewProj, invCurrVP);
+            Mat4 prevToClip = Mat4::mul(currViewProj, invPrevVP);
 
             sl::Constants consts{};
             consts.cameraViewToClip = toSlMat4RowMajor(viewToClip);
