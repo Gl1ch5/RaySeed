@@ -5,6 +5,7 @@
 > - **Pre-release (Windows x64):** [Releases → `nightly-experimental`](https://github.com/Gl1ch5/RaySeed/releases/tag/nightly-experimental)
 > - **Clone:** `git clone -b experimental https://github.com/Gl1ch5/RaySeed.git`
 > - **ZIP:** [experimental.zip](https://github.com/Gl1ch5/RaySeed/archive/refs/heads/experimental.zip)
+> - **Changelog:** [CHANGELOG.md](CHANGELOG.md)
 
 **Minimal, agent-native Vulkan 1.2+ pure path tracing starter engine.**  
 *Минималистичный стартовый движок с чистым Path Tracing на Vulkan 1.2+ для ИИ-агентов: система аддонов без правок ядра, glTF 2.0, процедурное небо Nishita и экспорт готовой игры в одну команду.*
@@ -45,6 +46,13 @@ Build.bat
 Export.bat project/prototype_showcase --zip
 ```
 
+## Quick Scripts (`scripts\`) / Быстрые батники без флагов
+Double-click any `.bat` file in `scripts\` (you can also drag & drop any `scene.json` onto `Run_*.bat` or `Headless_Screenshot.bat`):
+- **NRD & Build:** `Download_NRD.bat`, `Build_with_NRD.bat`, `Rebuild_Shaders.bat`
+- **Scenes:** `Run_Noclip_Starter.bat`, `Run_Prototype_Showcase.bat`
+- **Denoisers & Modes:** `Run_NRD_REBLUR.bat`, `Run_NRD_RELAX.bat`, `Run_SVGF.bat`, `Run_RAW.bat`, `Run_SW_BVH.bat`
+- **Export & Screenshot:** `Export_Noclip_Starter.bat`, `Export_Prototype_Showcase.bat`, `Headless_Screenshot.bat` (`dist\screenshot.bmp`, 1280×720)
+
 ## Controls / Управление (Dev Build)
 - **LMB / RMB / Esc:** lock / release mouse (захват / отпускание мыши)
 - **WASD + Space/E + Ctrl/Q/C + Shift:** noclip flight | **Wheel:** speed
@@ -65,8 +73,8 @@ Switch live with **`F7`**, **Studio Controls** (ImGui), or HTTP API `{"action": 
 | **DLSS RR** | `dlss_rr` | Windows x64 | NVIDIA RTX | Streamline DLSS Ray Reconstruction (bundled DLLs on Windows) |
 
 - **Optional AMD FSR Hook (`engine/src/upscaler_bridge.hpp`):** Dynamically probes signed AMD FSR SDK 2.4 Vulkan DLLs (`amd_fidelityfx_*.dll`) in `engine/bin/` on Windows (FSR 4.1.2 ML with fallback to FSR 3.1.6). Hidden automatically when DLLs are absent.
-- **Building Optional NVIDIA NRD / Сборка опционального NVIDIA NRD** *(requires `git`, `cmake`, and `dxc` from Vulkan SDK)*:
-  - **Windows:** `powershell -ExecutionPolicy Bypass -File engine\tools\setup_nrd.ps1` → `Build.bat --nrd`
+- **Optional NVIDIA NRD 4.18.1 / Опциональный NVIDIA NRD 4.18.1:**
+  - **Windows (Prebuilt, no CMake/VS/dxc needed):** `RaySeed-nightly-experimental-win64.zip` in [`nightly-experimental`](https://github.com/Gl1ch5/RaySeed/releases/tag/nightly-experimental) already ships with `NRD.dll`, NRD-compiled shaders, and the compact SDK in `engine\external\nrd\`. To install NRD into a fresh git clone, double-click `scripts\Download_NRD.bat` or run `Build.bat --nrd` (downloads `NRD-4.18.1-win64.zip` automatically; pass `-FromSource` to `engine\tools\setup_nrd.ps1` to build from source).
   - **Linux:** `./engine/tools/setup_nrd.sh` → `./engine/build_shaders.sh` → `./build.sh --nrd`
 - **Linux Headless Build & Auto-Test / Сборка и автотест на Linux:**
   ```bash
