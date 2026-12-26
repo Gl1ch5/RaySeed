@@ -49,4 +49,4 @@ foreach ($d in $dlls) {
     Write-Host "[RaySeed XeSS] Installed $($d.Name) -> $BinDir"
 }
 Remove-Item -Recurse -Force $tmpDir
-Write-Host "[RaySeed XeSS] Done. Note: dispatch also requires building with -DRAYSEED_ENABLE_XESS and SDK headers."
+Write-Host "[RaySeed XeSS] Done. Note: Intel XeSS-FG (libxess_fg.dll) currently supports DirectX 12 only in Intel SDK (no Vulkan XeFG yet)."

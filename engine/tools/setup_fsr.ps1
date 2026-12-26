@@ -49,4 +49,4 @@ foreach ($d in $dlls) {
     Write-Host "[RaySeed FSR] Installed $($d.Name) -> $BinDir"
 }
 Remove-Item -Recurse -Force $tmpDir
-Write-Host "[RaySeed FSR] Done. Note: dispatch also requires building with -DRAYSEED_ENABLE_FSR and SDK headers."
+Write-Host "[RaySeed FSR] Done. FSR Frame Generation Vulkan (FFX API) is built-in and loads dynamically without rebuild; run with --fg fsr_fg."

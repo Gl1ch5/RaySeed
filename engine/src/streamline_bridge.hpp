@@ -138,6 +138,7 @@ public:
     PFun_slDLSSSetOptions* pSlDLSSSetOptions = nullptr;
     PFun_slDLSSGetOptimalSettings* pSlDLSSGetOptimalSettings = nullptr;
     PFun_slDLSSGSetOptions* pSlDLSSGSetOptions = nullptr;
+    PFun_slDLSSGGetState* pSlDLSSGGetState = nullptr;
     PFun_slReflexSetOptions* pSlReflexSetOptions = nullptr;
     PFun_slReflexSleep* pSlReflexSleep = nullptr;
     PFun_slPCLSetMarker* pSlPCLSetMarker = nullptr;
@@ -397,11 +398,21 @@ public:
         if (pSlGetFeatureFunction(sl::kFeatureDLSS_G, "slDLSSGSetOptions", fn) == sl::Result::eOk && fn) {
             pSlDLSSGSetOptions = reinterpret_cast<PFun_slDLSSGSetOptions*>(fn);
         }
+        fn = nullptr;
+        if (pSlGetFeatureFunction(sl::kFeatureDLSS_G, "slDLSSGGetState", fn) == sl::Result::eOk && fn) {
+            pSlDLSSGGetState = reinterpret_cast<PFun_slDLSSGGetState*>(fn);
+        }
         sl::Result fgSup = sl::Result::eErrorFeatureMissing;
         if (pSlDLSSGSetOptions) {
             fgSup = pSlIsFeatureSupported ? pSlIsFeatureSupported(sl::kFeatureDLSS_G, adapterInfo) : sl::Result::eErrorFeatureNotSupported;
             dlssGSupported = (fgSup == sl::Result::eOk);
             dlssGFallbackReason = dlssGSupported ? "" : slResultName(fgSup);
+            if (dlssGSupported && pSlDLSSGGetState) {
+                sl::DLSSGState fgState{};
+                if (pSlDLSSGGetState(viewport, fgState, nullptr) == sl::Result::eOk && fgState.numFramesToGenerateMax > 0) {
+                    dlssGMaxMult = std::max(2, int(fgState.numFramesToGenerateMax) + 1);
+                }
+            }
         } else {
             dlssGSupported = false;
             dlssGFallbackReason = "missing_dll";
@@ -711,7 +722,12 @@ public:
         renderH = displayH;
     }
 
-    bool configureDlssG(bool enable, int requestedMult, bool isHeadless) {
+    bool configureDlssG(bool enable, int requestedMult, bool isHeadless,
+                        uint32_t swapImgCount = 0,
+                        VkFormat swapFmt = VK_FORMAT_UNDEFINED,
+                        VkFormat depthFmt = VK_FORMAT_UNDEFINED,
+                        VkFormat mvecFmt = VK_FORMAT_UNDEFINED,
+                        VkFormat hudlessFmt = VK_FORMAT_UNDEFINED) {
         if (isHeadless) {
             dlssGEnabled = false;
             dlssGActiveMult = 1;
@@ -724,10 +740,27 @@ public:
             if (dlssGFallbackReason.empty()) dlssGFallbackReason = "missing_dll";
             return false;
         }
+        // Streamline DLSS-G requires Reflex active at runtime (eFailReflexNotDetectedAtRuntime otherwise)
+        if (enable && reflexSupported && reflexMode == ReflexMode::Off) {
+            reflexMode = ReflexMode::OnBoost;
+            applyReflexOptions();
+        }
         sl::DLSSGOptions opt{};
         int mult = sanitizeFrameGenMult(requestedMult);
+        if (dlssGMaxMult >= 2) {
+            mult = std::min(mult, dlssGMaxMult);
+        }
         opt.mode = enable ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
         opt.numFramesToGenerate = enable ? uint32_t(std::max(1, mult - 1)) : 0u;
+        opt.numBackBuffers = swapImgCount;
+        opt.colorWidth = displayW;
+        opt.colorHeight = displayH;
+        opt.mvecDepthWidth = renderW;
+        opt.mvecDepthHeight = renderH;
+        opt.colorBufferFormat = uint32_t(swapFmt);
+        opt.depthBufferFormat = uint32_t(depthFmt);
+        opt.mvecBufferFormat = uint32_t(mvecFmt);
+        opt.hudLessBufferFormat = uint32_t(hudlessFmt);
         sl::Result r = pSlDLSSGSetOptions(viewport, opt);
         if (r != sl::Result::eOk) {
             dlssGEnabled = false;
@@ -735,10 +768,89 @@ public:
             dlssGFallbackReason = slResultName(r);
             return false;
         }
+        if (enable && pSlDLSSGGetState) {
+            sl::DLSSGState st{};
+            if (pSlDLSSGGetState(viewport, st, &opt) == sl::Result::eOk) {
+                if (st.numFramesToGenerateMax > 0) {
+                    dlssGMaxMult = std::max(2, int(st.numFramesToGenerateMax) + 1);
+                    mult = std::min(mult, dlssGMaxMult);
+                }
+                if (st.status != sl::DLSSGStatus::eOk) {
+                    std::cout << "[Streamline] DLSS-G state status=0x" << std::hex << uint32_t(st.status) << std::dec << "\n";
+                }
+            }
+        }
         dlssGEnabled = enable;
         dlssGActiveMult = enable ? mult : 1;
         dlssGFallbackReason.clear();
         return enable;
+    }
+
+    // Tag HUDLess color (pre-ImGui) and, when DLSS-RR/SR did not run, supply camera constants + depth + motion vectors for DLSS-G
+    void tagFrameForDlssG(VkCommandBuffer cmd,
+                          bool constantsAlreadySet,
+                          const VkResDesc& hudlessColor,
+                          VkImageLayout hudlessLayout,
+                          const VkResDesc& depthImg,
+                          const VkResDesc& mvecImg,
+                          const Vec3& camPos, const Vec3& camRight, const Vec3& camUp, const Vec3& camFwd,
+                          float fovRad, float aspect, float jitterX, float jitterY,
+                          const Mat4& currViewProj, const Mat4& prevViewProj, bool reset) {
+        if (!isDlssGActive() || !currentFrameToken || !pSlSetTagForFrame) return;
+
+        if (!constantsAlreadySet && pSlSetConstants) {
+            float tanHalfFov = std::tan(fovRad * 0.5f);
+            Mat4 viewToClip = Mat4::projMatrix(tanHalfFov, aspect, 0.1f, 600.0f);
+            Mat4 clipToView = Mat4::inverse(viewToClip);
+            Mat4 invCurrVP  = Mat4::inverse(currViewProj);
+            Mat4 invPrevVP  = Mat4::inverse(prevViewProj);
+            Mat4 clipToPrev = prevViewProj * invCurrVP;
+            Mat4 prevToClip = currViewProj * invPrevVP;
+
+            sl::Constants consts{};
+            consts.cameraViewToClip = toSlMat4RowMajor(viewToClip);
+            consts.clipToCameraView = toSlMat4RowMajor(clipToView);
+            consts.clipToPrevClip   = toSlMat4RowMajor(clipToPrev);
+            consts.prevClipToClip   = toSlMat4RowMajor(prevToClip);
+            consts.jitterOffset     = {-jitterX, -jitterY};
+            consts.mvecScale        = {1.0f, 1.0f};
+            consts.cameraPos        = {camPos.x, camPos.y, camPos.z};
+            consts.cameraRight      = {camRight.x, camRight.y, camRight.z};
+            consts.cameraUp         = {camUp.x, camUp.y, camUp.z};
+            consts.cameraFwd        = {camFwd.x, camFwd.y, camFwd.z};
+            consts.cameraNear       = 0.1f;
+            consts.cameraFar        = 600.0f;
+            consts.cameraFOV        = fovRad;
+            consts.cameraAspectRatio = aspect;
+            consts.depthInverted    = sl::Boolean::eFalse;
+            consts.cameraMotionIncluded = sl::Boolean::eTrue;
+            consts.motionVectors3D  = sl::Boolean::eFalse;
+            consts.motionVectorsJittered = sl::Boolean::eFalse;
+            bool doReset = reset || pendingReset;
+            pendingReset = false;
+            consts.reset            = doReset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+            pSlSetConstants(consts, *currentFrameToken, viewport);
+        }
+
+        auto makeRes = [](const VkResDesc& d, VkImageLayout layout, uint32_t usage) {
+            sl::Resource r(sl::ResourceType::eTex2d, d.image, d.mem, d.view, uint32_t(layout));
+            r.width = d.width; r.height = d.height; r.nativeFormat = uint32_t(d.format);
+            r.mipLevels = 1; r.arrayLayers = 1; r.usage = usage;
+            return r;
+        };
+        const uint32_t rwUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        sl::Resource rHudless = makeRes(hudlessColor, hudlessLayout, rwUsage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        sl::Resource rDepth   = makeRes(depthImg, VK_IMAGE_LAYOUT_GENERAL, rwUsage);
+        sl::Resource rMvec    = makeRes(mvecImg,  VK_IMAGE_LAYOUT_GENERAL, rwUsage);
+
+        sl::Extent renExt{0, 0, renderW, renderH};
+        sl::Extent outExt{0, 0, displayW, displayH};
+        sl::ResourceTag tags[3] = {
+            sl::ResourceTag(&rHudless, sl::kBufferTypeHUDLessColor,  sl::ResourceLifecycle::eValidUntilPresent, &outExt),
+            sl::ResourceTag(&rDepth,   sl::kBufferTypeDepth,         sl::ResourceLifecycle::eValidUntilPresent, &renExt),
+            sl::ResourceTag(&rMvec,    sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &renExt)
+        };
+        pSlSetTagForFrame(*currentFrameToken, viewport, tags, 3, cmd);
     }
 
     bool evaluateDlssSR(VkCommandBuffer cmd,
@@ -863,12 +975,19 @@ public:
         renderH = displayH;
         pendingReset = true;
     }
-    bool configureDlssG(bool, int, bool isHeadless) {
+    bool configureDlssG(bool, int, bool isHeadless,
+                        uint32_t = 0, VkFormat = VK_FORMAT_UNDEFINED,
+                        VkFormat = VK_FORMAT_UNDEFINED, VkFormat = VK_FORMAT_UNDEFINED,
+                        VkFormat = VK_FORMAT_UNDEFINED) {
         dlssGEnabled = false;
         dlssGActiveMult = 1;
         dlssGFallbackReason = isHeadless ? "headless" : "unsupported_platform";
         return false;
     }
+    void tagFrameForDlssG(VkCommandBuffer, bool, const VkResDesc&, VkImageLayout,
+                          const VkResDesc&, const VkResDesc&,
+                          const Vec3&, const Vec3&, const Vec3&, const Vec3&,
+                          float, float, float, float, const Mat4&, const Mat4&, bool) {}
     bool evaluateDlssSR(VkCommandBuffer, UpscalerPreset, const VkResDesc&, const VkResDesc&,
                         const VkResDesc&, const VkResDesc&, const VkResDesc&,
                         const Vec3&, const Vec3&, const Vec3&, const Vec3&,

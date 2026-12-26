@@ -819,14 +819,31 @@ public:
     }
 
     void setFrameGenMode(FrameGenMode mode) {
+        FrameGenMode prev = frameGenMode;
         frameGenMode = mode;
+#ifdef _WIN32
+        sl.configureDlssG(frameGenMode == FrameGenMode::DlssG, frameGenMult, headlessMode,
+                          uint32_t(swapImages.size()), swapFormat, gDepth.format, gMotionVec.format, imgFinal.format);
+        // Switching to/from AMD FSR FG requires recreating the swapchain with/without FFX replacement swapchain
+        if (!headlessMode && fg.isFsrFgDllReady() &&
+            ((prev == FrameGenMode::FsrFg) != (frameGenMode == FrameGenMode::FsrFg))) {
+            swapchainNeedsRecreate = true;
+        }
+#else
+        (void)prev;
         sl.configureDlssG(frameGenMode == FrameGenMode::DlssG, frameGenMult, headlessMode);
+#endif
     }
 
     void setFrameGenMult(int mult) {
         frameGenMult = sanitizeFrameGenMult(mult);
         if (frameGenMode == FrameGenMode::DlssG) {
+#ifdef _WIN32
+            sl.configureDlssG(true, frameGenMult, headlessMode,
+                              uint32_t(swapImages.size()), swapFormat, gDepth.format, gMotionVec.format, imgFinal.format);
+#else
             sl.configureDlssG(true, frameGenMult, headlessMode);
+#endif
         }
     }
 
@@ -867,6 +884,12 @@ public:
             renderH = targetH;
             createRenderResTargets();
             if (nrd.isAvailable()) nrd.resize(renderW, renderH);
+#ifdef _WIN32
+        if (frameGenMode == FrameGenMode::DlssG) {
+            sl.configureDlssG(true, frameGenMult, headlessMode,
+                              uint32_t(swapImages.size()), swapFormat, gDepth.format, gMotionVec.format, imgFinal.format);
+        }
+#endif
             updateAllDescriptorSets();
             frameIndex = 0;
         }
@@ -1199,7 +1222,7 @@ public:
         }
         nrd.init(&vk, physDevice, device, displayW, displayH);
         upscaler.init(instance, physDevice, device);
-        fg.init(instance, physDevice, device, headlessMode);
+        fg.init(instance, physDevice, device, vk.vkGetDeviceProcAddr, queue, queueFamily, headlessMode);
         latency.init(device, vk.vkGetDeviceProcAddr, sl, extAntiLag2Enabled, extNvLowLatency2Enabled, headlessMode);
 
         // Auto-select denoiser: DLSS-RR (Windows RTX) -> NRD REBLUR (if compiled) -> SVGF
@@ -1381,12 +1404,24 @@ public:
         sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
         sci.presentMode = presentMode;
         sci.clipped = VK_TRUE;
-        if (vk.vkCreateSwapchainKHR(device, &sci, nullptr, &swapchain) != VK_SUCCESS) return false;
+        bool useFsrSwapchain = (!headlessMode && frameGenMode == FrameGenMode::FsrFg && fg.isFsrFgDllReady());
+        if (useFsrSwapchain) {
+            useFsrSwapchain = fg.createFsrSwapchain(sci, renderW, renderH, imgFinal.format, swapchain);
+        }
+        if (!useFsrSwapchain) {
+            if (vk.vkCreateSwapchainKHR(device, &sci, nullptr, &swapchain) != VK_SUCCESS) return false;
+        }
 
         uint32_t scCount = 0;
-        vk.vkGetSwapchainImagesKHR(device, swapchain, &scCount, nullptr);
-        swapImages.resize(scCount);
-        vk.vkGetSwapchainImagesKHR(device, swapchain, &scCount, swapImages.data());
+        if (fg.isFsrSwapchainActive()) {
+            fg.vkGetSwapchainImages(&scCount, nullptr);
+            swapImages.resize(scCount);
+            fg.vkGetSwapchainImages(&scCount, swapImages.data());
+        } else {
+            vk.vkGetSwapchainImagesKHR(device, swapchain, &scCount, nullptr);
+            swapImages.resize(scCount);
+            vk.vkGetSwapchainImagesKHR(device, swapchain, &scCount, swapImages.data());
+        }
         if (!imguiRenderPass) {
             createImGuiRenderPass();
         }
@@ -1618,6 +1653,9 @@ public:
         vk.vkDeviceWaitIdle(device);
 
         destroySwapchainViewsAndFramebuffers();
+        if (fg.isFsrSwapchainActive()) {
+            fg.destroyFsrSwapchain(swapchain);
+        }
         if (swapchain) {
             vk.vkDestroySwapchainKHR(device, swapchain, nullptr);
             swapchain = VK_NULL_HANDLE;
@@ -2210,7 +2248,9 @@ public:
 #ifdef _WIN32
         uint32_t imgIdx = 0;
         if (swapchain) {
-            VkResult acq = vk.vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, semImageAvail, VK_NULL_HANDLE, &imgIdx);
+            VkResult acq = fg.isFsrSwapchainActive()
+                         ? fg.vkAcquireNextImage(UINT64_MAX, semImageAvail, VK_NULL_HANDLE, &imgIdx)
+                         : vk.vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, semImageAvail, VK_NULL_HANDLE, &imgIdx);
             if (acq == VK_ERROR_DEVICE_LOST) { deviceLost = true; std::cerr << "[RaySeed] VK_ERROR_DEVICE_LOST in vkAcquireNextImageKHR.\n"; return false; }
             if (acq == VK_ERROR_OUT_OF_DATE_KHR) { swapchainNeedsRecreate = true; return false; }
             if (acq == VK_SUBOPTIMAL_KHR) { swapchainNeedsRecreate = true; }
@@ -2510,6 +2550,7 @@ public:
 
         // Layer 2: Upscaler / Anti-Aliasing (skipped when DLSS-RR already reconstructed + upscaled)
         bool dlssRRExecuted = (rrAttempted && rrSucceeded);
+        bool slConstantsSetThisFrame = dlssRRExecuted;
         if (!dlssRRExecuted && curDebugMode == 0) {
             UpscalerMode effUp = effectiveUpscalerMode();
             if (effUp == UpscalerMode::DlssSR && sl.isDlssSRActive()) {
@@ -2532,6 +2573,7 @@ public:
                 );
                 vk.vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &descSets[pingPong], 0, nullptr);
                 computeBarrier();
+                if (srOk) slConstantsSetThisFrame = true;
                 if (!srOk && uboBuf.mapped) {
                     auto* uboPtr = static_cast<SceneUBO*>(uboBuf.mapped);
                     int mf = int(uboPtr->skyHorizon_reflStr.z + 0.5f) & ~8;
@@ -2602,6 +2644,45 @@ public:
             reg.imageExtent = {displayW, displayH, 1};
             vk.vkCmdCopyImageToBuffer(cmdBuf, imgFinal.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                       readbackBuf.buffer, 1, &reg);
+        }
+
+        // Layer 3: Frame Generation (pre-ImGui HUDLess tagging for DLSS-G / PrepareV2 dispatch for AMD FSR FG)
+        if (!headlessMode && curDebugMode == 0) {
+            FrameGenMode effFg = effectiveFrameGenMode();
+            if (effFg == FrameGenMode::DlssG && sl.isDlssGActive()) {
+                Vec3 r, u, f;
+                cam.getBasis(r, u, f);
+                float fovRad = cam.fovDeg * 3.14159265f / 180.0f;
+                float aspect = float(displayW) / float(displayH);
+                auto mkSlRes = [](const GpuImage& g) {
+                    StreamlineBridge::VkResDesc d{};
+                    d.image = g.image; d.view = g.view; d.mem = g.memory;
+                    d.format = g.format; d.width = g.width; d.height = g.height;
+                    return d;
+                };
+                sl.tagFrameForDlssG(cmdBuf, slConstantsSetThisFrame,
+                                    mkSlRes(imgFinal), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    mkSlRes(gDepth), mkSlRes(gMotionVec),
+                                    cam.position, r, u, f, fovRad, aspect, jx, jy,
+                                    currVP, prevVPForSl, resetHist || frameIndex == 0);
+            } else if (effFg == FrameGenMode::FsrFg && fg.isFsrFgAvailable()) {
+                Vec3 r, u, f;
+                cam.getBasis(r, u, f);
+                float fovRad = cam.fovDeg * 3.14159265f / 180.0f;
+                auto mkFgRes = [](const GpuImage& g, VkImageUsageFlags extraUsage = 0) {
+                    FgBridge::VkImageDesc d{};
+                    d.image = g.image; d.format = g.format; d.width = g.width; d.height = g.height;
+                    d.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | extraUsage;
+                    return d;
+                };
+                float frameMs = (gpuTimingsValid && gpuMsTotal > 0.1f) ? gpuMsTotal : 16.67f;
+                fg.dispatchFsrFgPrepare(cmdBuf, true,
+                                        mkFgRes(imgFinal, VK_IMAGE_USAGE_TRANSFER_SRC_BIT),
+                                        mkFgRes(gDepth), mkFgRes(gMotionVec),
+                                        renderW, renderH, displayW, displayH,
+                                        jx, jy, frameMs, resetHist || frameIndex == 0,
+                                        fovRad, cam.position, r, u, f);
+            }
         }
 
 #ifdef _WIN32
@@ -2689,7 +2770,9 @@ public:
             pi.swapchainCount = 1;
             pi.pSwapchains = &swapchain;
             pi.pImageIndices = &imgIdx;
-            VkResult presRes = vk.vkQueuePresentKHR(queue, &pi);
+            VkResult presRes = fg.isFsrSwapchainActive()
+                             ? fg.vkQueuePresent(queue, &pi)
+                             : vk.vkQueuePresentKHR(queue, &pi);
             if (presRes == VK_ERROR_DEVICE_LOST) {
                 deviceLost = true;
                 sl.markPresentEnd();
@@ -2754,7 +2837,13 @@ public:
     void shutdown() {
         if (!device) return;
         vk.vkDeviceWaitIdle(device);
-        // Shutdown Streamline, NRD, and Upscaler strictly BEFORE vkDestroyDevice
+        // Shutdown Streamline, NRD, Upscaler, and FG swapchain strictly BEFORE vkDestroyDevice
+#ifdef _WIN32
+        if (fg.isFsrSwapchainActive()) {
+            destroySwapchainViewsAndFramebuffers();
+            fg.destroyFsrSwapchain(swapchain);
+        }
+#endif
         sl.shutdown();
         nrd.shutdown();
         upscaler.shutdown();
