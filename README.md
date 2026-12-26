@@ -10,6 +10,18 @@
 **Minimal, agent-native Vulkan 1.2+ pure path tracing starter engine.**  
 *Минималистичный стартовый движок с чистым Path Tracing на Vulkan 1.2+ для ИИ-агентов: система аддонов без правок ядра, glTF 2.0, процедурное небо Nishita и экспорт готовой игры в одну команду.*
 
+## Quick Start Prompt (Experimental) / Промпт для ИИ-агента (Experimental)
+
+**Русский:**
+```text
+Склонируй ветку experimental репозитория https://github.com/Gl1ch5/RaySeed.git (git clone -b experimental https://github.com/Gl1ch5/RaySeed.git; если git не установлен — скачай и распакуй https://github.com/Gl1ch5/RaySeed/archive/refs/heads/experimental.zip). Перейди в папку, внимательно прочитай AGENTS.md и запусти Build.bat (он сам докачает портативный Zig C++ и glslang, если их нет, и соберёт шейдеры и engine/bin/RaySeed.exe). Пока не добавляй никаких игровых механик — когда сборка успешно завершится, подтверди готовность и спроси меня, какую игру я хочу создать.
+```
+
+**English:**
+```text
+Clone the experimental branch of https://github.com/Gl1ch5/RaySeed.git (git clone -b experimental https://github.com/Gl1ch5/RaySeed.git; if git is not installed, download and extract https://github.com/Gl1ch5/RaySeed/archive/refs/heads/experimental.zip). Enter the folder, read AGENTS.md carefully, and run Build.bat (it automatically downloads portable Zig C++ and glslang if missing and compiles the shaders and engine/bin/RaySeed.exe). Do not add any extra game features yet — once the build succeeds, confirm everything is ready and ask me what game I want to build.
+```
+
 ![RaySeed UE5-Style Prototype Arena](docs/screenshots/ue5_prototype_arena.png)
 ![RaySeed Noclip Starter Platform](docs/screenshots/starter_platform.png)
 
