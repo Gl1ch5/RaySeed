@@ -20,3 +20,18 @@ engine/external/nrd/
 engine/bin/NRD.dll
 engine/bin/amd_fidelityfx_*.dll
 engine/external/nrd-prebuilt/
+
+# Optional third-party Upscaler / FG / Latewarp SDK runtimes & temp downloads
+engine/bin/amd_fidelityfx_*.so
+engine/bin/libamd_fidelityfx_*.so
+engine/bin/libxess*.dll
+engine/bin/libxess*.so
+engine/bin/sl.dlss_g.dll
+engine/bin/nvngx_dlssg.dll
+engine/bin/sl.latewarp.dll
+engine/bin/nvngx_latewarp.dll
+engine/bin/libnvidia-ngx-latewarp.so
+engine/bin/dlssg_to_fsr3_amd_is_better.dll
+engine/bin/.mfg_backup/
+engine/external/fsr_tmp/
+engine/external/xess_tmp/

@@ -141,6 +141,26 @@ struct Quat {
     }
 };
 
+// Halton low-discrepancy sequence (1-based index, prime base 2 or 3)
+inline float haltonSequence(uint32_t idx, uint32_t base) {
+    float f = 1.0f;
+    float r = 0.0f;
+    while (idx > 0u) {
+        f /= float(base);
+        r += f * float(idx % base);
+        idx /= base;
+    }
+    return r;
+}
+
+// Compute Halton(2, 3) subpixel jitter in [-0.5, 0.5] pixels over phaseCount phases (8..16)
+inline void computeHaltonJitter(uint32_t frameIdx, float& outX, float& outY, uint32_t phaseCount = 16u) {
+    uint32_t phases = (phaseCount < 1u) ? 16u : phaseCount;
+    uint32_t jIdx = (frameIdx % phases) + 1u;
+    outX = haltonSequence(jIdx, 2u) - 0.5f;
+    outY = haltonSequence(jIdx, 3u) - 0.5f;
+}
+
 struct RtMeshInstance {
     int slot = 0;
     Vec3 pos{0, 0, 0};
@@ -175,7 +195,13 @@ struct alignas(16) GpuBvhNode {
 };
 static_assert(sizeof(GpuBvhNode) == 32, "GpuBvhNode must be 32 bytes");
 
-// Unified reconstruction / denoiser selector (Windows + Linux)
+inline std::string toLowerAscii(const std::string& rawStr) {
+    std::string s = rawStr;
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    return s;
+}
+
+// Layer 1: Unified reconstruction / denoiser selector (Windows + Linux)
 enum class ReconstructMode : uint32_t {
     Raw = 0,
     Svgf = 1,
@@ -211,8 +237,7 @@ inline const char* reconstructModeId(ReconstructMode m) {
 }
 
 inline bool parseReconstructMode(const std::string& rawStr, ReconstructMode& out) {
-    std::string s = rawStr;
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    std::string s = toLowerAscii(rawStr);
     if (s == "raw" || s == "off" || s == "raw_pt" || s == "none") { out = ReconstructMode::Raw; return true; }
     if (s == "svgf") { out = ReconstructMode::Svgf; return true; }
     if (s == "nrd_reblur" || s == "reblur" || s == "nrd") { out = ReconstructMode::NrdReblur; return true; }
@@ -221,18 +246,176 @@ inline bool parseReconstructMode(const std::string& rawStr, ReconstructMode& out
     return false;
 }
 
+// Layer 2: Upscaler / Anti-Aliasing selector
 enum class UpscalerMode : uint32_t {
-    None = 0,
-    DlssRR = 1,
-    Fsr = 2
+    Off = 0,
+    Taa = 1,
+    DlssSR = 2,
+    Fsr = 3,
+    XeSS = 4,
+    // Legacy alias kept for source compatibility
+    None = Off
 };
+
+inline constexpr uint32_t kUpscalerModeCount = 5;
 
 inline const char* upscalerModeName(UpscalerMode m) {
     switch (m) {
-        case UpscalerMode::DlssRR: return "DLSS RR";
+        case UpscalerMode::Taa:    return "TAA";
+        case UpscalerMode::DlssSR: return "DLSS SR";
         case UpscalerMode::Fsr:    return "AMD FSR";
-        default:                   return "Native";
+        case UpscalerMode::XeSS:   return "Intel XeSS";
+        default:                   return "Off";
     }
+}
+
+inline const char* upscalerModeId(UpscalerMode m) {
+    switch (m) {
+        case UpscalerMode::Taa:    return "taa";
+        case UpscalerMode::DlssSR: return "dlss_sr";
+        case UpscalerMode::Fsr:    return "fsr";
+        case UpscalerMode::XeSS:   return "xess";
+        default:                   return "off";
+    }
+}
+
+inline bool parseUpscalerMode(const std::string& rawStr, UpscalerMode& out) {
+    std::string s = toLowerAscii(rawStr);
+    if (s == "off" || s == "none" || s == "native") { out = UpscalerMode::Off; return true; }
+    if (s == "taa") { out = UpscalerMode::Taa; return true; }
+    if (s == "dlss_sr" || s == "dlss" || s == "dlaa") { out = UpscalerMode::DlssSR; return true; }
+    if (s == "fsr" || s == "amd_fsr") { out = UpscalerMode::Fsr; return true; }
+    if (s == "xess" || s == "intel_xess") { out = UpscalerMode::XeSS; return true; }
+    return false;
+}
+
+enum class UpscalerPreset : uint32_t {
+    NativeAA = 0, // Native 100% / DLAA
+    Quality = 1,
+    Balanced = 2,
+    Performance = 3
+};
+
+inline constexpr uint32_t kUpscalerPresetCount = 4;
+
+inline const char* upscalerPresetName(UpscalerPreset p, bool isDlss = false) {
+    switch (p) {
+        case UpscalerPreset::NativeAA:    return isDlss ? "DLAA" : "Native AA";
+        case UpscalerPreset::Quality:     return "Quality";
+        case UpscalerPreset::Balanced:    return "Balanced";
+        case UpscalerPreset::Performance: return "Performance";
+        default:                          return "Quality";
+    }
+}
+
+inline const char* upscalerPresetId(UpscalerPreset p) {
+    switch (p) {
+        case UpscalerPreset::NativeAA:    return "native";
+        case UpscalerPreset::Quality:     return "quality";
+        case UpscalerPreset::Balanced:    return "balanced";
+        case UpscalerPreset::Performance: return "performance";
+        default:                          return "quality";
+    }
+}
+
+inline bool parseUpscalerPreset(const std::string& rawStr, UpscalerPreset& out) {
+    std::string s = toLowerAscii(rawStr);
+    if (s == "native" || s == "native_aa" || s == "dlaa") { out = UpscalerPreset::NativeAA; return true; }
+    if (s == "quality") { out = UpscalerPreset::Quality; return true; }
+    if (s == "balanced") { out = UpscalerPreset::Balanced; return true; }
+    if (s == "performance" || s == "perf") { out = UpscalerPreset::Performance; return true; }
+    return false;
+}
+
+inline float upscalerPresetScale(UpscalerPreset p) {
+    switch (p) {
+        case UpscalerPreset::NativeAA:    return 1.0f;
+        case UpscalerPreset::Quality:     return 1.0f / 1.5f;
+        case UpscalerPreset::Balanced:    return 1.0f / 1.7f;
+        case UpscalerPreset::Performance: return 0.5f;
+        default:                          return 1.0f;
+    }
+}
+
+// Layer 3: Frame Generation selector
+enum class FrameGenMode : uint32_t {
+    Off = 0,
+    DlssG = 1,
+    FsrFg = 2,
+    XeSSFg = 3
+};
+
+inline constexpr uint32_t kFrameGenModeCount = 4;
+
+inline const char* frameGenModeName(FrameGenMode m) {
+    switch (m) {
+        case FrameGenMode::DlssG:  return "DLSS-G";
+        case FrameGenMode::FsrFg:  return "FSR FG";
+        case FrameGenMode::XeSSFg: return "XeSS FG";
+        default:                   return "Off";
+    }
+}
+
+inline const char* frameGenModeId(FrameGenMode m) {
+    switch (m) {
+        case FrameGenMode::DlssG:  return "dlss_g";
+        case FrameGenMode::FsrFg:  return "fsr_fg";
+        case FrameGenMode::XeSSFg: return "xess_fg";
+        default:                   return "off";
+    }
+}
+
+inline bool parseFrameGenMode(const std::string& rawStr, FrameGenMode& out) {
+    std::string s = toLowerAscii(rawStr);
+    if (s == "off" || s == "none") { out = FrameGenMode::Off; return true; }
+    if (s == "dlss_g" || s == "dlssg" || s == "dlss_fg") { out = FrameGenMode::DlssG; return true; }
+    if (s == "fsr_fg" || s == "fsrfg") { out = FrameGenMode::FsrFg; return true; }
+    if (s == "xess_fg" || s == "xessfg") { out = FrameGenMode::XeSSFg; return true; }
+    return false;
+}
+
+inline int sanitizeFrameGenMult(int mult) {
+    if (mult == 2 || mult == 3 || mult == 4 || mult == 6) return mult;
+    if (mult <= 2) return 2;
+    if (mult == 5) return 4;
+    return 6;
+}
+
+// Layer 4: Low Latency selector
+enum class LatencyMode : uint32_t {
+    Off = 0,
+    Reflex = 1,
+    AntiLag2 = 2,
+    Reflex2Latewarp = 3
+};
+
+inline constexpr uint32_t kLatencyModeCount = 4;
+
+inline const char* latencyModeName(LatencyMode m) {
+    switch (m) {
+        case LatencyMode::Reflex:          return "NVIDIA Reflex";
+        case LatencyMode::AntiLag2:        return "AMD Anti-Lag 2";
+        case LatencyMode::Reflex2Latewarp: return "Reflex 2 (Latewarp)";
+        default:                           return "Off";
+    }
+}
+
+inline const char* latencyModeId(LatencyMode m) {
+    switch (m) {
+        case LatencyMode::Reflex:          return "reflex";
+        case LatencyMode::AntiLag2:        return "antilag2";
+        case LatencyMode::Reflex2Latewarp: return "latewarp";
+        default:                           return "off";
+    }
+}
+
+inline bool parseLatencyMode(const std::string& rawStr, LatencyMode& out) {
+    std::string s = toLowerAscii(rawStr);
+    if (s == "off" || s == "none") { out = LatencyMode::Off; return true; }
+    if (s == "reflex" || s == "reflex1" || s == "nv_reflex") { out = LatencyMode::Reflex; return true; }
+    if (s == "antilag2" || s == "anti_lag2" || s == "antilag" || s == "amd_antilag2") { out = LatencyMode::AntiLag2; return true; }
+    if (s == "latewarp" || s == "reflex2" || s == "reflex2_latewarp" || s == "framewarp") { out = LatencyMode::Reflex2Latewarp; return true; }
+    return false;
 }
 
 enum class RrPreset : uint32_t { Default = 0, PresetD = 1, PresetE = 2, PresetF = 3 };
@@ -268,7 +451,7 @@ struct ColorGradingSettings {
     int selectedLutIndex    = 0;
 };
 
-// Lean SceneUBO — matches RaySeed/shaders/common.glsl byte-for-byte!
+// Lean SceneUBO — matches engine/shaders/common.glsl byte-for-byte!
 struct alignas(16) SceneUBO {
     Vec4 camPos_fov;          // 0
     Vec4 camRight_aspect;     // 16
@@ -288,11 +471,14 @@ struct alignas(16) SceneUBO {
     Vec4 extraParams;         // 336  (w = infiniteGround 0/1)
     Vec4 worldParams;         // 352  (x = maxTraceDist, y = groundProtoId 20..25, z = sunSpecScale, w = hazeDensity)
     Vec4 skyProcParams;       // 368  (x = skyMode 0=hdri/1=procedural, y = turbidity, z = sunElevationDeg, w = sunAzimuthDeg)
+    Vec4 jitterParams;        // 384  (xy = jitterCurr [-0.5,0.5] px, zw = jitterPrev [-0.5,0.5] px)
+    Mat4 latewarpReproj;      // 400  (renderedVP * inverse(freshVP) for Latewarp shader reprojection)
 };
 
 static_assert(sizeof(GpuObject) == 64, "GpuObject must be 64 bytes");
 static_assert(sizeof(GpuMaterial) == 48, "GpuMaterial must be 48 bytes");
 static_assert(sizeof(GpuLight) == 64, "GpuLight must be 64 bytes");
-static_assert(sizeof(SceneUBO) == 384, "SceneUBO must be 384 bytes");
+static_assert(sizeof(SceneUBO) == 464, "SceneUBO must be 464 bytes");
+static_assert((sizeof(SceneUBO) % 16) == 0, "SceneUBO must be 16-byte aligned for std140");
 
 } // namespace aether

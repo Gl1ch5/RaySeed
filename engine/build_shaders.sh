@@ -59,8 +59,10 @@ SHADERS=(
     pathtrace.comp
     pt_denoise.comp
     nrd_composite.comp
+    taa.comp
     auto_exposure.comp
     postprocess.comp
+    latewarp.comp
 )
 
 echo "[RaySeed] Compiling SW-BVH + HW-RT Vulkan 1.2 SPIR-V shaders ($GLSL)..."

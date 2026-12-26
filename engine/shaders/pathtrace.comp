@@ -189,7 +189,7 @@ void main() {
     float linearDist = posDepth.w;
 
     if (linearDist < 0.0) {
-        vec2 jitter = ubo.skyTop_giStrength.yz;
+        vec2 jitter = ubo.jitterParams.xy;
         vec2 uv = (vec2(px) + 0.5 + jitter) / vec2(dims);
         vec2 ndc = uv * 2.0 - 1.0;
         ndc.y = -ndc.y;

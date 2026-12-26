@@ -1,0 +1,133 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// RaySeed Pass 4: Built-in Cross-Vendor Temporal Anti-Aliasing (TAA)
+// Runs after reconstruction (NRD/SVGF/RAW) and before Auto-Exposure & Post-Processing.
+// Uses closest-depth 3x3 velocity dilation, YCoCg variance clipping, and velocity-adaptive history weight.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(r32f,    binding = 11) readonly  uniform image2D gDepth;
+layout(rg16f,   binding = 12) readonly  uniform image2D gMotionVec;
+layout(rgba16f, binding = 21) readonly  uniform image2D imgHdrInput;
+layout(rgba16f, binding = 22) readonly  uniform image2D imgHdrOutput;
+layout(rgba16f, binding = 49) readonly  uniform image2D imgTaaHistIn;
+layout(rgba16f, binding = 50) writeonly uniform image2D imgTaaHistOut;
+
+vec3 rgbToYCoCg(vec3 c) {
+    float Y  =  0.25 * c.r + 0.5 * c.g + 0.25 * c.b;
+    float Co =  0.5  * c.r             - 0.5  * c.b;
+    float Cg = -0.25 * c.r + 0.5 * c.g - 0.25 * c.b;
+    return vec3(Y, Co, Cg);
+}
+
+vec3 yCoCgToRgb(vec3 ycc) {
+    float tmp = ycc.x - ycc.z;
+    float r = tmp + ycc.y;
+    float g = ycc.x + ycc.z;
+    float b = tmp - ycc.y;
+    return max(vec3(r, g, b), vec3(0.0));
+}
+
+// Reinhard-style luminance compression in HDR space so bright speculars don't cause ringing
+vec3 tonemapCompress(vec3 c) {
+    float l = max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+    return c / (1.0 + l);
+}
+
+vec3 tonemapExpand(vec3 c) {
+    float l = clamp(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.0, 0.995);
+    return c / max(1.0 - l, 0.005);
+}
+
+vec3 loadCurrHdr(ivec2 p, ivec2 dims, bool fromHdrInput) {
+    ivec2 cp = clamp(p, ivec2(0), dims - 1);
+    vec3 c = fromHdrInput ? imageLoad(imgHdrInput, cp).rgb : imageLoad(imgHdrOutput, cp).rgb;
+    return max(c, vec3(0.0));
+}
+
+vec3 sampleHistoryBilinear(vec2 uv, ivec2 dims) {
+    vec2 fpos = uv * vec2(dims) - 0.5;
+    ivec2 p0 = ivec2(floor(fpos));
+    vec2 f = fract(fpos);
+    ivec2 p00 = clamp(p0,                ivec2(0), dims - 1);
+    ivec2 p10 = clamp(p0 + ivec2(1, 0),  ivec2(0), dims - 1);
+    ivec2 p01 = clamp(p0 + ivec2(0, 1),  ivec2(0), dims - 1);
+    ivec2 p11 = clamp(p0 + ivec2(1, 1),  ivec2(0), dims - 1);
+    vec3 c00 = imageLoad(imgTaaHistIn, p00).rgb;
+    vec3 c10 = imageLoad(imgTaaHistIn, p10).rgb;
+    vec3 c01 = imageLoad(imgTaaHistIn, p01).rgb;
+    vec3 c11 = imageLoad(imgTaaHistIn, p11).rgb;
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = ivec2(ubo.renderParams.xy);
+    if (px.x >= dims.x || px.y >= dims.y) return;
+
+    int modeFlags = int(ubo.skyHorizon_reflStr.z + 0.5);
+    bool fromHdrInput = ((modeFlags & 32) != 0);
+    bool resetHist = ((modeFlags & 64) != 0) || (ubo.camForward_frame.w < 0.5);
+
+    vec3 currRgb = loadCurrHdr(px, dims, fromHdrInput);
+    if (resetHist) {
+        imageStore(imgTaaHistOut, px, vec4(currRgb, 1.0));
+        return;
+    }
+
+    // Closest-depth 3x3 dilation for crisp silhouettes & foreground edges
+    float bestDepth = 1.0;
+    ivec2 bestPx = px;
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    vec3 minYcc = vec3( 1e6);
+    vec3 maxYcc = vec3(-1e6);
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 q = clamp(px + ivec2(dx, dy), ivec2(0), dims - 1);
+            float d = imageLoad(gDepth, q).r;
+            if (d < bestDepth) {
+                bestDepth = d;
+                bestPx = q;
+            }
+            vec3 nYcc = rgbToYCoCg(tonemapCompress(loadCurrHdr(q, dims, fromHdrInput)));
+            m1 += nYcc;
+            m2 += nYcc * nYcc;
+            minYcc = min(minYcc, nYcc);
+            maxYcc = max(maxYcc, nYcc);
+        }
+    }
+
+    vec2 mv = imageLoad(gMotionVec, bestPx).xy;
+    vec2 uv = (vec2(px) + 0.5) / vec2(dims);
+    vec2 prevUv = uv + mv;
+
+    if (prevUv.x < 0.0 || prevUv.x > 1.0 || prevUv.y < 0.0 || prevUv.y > 1.0) {
+        imageStore(imgTaaHistOut, px, vec4(currRgb, 1.0));
+        return;
+    }
+
+    // YCoCg variance clipping (gamma = 1.15)
+    vec3 mean = m1 / 9.0;
+    vec3 variance = max(m2 / 9.0 - mean * mean, vec3(0.0));
+    vec3 stddev = sqrt(variance);
+    const float gamma = 1.15;
+    vec3 clipMin = max(minYcc, mean - gamma * stddev);
+    vec3 clipMax = min(maxYcc, mean + gamma * stddev);
+
+    vec3 histRgb = max(sampleHistoryBilinear(prevUv, dims), vec3(0.0));
+    vec3 histYcc = rgbToYCoCg(tonemapCompress(histRgb));
+    histYcc = clamp(histYcc, clipMin, clipMax);
+
+    vec3 currYcc = rgbToYCoCg(tonemapCompress(currRgb));
+
+    // Velocity-adaptive blend weight in [0.06, 0.15]
+    float velPx = length(mv * vec2(dims));
+    float alpha = mix(0.06, 0.15, clamp(velPx * 0.12, 0.0, 1.0));
+
+    vec3 blendedYcc = mix(histYcc, currYcc, alpha);
+    vec3 resolvedRgb = max(tonemapExpand(yCoCgToRgb(blendedYcc)), vec3(0.0));
+    imageStore(imgTaaHistOut, px, vec4(resolvedRgb, 1.0));
+}

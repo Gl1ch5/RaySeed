@@ -12,6 +12,8 @@ README.md                  <- Bilingual overview (EN / RU) + screenshots
 Run.bat                    <- Run starter project (or pass any scene path as arg 1)
 Build.bat                  <- Full build (scans addons, builds pbr_pack.bin if missing, Zig/MSVC)
 Export.bat                 <- Export standalone game with custom icon & -DRAYSEED_SHIPPING
+scripts/windows/           <- 20 Windows .bat launchers & optional SDK installers (CRLF)
+scripts/linux/             <- 20 Linux .sh launchers & optional SDK helpers (LF, +x)
 addons/                    <- Global Three.js-style addons (vignette_example included)
 recipes/                   <- Concise integration guides (miniaudio_3d, jolt_physics, fluid_smoke)
 engine/                    <- Minimal core (do not bake physics/audio/gameplay here)

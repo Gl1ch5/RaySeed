@@ -8,6 +8,8 @@
 #include "streamline_bridge.hpp"
 #include "nrd_bridge.hpp"
 #include "upscaler_bridge.hpp"
+#include "fg_bridge.hpp"
+#include "latency_bridge.hpp"
 #include "vk_loader.hpp"
 #include "rt_accel.hpp"
 #if defined(_WIN32) && defined(AETHER_ENABLE_IMGUI)
@@ -58,6 +60,8 @@ public:
     StreamlineBridge sl;
     NrdBridge nrd;
     UpscalerBridge upscaler;
+    FgBridge fg;
+    LatencyBridge latency;
 
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice physDevice = VK_NULL_HANDLE;
@@ -95,7 +99,15 @@ public:
     bool deviceLost = false;
     bool dlssResetPending = true;
     bool nrdResetPending = true;
+    bool taaResetPending = true;
     bool headlessMode = false;
+    bool extAntiLag2Enabled = false;
+    bool extNvLowLatency2Enabled = false;
+    UpscalerMode upscalerMode = UpscalerMode::Taa;
+    UpscalerPreset upscalerPreset = UpscalerPreset::NativeAA;
+    FrameGenMode frameGenMode = FrameGenMode::Off;
+    int frameGenMult = 2;
+    LatencyMode latencyMode = LatencyMode::Off;
     bool validationEnabled = false;
 
     // Buffers
@@ -131,6 +143,7 @@ public:
     float gpuMsGBuffer = 0.0f, gpuMsPathTrace = 0.0f, gpuMsReconstruct = 0.0f;
     float gpuMsAutoExp = 0.0f, gpuMsPost = 0.0f, gpuMsTotal = 0.0f;
     GpuImage imgHistRefl[2];
+    GpuImage imgTaaHist[2];
     GpuImage imgHdrInput;
     GpuImage gRrAlbedo;
     GpuImage gRrSpecAlbedo;
@@ -149,6 +162,7 @@ public:
     GpuImage imgHdrOutput; // DLSS SR output
     GpuImage imgHud;       // PS1-Era Minimalist HUD overlay
     GpuImage imgFinal;     // Final swapchain output
+    GpuImage imgPreWarp;   // Pre-Latewarp LDR copy (displayW x displayH)
 
     // Poly Haven HDRI
     GpuImage imgHdri;
@@ -193,7 +207,9 @@ public:
     VkPipeline pipePtDenoise = VK_NULL_HANDLE;
     VkPipeline pipeNrdComposite = VK_NULL_HANDLE;
     VkPipeline pipeAutoExp = VK_NULL_HANDLE;
+    VkPipeline pipeTaa = VK_NULL_HANDLE;
     VkPipeline pipePost = VK_NULL_HANDLE;
+    VkPipeline pipeLatewarp = VK_NULL_HANDLE;
 
     uint32_t frameIndex = 0;
     int pingPong = 0;
@@ -694,20 +710,161 @@ public:
         ok &= loadSpvPipeline(sdir + "/pathtrace.comp.spv",        pipePathTrace);
         ok &= loadSpvPipeline(sdir + "/pt_denoise.comp.spv",       pipePtDenoise);
         ok &= loadSpvPipeline(sdir + "/nrd_composite.comp.spv",    pipeNrdComposite);
+        ok &= loadSpvPipeline(sdir + "/taa.comp.spv",              pipeTaa);
         ok &= loadSpvPipeline(sdir + "/auto_exposure.comp.spv",    pipeAutoExp);
         ok &= loadSpvPipeline(sdir + "/postprocess.comp.spv",      pipePost);
+        ok &= loadSpvPipeline(sdir + "/latewarp.comp.spv",         pipeLatewarp);
         return ok;
     }
 
+    UpscalerMode effectiveUpscalerMode() const {
+        if (effectiveReconstructMode() == ReconstructMode::DlssRR) {
+            return UpscalerMode::Off;
+        }
+        switch (upscalerMode) {
+            case UpscalerMode::Off:
+                return UpscalerMode::Off;
+            case UpscalerMode::Taa:
+                return UpscalerMode::Taa;
+            case UpscalerMode::DlssSR:
+                return sl.isDlssSRActive() ? UpscalerMode::DlssSR : UpscalerMode::Taa;
+            case UpscalerMode::Fsr:
+                return upscaler.isFsrAvailable() ? UpscalerMode::Fsr : UpscalerMode::Taa;
+            case UpscalerMode::XeSS:
+                return upscaler.isXessAvailable() ? UpscalerMode::XeSS : UpscalerMode::Taa;
+        }
+        return UpscalerMode::Taa;
+    }
+
+    std::string upscalerFallbackReason() const {
+        if (effectiveReconstructMode() == ReconstructMode::DlssRR) {
+            return "handled_by_dlss_rr";
+        }
+        if (upscalerMode == UpscalerMode::DlssSR && !sl.isDlssSRActive()) {
+            return headlessMode ? "headless" : (sl.initialized ? "dlss_sr_unavailable" : "missing_dll");
+        }
+        if (upscalerMode == UpscalerMode::Fsr && !upscaler.isFsrAvailable()) {
+            return upscaler.fsrFallbackReason;
+        }
+        if (upscalerMode == UpscalerMode::XeSS && !upscaler.isXessAvailable()) {
+            return upscaler.xessFallbackReason;
+        }
+        return "";
+    }
+
+    FrameGenMode effectiveFrameGenMode() const {
+        if (headlessMode) return FrameGenMode::Off;
+        switch (frameGenMode) {
+            case FrameGenMode::Off:    return FrameGenMode::Off;
+            case FrameGenMode::DlssG:  return sl.isDlssGActive() ? FrameGenMode::DlssG : FrameGenMode::Off;
+            case FrameGenMode::FsrFg:  return fg.isFsrFgAvailable() ? FrameGenMode::FsrFg : FrameGenMode::Off;
+            case FrameGenMode::XeSSFg: return fg.isXessFgAvailable() ? FrameGenMode::XeSSFg : FrameGenMode::Off;
+        }
+        return FrameGenMode::Off;
+    }
+
+    int effectiveFrameGenMult() const {
+        FrameGenMode eff = effectiveFrameGenMode();
+        if (eff == FrameGenMode::Off) return 1;
+        if (eff == FrameGenMode::DlssG) return std::max(2, sl.dlssGActiveMult);
+        return 2;
+    }
+
+    std::string frameGenFallbackReason() const {
+        if (frameGenMode == FrameGenMode::Off) return "";
+        if (headlessMode) return "headless";
+        if (frameGenMode == FrameGenMode::DlssG && !sl.isDlssGActive()) {
+            return sl.dlssGFallbackReason.empty() ? "dlss_g_unavailable" : sl.dlssGFallbackReason;
+        }
+        if (frameGenMode == FrameGenMode::FsrFg && !fg.isFsrFgAvailable()) {
+            return fg.fsrFgFallbackReason;
+        }
+        if (frameGenMode == FrameGenMode::XeSSFg && !fg.isXessFgAvailable()) {
+            return fg.xessFgFallbackReason;
+        }
+        return "";
+    }
+
+    std::string effectiveLatencyModeName() const {
+        std::string reason;
+        return latency.resolveEffectiveName(latencyMode, reason);
+    }
+
+    std::string latencyFallbackReason() const {
+        std::string reason;
+        latency.resolveEffectiveName(latencyMode, reason);
+        return reason;
+    }
+
+    void setUpscalerMode(UpscalerMode mode) {
+        if (upscalerMode == mode) return;
+        upscalerMode = mode;
+        upscaler.activeMode = mode;
+        dlssResetPending = true;
+        taaResetPending = true;
+        nrdResetPending = true;
+        syncRenderResolution();
+        frameIndex = 0;
+    }
+
+    void setUpscalerPreset(UpscalerPreset preset) {
+        if (upscalerPreset == preset) return;
+        upscalerPreset = preset;
+        upscaler.preset = preset;
+        dlssResetPending = true;
+        taaResetPending = true;
+        nrdResetPending = true;
+        syncRenderResolution();
+        frameIndex = 0;
+    }
+
+    void setFrameGenMode(FrameGenMode mode) {
+        frameGenMode = mode;
+        sl.configureDlssG(frameGenMode == FrameGenMode::DlssG, frameGenMult, headlessMode);
+    }
+
+    void setFrameGenMult(int mult) {
+        frameGenMult = sanitizeFrameGenMult(mult);
+        if (frameGenMode == FrameGenMode::DlssG) {
+            sl.configureDlssG(true, frameGenMult, headlessMode);
+        }
+    }
+
+    void setLatencyMode(LatencyMode mode) {
+        latencyMode = mode;
+        if (mode == LatencyMode::Reflex || mode == LatencyMode::Reflex2Latewarp) sl.reflexMode = ReflexMode::OnBoost;
+        else sl.reflexMode = ReflexMode::Off;
+        sl.applyReflexOptions();
+    }
+
     void syncRenderResolution(bool clearEvalFailure = true) {
-        sl.updateDlssResolution(reconstructMode, clearEvalFailure);
+        uint32_t targetW = displayW;
+        uint32_t targetH = displayH;
+        if (reconstructMode == ReconstructMode::DlssRR && sl.dlssRRSupported) {
+            sl.updateDlssResolution(reconstructMode, clearEvalFailure);
+            targetW = sl.renderW;
+            targetH = sl.renderH;
+        } else if (upscalerMode == UpscalerMode::DlssSR && sl.dlssSRSupported) {
+            sl.updateDlssSRResolution(upscalerPreset, clearEvalFailure);
+            targetW = sl.renderW;
+            targetH = sl.renderH;
+        } else if ((upscalerMode == UpscalerMode::Fsr && upscaler.isFsrAvailable()) ||
+                   (upscalerMode == UpscalerMode::XeSS && upscaler.isXessAvailable())) {
+            upscaler.computeRenderResolution(upscalerMode, upscalerPreset, displayW, displayH, targetW, targetH);
+            sl.renderW = targetW;
+            sl.renderH = targetH;
+        } else {
+            sl.renderW = displayW;
+            sl.renderH = displayH;
+        }
         dlssResetPending = true;
         nrdResetPending = true;
-        if (sl.renderW != renderW || sl.renderH != renderH) {
+        taaResetPending = true;
+        if (targetW != renderW || targetH != renderH) {
             vk.vkDeviceWaitIdle(device);
             destroyRenderResTargets();
-            renderW = sl.renderW;
-            renderH = sl.renderH;
+            renderW = targetW;
+            renderH = targetH;
             createRenderResTargets();
             if (nrd.isAvailable()) nrd.resize(renderW, renderH);
             updateAllDescriptorSets();
@@ -950,6 +1107,14 @@ public:
             if (!enabledNgx.empty()) {
                 std::cout << "[RaySeed] Enabled NGX/DLSS-RR Vulkan extensions: " << enabledNgx << "\n";
             }
+            if (hasExt(RS_VK_AMD_ANTI_LAG_EXTENSION_NAME)) {
+                devExts.push_back(RS_VK_AMD_ANTI_LAG_EXTENSION_NAME);
+                extAntiLag2Enabled = true;
+            }
+            if (hasExt(RS_VK_NV_LOW_LATENCY_2_EXTENSION_NAME)) {
+                devExts.push_back(RS_VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+                extNvLowLatency2Enabled = true;
+            }
         }
 
         // Query physical device features via vkGetPhysicalDeviceFeatures2 (shaderStorageImageExtendedFormats + HW RT)
@@ -1034,17 +1199,26 @@ public:
         }
         nrd.init(&vk, physDevice, device, displayW, displayH);
         upscaler.init(instance, physDevice, device);
+        fg.init(instance, physDevice, device, headlessMode);
+        latency.init(device, vk.vkGetDeviceProcAddr, sl, extAntiLag2Enabled, extNvLowLatency2Enabled, headlessMode);
 
         // Auto-select denoiser: DLSS-RR (Windows RTX) -> NRD REBLUR (if compiled) -> SVGF
         if (sl.dlssRRSupported) {
             reconstructMode = ReconstructMode::DlssRR;
+            upscalerMode = UpscalerMode::Off;
         } else if (nrd.isAvailable()) {
             reconstructMode = ReconstructMode::NrdReblur;
+            upscalerMode = UpscalerMode::Taa;
         } else {
             reconstructMode = ReconstructMode::Svgf;
+            upscalerMode = UpscalerMode::Taa;
         }
-        upscaler.activeMode = (reconstructMode == ReconstructMode::DlssRR && sl.dlssRRSupported)
-            ? UpscalerMode::DlssRR : UpscalerMode::None;
+        upscaler.activeMode = upscalerMode;
+        if (!headlessMode && sl.reflexSupported) {
+            latencyMode = LatencyMode::Reflex;
+        } else {
+            latencyMode = LatencyMode::Off;
+        }
         sl.updateDlssResolution(reconstructMode);
         renderW = sl.renderW;
         renderH = sl.renderH;
@@ -1434,6 +1608,7 @@ public:
         destroyImage(imgHdrOutput);
         destroyImage(imgHud);
         destroyImage(imgFinal);
+        destroyImage(imgPreWarp);
         destroyBuffer(readbackBuf);
         destroyBuffer(hudStagingBuf);
     }
@@ -1498,6 +1673,8 @@ public:
         createStorageImage(gReactiveMask,  renderW, renderH, VK_FORMAT_R16_SFLOAT);
         createStorageImage(imgHistRefl[0], renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(imgHistRefl[1], renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgTaaHist[0],  renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgTaaHist[1],  renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(imgHdrInput,    renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(gRrAlbedo,      renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(gRrSpecAlbedo,  renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
@@ -1523,6 +1700,8 @@ public:
         destroyImage(gReactiveMask);
         destroyImage(imgHistRefl[0]);
         destroyImage(imgHistRefl[1]);
+        destroyImage(imgTaaHist[0]);
+        destroyImage(imgTaaHist[1]);
         destroyImage(imgHdrInput);
         destroyImage(gRrAlbedo);
         destroyImage(gRrSpecAlbedo);
@@ -1541,6 +1720,7 @@ public:
         createStorageImage(imgHdrOutput, displayW, displayH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(imgHud,       displayW, displayH, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         createStorageImage(imgFinal,     displayW, displayH, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        createStorageImage(imgPreWarp,   displayW, displayH, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
 
         VkMemoryPropertyFlags hostProps = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         createBuffer(readbackBuf,   VkDeviceSize(displayW) * displayH * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hostProps);
@@ -1585,7 +1765,7 @@ public:
         bindings.push_back({40, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         bindings.push_back({41, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         bindings.push_back({42, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
-        for (uint32_t i = 43; i <= 48; ++i) {
+        for (uint32_t i = 43; i <= 51; ++i) {
             bindings.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         }
 
@@ -1602,7 +1782,7 @@ public:
         std::vector<VkDescriptorPoolSize> sizes = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 84},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 80},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 96},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 28}
         };
         if (hwRtSupported) {
@@ -1637,7 +1817,7 @@ public:
                 {bvhBuf.buffer, 0, bvhBuf.size}
             };
 
-            VkImageView imgViews[28] = {
+            VkImageView imgViews[31] = {
                 gAlbedoMetal.view, gNormalRough.view, gWorldPosDepth.view, gEmissiveCoat.view, // 4..7
                 imgDummy.view, imgDummy.view, imgDummy.view,                                   // 8..10 (unused)
                 gDepth.view, gMotionVec.view, gReactiveMask.view, imgDummy.view,               // 11..14
@@ -1645,11 +1825,12 @@ public:
                 imgHistRefl[inIdx].view, imgHistRefl[outIdx].view,                             // 17..18
                 imgHdrInput.view, imgHdrOutput.view, imgHud.view,                              // 21..23
                 gRrAlbedo.view, gRrSpecAlbedo.view, gRrNormals.view, gRrRoughness.view, gSpecHitDist.view, // 29..33
-                gNrdViewZ.view, gNrdNormalRough.view, gNrdDiffIn.view, gNrdSpecIn.view, gNrdDiffOut.view, gNrdSpecOut.view // 43..48
+                gNrdViewZ.view, gNrdNormalRough.view, gNrdDiffIn.view, gNrdSpecIn.view, gNrdDiffOut.view, gNrdSpecOut.view, // 43..48
+                imgTaaHist[inIdx].view, imgTaaHist[outIdx].view, imgPreWarp.view               // 49..51
             };
-            uint32_t imgBindings[28] = {4,5,6,7, 8,9,10, 11,12,13,14, 15, 17,18, 21,22,23, 29,30,31,32,33, 43,44,45,46,47,48};
-            VkDescriptorImageInfo iInfos[28]{};
-            for (int i = 0; i < 28; ++i) iInfos[i] = {VK_NULL_HANDLE, imgViews[i], VK_IMAGE_LAYOUT_GENERAL};
+            uint32_t imgBindings[31] = {4,5,6,7, 8,9,10, 11,12,13,14, 15, 17,18, 21,22,23, 29,30,31,32,33, 43,44,45,46,47,48, 49,50,51};
+            VkDescriptorImageInfo iInfos[31]{};
+            for (int i = 0; i < 31; ++i) iInfos[i] = {VK_NULL_HANDLE, imgViews[i], VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo hdriInfo{hdriSampler, imgHdri.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorImageInfo pbrInfos[3] = {
                 {pbrSampler, imgPbrAlbedo.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -1657,7 +1838,7 @@ public:
                 {pbrSampler, imgPbrRough.view,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
             };
 
-            std::vector<VkWriteDescriptorSet> writes(hwRtSupported ? 48 : 46);
+            std::vector<VkWriteDescriptorSet> writes(hwRtSupported ? 51 : 49);
             uint32_t wi = 0;
             uint32_t bufBindings[5] = {0, 1, 2, 3, 28};
             for (int i = 0; i < 5; ++i) {
@@ -1669,7 +1850,7 @@ public:
                 writes[wi].pBufferInfo = &bInfos[i];
                 wi++;
             }
-            for (int i = 0; i < 28; ++i) {
+            for (int i = 0; i < 31; ++i) {
                 writes[wi].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 writes[wi].dstSet = descSets[p];
                 writes[wi].dstBinding = imgBindings[i];
@@ -1930,14 +2111,20 @@ public:
         bool useDlssRR = (reconstructMode == ReconstructMode::DlssRR && sl.isDlssRRActive() && env.debugMode == 0);
         bool useNrd    = ((reconstructMode == ReconstructMode::NrdReblur || reconstructMode == ReconstructMode::NrdRelax) && nrd.isAvailable() && env.debugMode == 0);
         bool useSvgf   = (!useDlssRR && !useNrd && reconstructMode != ReconstructMode::Raw && env.debugMode == 0);
-        bool useHdrOut = (useDlssRR || useNrd || useSvgf);
+        UpscalerMode effUp = effectiveUpscalerMode();
+        bool useDlssSR = (!useDlssRR && effUp == UpscalerMode::DlssSR && env.debugMode == 0);
+        bool useTaa    = (!useDlssRR && effUp == UpscalerMode::Taa && env.debugMode == 0);
+        bool useHdrOut = (useDlssRR || useNrd || useSvgf || useDlssSR);
         bool useRelax  = (reconstructMode == ReconstructMode::NrdRelax);
+        bool taaReadHdrIn = (!useDlssRR && !useNrd && !useSvgf);
+        bool taaReset  = (taaResetPending || frameIndex == 0 || outReset);
 
-        // Halton(2,3) subpixel jitter in [-0.5, 0.5] px when DLSS RR is active AND enableJitter is ON
-        if (useDlssRR && enableJitter) {
-            uint32_t jIdx = (frameIndex % 16u) + 1u;
-            outJitterX = halton(jIdx, 2u) - 0.5f;
-            outJitterY = halton(jIdx, 3u) - 0.5f;
+        // Halton(2,3) subpixel jitter in [-0.5, 0.5] px ONLY when temporal reconstruction/AA is active and debugMode == 0
+        bool needTemporalJitter = (useDlssRR || useDlssSR || useTaa ||
+                                   effUp == UpscalerMode::Fsr || effUp == UpscalerMode::XeSS) &&
+                                  (env.debugMode == 0);
+        if (needTemporalJitter && enableJitter) {
+            computeHaltonJitter(frameIndex, outJitterX, outJitterY);
         } else {
             outJitterX = 0.0f;
             outJitterY = 0.0f;
@@ -1956,8 +2143,17 @@ public:
         ubo.sunDir_intensity = Vec4(normalize(env.sunDir), env.sunIntensity);
         ubo.sunColor_fogDensity = Vec4(env.sunColor, 0.0f);
         ubo.skyTop_giStrength = Vec4(Vec3(env.hdriYaw, outJitterX, outJitterY), env.giStrength);
-        // bit 0: read imgHdrOutput (DLSS RR, NRD, or SVGF), bit 1: LODs ON, bit 2: Pure PT active, bit 3: imgHdrOutput at displayW x displayH, bit 4: NRD RELAX
-        float modeFlags = float((useHdrOut ? 1 : 0) + (lodEnabled ? 2 : 0) + 4 + (useDlssRR ? 8 : 0) + (useRelax ? 16 : 0));
+        // bit 0: read imgHdrOutput, bit 1: LODs, bit 2: Pure PT, bit 3: imgHdrOutput full-res,
+        // bit 4: NRD RELAX, bit 5: TAA reads imgHdrInput (RAW), bit 6: TAA reset, bit 7: useTaaOut
+        int mfInt = (useHdrOut ? 1 : 0)
+                  + (lodEnabled ? 2 : 0)
+                  + 4
+                  + ((useDlssRR || useDlssSR) ? 8 : 0)
+                  + (useRelax ? 16 : 0)
+                  + (taaReadHdrIn ? 32 : 0)
+                  + (taaReset ? 64 : 0)
+                  + (useTaa ? 128 : 0);
+        float modeFlags = float(mfInt);
         ubo.skyHorizon_reflStr = Vec4(Vec3(float(displayW), float(displayH), modeFlags), env.reflStrength);
         ubo.renderParams = Vec4(float(renderW), float(renderH), float(lastObjCount), float(lastLightCount));
         ubo.flags = Vec4(float(env.debugMode), float(ptSpp), 0.92f, env.exposure);
@@ -1974,6 +2170,8 @@ public:
         ubo.skyProcParams = Vec4(float(env.skyMode), env.turbidity,
                                  env.sunElevation * 3.14159265f / 180.0f,
                                  env.sunAzimuth * 3.14159265f / 180.0f);
+        ubo.jitterParams = Vec4(outJitterX, outJitterY, prevJitterX, prevJitterY);
+        ubo.latewarpReproj = Mat4{}; ubo.latewarpReproj.m[0] = ubo.latewarpReproj.m[5] = ubo.latewarpReproj.m[10] = ubo.latewarpReproj.m[15] = 1.0f;
         std::memcpy(uboBuf.mapped, &ubo, sizeof(SceneUBO));
 
         prevViewProj = outCurrVP;
@@ -2022,6 +2220,7 @@ public:
         // Reset fence ONLY after acquire succeeds (prevents permanent deadlock on VK_ERROR_OUT_OF_DATE_KHR!)
         vk.vkResetFences(device, 1, &renderFence);
 
+        latency.onAntiLag2Input(latencyMode, frameIndex);
         CameraDef cam{};
         float jx = 0.0f, jy = 0.0f;
         bool resetHist = false;
@@ -2071,6 +2270,8 @@ public:
         ensureGeneral(imgHistRefl[0]); ensureGeneral(imgHistRefl[1]);
         ensureGeneral(imgHdrInput);    ensureGeneral(imgHdrOutput);
         ensureGeneral(imgHud);         ensureGeneral(imgFinal);
+        ensureGeneral(imgTaaHist[0]);  ensureGeneral(imgTaaHist[1]);
+        ensureGeneral(imgPreWarp);
         ensureGeneral(gRrAlbedo);      ensureGeneral(gRrSpecAlbedo);
         ensureGeneral(gRrNormals);     ensureGeneral(gRrRoughness);
         ensureGeneral(gSpecHitDist);
@@ -2306,6 +2507,45 @@ public:
             vk.vkCmdDispatch(cmdBuf, rgx, rgy, 1);
             computeBarrier();
         }
+
+        // Layer 2: Upscaler / Anti-Aliasing (skipped when DLSS-RR already reconstructed + upscaled)
+        bool dlssRRExecuted = (rrAttempted && rrSucceeded);
+        if (!dlssRRExecuted && curDebugMode == 0) {
+            UpscalerMode effUp = effectiveUpscalerMode();
+            if (effUp == UpscalerMode::DlssSR && sl.isDlssSRActive()) {
+                Vec3 r, u, f;
+                cam.getBasis(r, u, f);
+                float fovRad = cam.fovDeg * 3.14159265f / 180.0f;
+                float aspect = float(displayW) / float(displayH);
+                GpuImage& srIn = (reconstructMode == ReconstructMode::Raw) ? imgHdrInput : imgHdrOutput;
+                auto mkRes = [](const GpuImage& g) {
+                    StreamlineBridge::VkResDesc d{};
+                    d.image = g.image; d.view = g.view; d.mem = g.memory;
+                    d.format = g.format; d.width = g.width; d.height = g.height;
+                    return d;
+                };
+                bool srOk = sl.evaluateDlssSR(
+                    cmdBuf, upscalerPreset,
+                    mkRes(srIn), mkRes(imgHdrOutput), mkRes(gDepth), mkRes(gMotionVec), mkRes(gReactiveMask),
+                    cam.position, r, u, f, fovRad, aspect, jx, jy, currVP, prevVPForSl,
+                    resetHist || dlssResetPending || frameIndex == 0
+                );
+                vk.vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &descSets[pingPong], 0, nullptr);
+                computeBarrier();
+                if (!srOk && uboBuf.mapped) {
+                    auto* uboPtr = static_cast<SceneUBO*>(uboBuf.mapped);
+                    int mf = int(uboPtr->skyHorizon_reflStr.z + 0.5f) & ~8;
+                    uboPtr->skyHorizon_reflStr.z = float(mf);
+                }
+            } else if (effUp == UpscalerMode::Taa && pipeTaa) {
+                vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeTaa);
+                vk.vkCmdDispatch(cmdBuf, rgx, rgy, 1);
+                computeBarrier();
+                taaResetPending = false;
+            }
+        }
+        prevJitterX = jx;
+        prevJitterY = jy;
         writeTs(3);
 
         // Pass 5.5: Compute Auto-Exposure (skipped completely when autoExposure == false)
@@ -2318,10 +2558,36 @@ public:
         }
         writeTs(4);
 
-        // Pass 6: Mini-ReShade Tone Mapping + 3D LUT + Direct Vulkan PS1-Era HUD Overlay
+        // Pass 6: Mini-ReShade Tone Mapping + 3D LUT + Direct Vulkan HUD Overlay
         vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipePost);
         vk.vkCmdDispatch(cmdBuf, dgx, dgy, 1);
         if (curDebugMode == 0) runAddonStage(RS_STAGE_POST_TONEMAP);
+
+        // Pass 6.5: Experimental Frame Warp / Latewarp (strictly skipped when debugMode != 0)
+        if (curDebugMode == 0 && latency.isLatewarpShaderActive(latencyMode) && pipeLatewarp) {
+            transitionImage(cmdBuf, imgFinal.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            transitionImage(cmdBuf, imgPreWarp.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkImageCopy cp{};
+            cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            cp.extent = {displayW, displayH, 1};
+            vk.vkCmdCopyImage(cmdBuf, imgFinal.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                              imgPreWarp.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+            transitionImage(cmdBuf, imgFinal.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                            VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            transitionImage(cmdBuf, imgPreWarp.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLatewarp);
+            vk.vkCmdDispatch(cmdBuf, dgx, dgy, 1);
+            computeBarrier();
+        }
+
         runAddonStage(RS_STAGE_PRE_IMGUI);
         writeTs(5);
 
@@ -2492,6 +2758,8 @@ public:
         sl.shutdown();
         nrd.shutdown();
         upscaler.shutdown();
+        fg.shutdown();
+        latency.shutdown();
 
         if (pipeGBuffer) vk.vkDestroyPipeline(device, pipeGBuffer, nullptr);
         if (pipePathTrace) vk.vkDestroyPipeline(device, pipePathTrace, nullptr);
@@ -2501,7 +2769,9 @@ public:
         if (pipePtDenoise) vk.vkDestroyPipeline(device, pipePtDenoise, nullptr);
         if (pipeNrdComposite) vk.vkDestroyPipeline(device, pipeNrdComposite, nullptr);
         if (pipeAutoExp) vk.vkDestroyPipeline(device, pipeAutoExp, nullptr);
+        if (pipeTaa) vk.vkDestroyPipeline(device, pipeTaa, nullptr);
         if (pipePost) vk.vkDestroyPipeline(device, pipePost, nullptr);
+        if (pipeLatewarp) vk.vkDestroyPipeline(device, pipeLatewarp, nullptr);
         if (descPool) vk.vkDestroyDescriptorPool(device, descPool, nullptr);
         if (pipeLayout) vk.vkDestroyPipelineLayout(device, pipeLayout, nullptr);
         if (descLayout) vk.vkDestroyDescriptorSetLayout(device, descLayout, nullptr);
@@ -2518,6 +2788,7 @@ public:
         destroyImage(imgHdrOutput);
         destroyImage(imgHud);
         destroyImage(imgFinal);
+        destroyImage(imgPreWarp);
 
         destroyBuffer(uboBuf);
         destroyBuffer(objBuf);

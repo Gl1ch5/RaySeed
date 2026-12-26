@@ -215,6 +215,43 @@ int main() {
         assert(std::fabs(motionsReset[0].m[0] - 1.0f) < 1e-5f);
     }
 
+    // 4-layer AA / Upscaler / FG / Latency & SceneUBO alignment unit tests
+    {
+        static_assert(sizeof(SceneUBO) == 464, "SceneUBO must be 464 bytes");
+        static_assert((sizeof(SceneUBO) % 16) == 0, "SceneUBO must be 16-byte aligned");
+        for (uint32_t fi = 0; fi < 32; ++fi) {
+            float jx = 0.0f, jy = 0.0f;
+            computeHaltonJitter(fi, jx, jy);
+            assert(jx >= -0.5f && jx <= 0.5f);
+            assert(jy >= -0.5f && jy <= 0.5f);
+        }
+        UpscalerMode um = UpscalerMode::Off;
+        assert(parseUpscalerMode("taa", um) && um == UpscalerMode::Taa);
+        assert(parseUpscalerMode("dlss_sr", um) && um == UpscalerMode::DlssSR);
+        assert(parseUpscalerMode("fsr", um) && um == UpscalerMode::Fsr);
+        assert(parseUpscalerMode("xess", um) && um == UpscalerMode::XeSS);
+        assert(!parseUpscalerMode("bogus_aa", um));
+
+        UpscalerPreset up = UpscalerPreset::Quality;
+        assert(parseUpscalerPreset("native", up) && up == UpscalerPreset::NativeAA);
+        assert(parseUpscalerPreset("balanced", up) && up == UpscalerPreset::Balanced);
+        assert(parseUpscalerPreset("performance", up) && up == UpscalerPreset::Performance);
+
+        FrameGenMode fgm = FrameGenMode::Off;
+        assert(parseFrameGenMode("dlss_g", fgm) && fgm == FrameGenMode::DlssG);
+        assert(parseFrameGenMode("fsr_fg", fgm) && fgm == FrameGenMode::FsrFg);
+        assert(parseFrameGenMode("xess_fg", fgm) && fgm == FrameGenMode::XeSSFg);
+        assert(sanitizeFrameGenMult(2) == 2 && sanitizeFrameGenMult(3) == 3);
+        assert(sanitizeFrameGenMult(4) == 4 && sanitizeFrameGenMult(6) == 6);
+        assert(sanitizeFrameGenMult(5) == 4);
+
+        LatencyMode lm = LatencyMode::Off;
+        assert(parseLatencyMode("reflex", lm) && lm == LatencyMode::Reflex);
+        assert(parseLatencyMode("antilag2", lm) && lm == LatencyMode::AntiLag2);
+        assert(parseLatencyMode("latewarp", lm) && lm == LatencyMode::Reflex2Latewarp);
+        assert(!parseLatencyMode("bogus_lat", lm));
+    }
+
     std::cout << "  OK: All C++ unit tests passed (objects=" << objs.size()
               << ", bvh_nodes=" << bvh.size() << ").\n";
     return 0;
@@ -286,6 +323,99 @@ run_scene_test() {
 run_scene_test "noclip_starter" "project/noclip_starter/scene.json"
 run_scene_test "prototype_showcase" "project/prototype_showcase/scene.json"
 
+# 5b. TAA + Latewarp shader pass test (Lavapipe + Validation)
+echo "  Rendering TAA + Latewarp shader test (160x90, 3 frames)..."
+TAA_BMP="$TMP_DIR/taa_latewarp.bmp"
+TAA_LOG="$TMP_DIR/taa_latewarp.log"
+ASAN_OPTIONS=detect_leaks=0 "$ROOT_DIR/engine/bin/RaySeed" \
+    --headless --sw --validation \
+    --width 160 --height 90 --frames 3 \
+    --reconstruct svgf --aa taa --latency latewarp \
+    --scene "project/noclip_starter/scene.json" --out "$TAA_BMP" >"$TAA_LOG" 2>&1
+if grep -qi "Validation Error" "$TAA_LOG"; then
+    echo "FAIL: Vulkan Validation Error in TAA + Latewarp test:"
+    cat "$TAA_LOG"
+    exit 1
+fi
+grep -q "aa=taa" "$TAA_LOG"
+grep -q "latency=latewarp_shader" "$TAA_LOG"
+verify_bmp "$TAA_BMP"
+
+# 5c. HTTP API honesty (fallback without DLLs) + AOV invariance (albedo identical with TAA+Latewarp ON vs OFF)
+echo "  Verifying HTTP API 4-layer honesty & AOV invariance..."
+python3 - "$ROOT_DIR" << 'PYAPI'
+import json, os, signal, subprocess, sys, time, urllib.request
+root_dir = sys.argv[1]
+env = os.environ.copy()
+env["RAYSEED_NO_TELEMETRY"] = "1"
+env["RAYSEED_PORT"] = "17781"
+env["ASAN_OPTIONS"] = "detect_leaks=0"
+
+def get_json(path):
+    with urllib.request.urlopen(f"http://127.0.0.1:17781{path}", timeout=10) as r:
+        return json.loads(r.read().decode())
+
+def get_bytes(path):
+    with urllib.request.urlopen(f"http://127.0.0.1:17781{path}", timeout=15) as r:
+        return r.read()
+
+def post_cmd(payload):
+    req = urllib.request.Request(
+        "http://127.0.0.1:17781/api/command",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read().decode())
+
+proc = subprocess.Popen(
+    [os.path.join(root_dir, "engine/bin/RaySeed"), "--headless", "--sw", "--paused",
+     "--width", "160", "--height", "90", "--frames", "0",
+     "--reconstruct", "svgf", "--aa", "fsr", "--fg", "dlss_g", "--fg-mult", "4", "--latency", "latewarp",
+     "--scene", "project/noclip_starter/scene.json"],
+    cwd=root_dir, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+)
+try:
+    st = None
+    for _ in range(40):
+        time.sleep(0.25)
+        try:
+            st = get_json("/api/state")
+            break
+        except Exception:
+            pass
+    assert st is not None, "AgentServer did not respond"
+    assert st["requestedUpscalerMode"] == "fsr", st
+    assert st["effectiveUpscalerMode"] == "taa", st
+    assert st["upscalerFallbackReason"] == "missing_dll", st
+    assert st["requestedFrameGenMode"] == "dlss_g", st
+    assert st["effectiveFrameGenMode"] == "off", st
+    assert st["frameGenFallbackReason"] == "headless", st
+    assert st["requestedLatencyMode"] == "latewarp", st
+    assert st["effectiveLatencyMode"] == "latewarp_shader", st
+    assert st["caps"]["taa"] is True and st["caps"]["latewarpShader"] is True, st["caps"]
+
+    # Step 1 frame and capture albedo AOV with TAA+Latewarp ON
+    assert post_cmd({"action": "setUpscalerMode", "mode": "taa"}).get("ok") is True
+    assert post_cmd({"action": "setLatencyMode", "mode": "latewarp"}).get("ok") is True
+    assert post_cmd({"action": "step", "dt": 0.016, "frames": 1}).get("ok") is True
+    albedo_on = get_bytes("/api/screenshot?pass=albedo")
+    assert albedo_on[:2] == b"BM"
+
+    # Switch TAA+Latewarp OFF and capture albedo AOV -> must be bit-for-bit identical
+    assert post_cmd({"action": "setUpscalerMode", "mode": "off"}).get("ok") is True
+    assert post_cmd({"action": "setLatencyMode", "mode": "off"}).get("ok") is True
+    assert post_cmd({"action": "step", "dt": 0.016, "frames": 1}).get("ok") is True
+    albedo_off = get_bytes("/api/screenshot?pass=albedo")
+    assert albedo_on == albedo_off, "FAIL: Albedo AOV differed between TAA+Latewarp ON vs OFF!"
+    print("  OK: 4-layer fallback honesty & albedo AOV invariance verified!")
+finally:
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=10) == 0
+PYAPI
+
 echo "================================================================="
 echo "  ALL LINUX HEADLESS TESTS PASSED!"
 echo "================================================================="
+

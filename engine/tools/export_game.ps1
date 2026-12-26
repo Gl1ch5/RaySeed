@@ -8,10 +8,13 @@ $RootDir = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $ProjectDir = ""
 $OutputDir = ""
 $MakeZip = $false
+$IncludeOptionalSdk = $false
 
 foreach ($a in $RawArgs) {
     if ($a -eq "--zip" -or $a -eq "-Zip" -or $a -eq "/zip") {
         $MakeZip = $true
+    } elseif ($a -eq "--include-optional-sdk" -or $a -eq "-IncludeOptionalSdk") {
+        $IncludeOptionalSdk = $true
     } elseif (-not $ProjectDir) {
         $ProjectDir = $a
     } elseif (-not $OutputDir) {
@@ -227,8 +230,31 @@ if ($Zig) {
 # 6. Copy ONLY runtime files to dist/<name>/ (no src, external, tools, build/obj, docs, recipes, .git)
 Write-Host "[RaySeed Export] Packaging runtime assets into $OutputDir..."
 $BinDir = Join-Path $RootDir "engine\bin"
+$BaseDlls = @(
+    "sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "sl.dlss_d.dll",
+    "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlss.dll", "nvngx_dlssd.dll", "NRD.dll"
+)
+$OptionalDllPatterns = @(
+    "amd_fidelityfx_*.dll", "libxess*.dll", "sl.dlss_g.dll", "nvngx_dlssg.dll",
+    "sl.latewarp.dll", "nvngx_latewarp.dll"
+)
 if (Test-Path $BinDir) {
-    Get-ChildItem -Path $BinDir -Filter "*.dll" | Copy-Item -Destination $OutputDir -Force
+    foreach ($dll in $BaseDlls) {
+        $src = Join-Path $BinDir $dll
+        if (Test-Path $src) { Copy-Item -Force $src $OutputDir }
+    }
+    $optCopied = @()
+    foreach ($pat in $OptionalDllPatterns) {
+        Get-ChildItem -Path $BinDir -Filter $pat -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item -Force $_.FullName $OutputDir
+            $optCopied += $_.Name
+        }
+    }
+    if ($optCopied.Count -gt 0) {
+        Write-Host "[RaySeed Export] Bundled optional SDK DLLs: $($optCopied -join ', ')"
+    } elseif ($IncludeOptionalSdk) {
+        Write-Host "[RaySeed Export] Note: -IncludeOptionalSdk specified, but no optional FSR/XeSS/DLSS-G/Latewarp DLLs found in engine\bin\"
+    }
 }
 foreach ($nrdDll in @("engine\external\nrd\_Bin\Release\NRD.dll", "engine\external\nrd\build\Release\NRD.dll")) {
     $srcNrdDll = Join-Path $RootDir $nrdDll

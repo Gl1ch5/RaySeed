@@ -102,7 +102,21 @@ public:
     std::atomic<uint32_t> renderW{1280}, renderH{720}, displayW{1280}, displayH{720};
     std::atomic<int> dlssMode{1}, reflexMode{2}, reconstructMode{int(ReconstructMode::Svgf)}, effectiveReconstructMode{int(ReconstructMode::Svgf)}, fallbackReasonCode{0}, rrPreset{0}, ptSpp{1}, ptBounces{2};
     std::atomic<bool> paused{false};
-    std::atomic<bool> reflexSupported{false}, dlssRRSupported{false}, nrdSupported{false}, fsrSupported{false}, hwRtSupported{false};
+    std::atomic<bool> reflexSupported{false}, dlssRRSupported{false}, dlssSRSupported{false}, dlssGSupported{false};
+    std::atomic<bool> nrdSupported{false}, fsrSupported{false}, xessSupported{false}, fsrFgSupported{false}, xessFgSupported{false};
+    std::atomic<bool> antiLag2Supported{false}, latewarpNgxSupported{false}, latewarpShaderSupported{true}, hwRtSupported{false};
+    std::atomic<int> dlssGMaxMult{2};
+
+    std::atomic<int> upscalerMode{int(UpscalerMode::Taa)}, effectiveUpscalerMode{int(UpscalerMode::Taa)}, upscalerPreset{int(UpscalerPreset::NativeAA)};
+    std::atomic<int> frameGenMode{int(FrameGenMode::Off)}, effectiveFrameGenMode{int(FrameGenMode::Off)};
+    std::atomic<int> frameGenMult{2}, effectiveFrameGenMult{1};
+    std::atomic<int> latencyMode{int(LatencyMode::Off)};
+
+    std::mutex layerStateMtx;
+    std::string upscalerFallbackReason;
+    std::string frameGenFallbackReason;
+    std::string effectiveLatencyModeStr = "off";
+    std::string latencyFallbackReason;
 
     static const char* fallbackReasonFromCode(int code) {
         if (code == 1) return "nrd_unavailable";
@@ -114,6 +128,11 @@ public:
     std::atomic<int> requestedDlssMode{-1};
     std::atomic<int> requestedReflexMode{-1};
     std::atomic<int> requestedReconstructMode{-1};
+    std::atomic<int> requestedUpscalerMode{-1};
+    std::atomic<int> requestedUpscalerPreset{-1};
+    std::atomic<int> requestedFrameGenMode{-1};
+    std::atomic<int> requestedFrameGenMult{-1};
+    std::atomic<int> requestedLatencyMode{-1};
     std::atomic<int> requestedRrPreset{-1};
     std::atomic<int> requestedPtSpp{-1};
     std::atomic<int> requestedPtBounces{-1};
@@ -338,6 +357,78 @@ private:
             ok["mode"] = Json(reconstructModeId(rm));
             return ok.dump();
         }
+        if ((act == "setUpscalerMode" || act == "setAA") && (cmd.has("mode") || cmd.has("preset"))) {
+            if (cmd.has("mode")) {
+                UpscalerMode um = UpscalerMode::Taa;
+                if (cmd["mode"].type == Json::Type::String) {
+                    if (!parseUpscalerMode(cmd["mode"].asStr(""), um)) {
+                        Json err = Json::object();
+                        err["ok"] = Json(false);
+                        err["error"] = Json("Unknown upscaler mode (use none|taa|dlss_rr|dlss_sr|fsr|xess)");
+                        return err.dump();
+                    }
+                } else {
+                    um = UpscalerMode(std::clamp(cmd["mode"].asInt(1), 0, int(kUpscalerModeCount - 1)));
+                }
+                self->requestedUpscalerMode = int(um);
+                ok["mode"] = Json(upscalerModeId(um));
+            }
+            if (cmd.has("preset")) {
+                UpscalerPreset pr = UpscalerPreset::NativeAA;
+                if (cmd["preset"].type == Json::Type::String) {
+                    if (!parseUpscalerPreset(cmd["preset"].asStr(""), pr)) {
+                        Json err = Json::object();
+                        err["ok"] = Json(false);
+                        err["error"] = Json("Unknown upscaler preset (use native_aa|quality|balanced|performance|ultra_perf)");
+                        return err.dump();
+                    }
+                } else {
+                    pr = UpscalerPreset(std::clamp(cmd["preset"].asInt(0), 0, 4));
+                }
+                self->requestedUpscalerPreset = int(pr);
+                ok["preset"] = Json(upscalerPresetId(pr));
+            }
+            return ok.dump();
+        }
+        if ((act == "setFrameGenMode" || act == "setFrameGen") && (cmd.has("mode") || cmd.has("mult"))) {
+            if (cmd.has("mode")) {
+                FrameGenMode fgm = FrameGenMode::Off;
+                if (cmd["mode"].type == Json::Type::String) {
+                    if (!parseFrameGenMode(cmd["mode"].asStr(""), fgm)) {
+                        Json err = Json::object();
+                        err["ok"] = Json(false);
+                        err["error"] = Json("Unknown frameGen mode (use off|dlss_g|fsr_fg|xess_fg)");
+                        return err.dump();
+                    }
+                } else {
+                    fgm = FrameGenMode(std::clamp(cmd["mode"].asInt(0), 0, int(kFrameGenModeCount - 1)));
+                }
+                self->requestedFrameGenMode = int(fgm);
+                ok["mode"] = Json(frameGenModeId(fgm));
+            }
+            if (cmd.has("mult")) {
+                int m = sanitizeFrameGenMult(cmd["mult"].asInt(2));
+                self->requestedFrameGenMult = m;
+                ok["mult"] = Json(m);
+            }
+            return ok.dump();
+        }
+        if ((act == "setLatencyMode" || act == "setLatency") && cmd.has("mode")) {
+            LatencyMode lm = LatencyMode::Off;
+            if (cmd["mode"].type == Json::Type::String) {
+                if (!parseLatencyMode(cmd["mode"].asStr(""), lm)) {
+                    Json err = Json::object();
+                    err["ok"] = Json(false);
+                    err["error"] = Json("Unknown latency mode (use off|reflex|reflex_boost|antilag2|latewarp)");
+                    return err.dump();
+                }
+            } else {
+                lm = LatencyMode(std::clamp(cmd["mode"].asInt(0), 0, int(kLatencyModeCount - 1)));
+            }
+            self->requestedLatencyMode = int(lm);
+            ok["mode"] = Json(latencyModeId(lm));
+            return ok.dump();
+        }
         if (act == "setSpp" && cmd.has("spp")) { self->requestedPtSpp = std::clamp(cmd["spp"].asInt(1), 1, 8); return ok.dump(); }
         if (act == "setBounces" && cmd.has("bounces")) { self->requestedPtBounces = std::clamp(cmd["bounces"].asInt(2), 1, 4); return ok.dump(); }
         if (act == "setDebug" && cmd.has("mode") && self->scene) {
@@ -558,6 +649,50 @@ private:
             st["requestedReconstructMode"] = Json(reconstructModeId(curRm));
             st["effectiveReconstructMode"] = Json(reconstructModeId(effRm));
             st["fallbackReason"] = Json(fallbackReasonFromCode(fallbackReasonCode.load()));
+
+            UpscalerMode reqUm = UpscalerMode(upscalerMode.load());
+            UpscalerMode effUm = UpscalerMode(effectiveUpscalerMode.load());
+            UpscalerPreset uPr = UpscalerPreset(upscalerPreset.load());
+            FrameGenMode reqFg = FrameGenMode(frameGenMode.load());
+            FrameGenMode effFg = FrameGenMode(effectiveFrameGenMode.load());
+            LatencyMode reqLm  = LatencyMode(latencyMode.load());
+            std::string uFb, fgFb, effLatStr, latFb;
+            {
+                std::lock_guard<std::mutex> lk(layerStateMtx);
+                uFb = upscalerFallbackReason;
+                fgFb = frameGenFallbackReason;
+                effLatStr = effectiveLatencyModeStr;
+                latFb = latencyFallbackReason;
+            }
+            st["requestedUpscalerMode"] = Json(upscalerModeId(reqUm));
+            st["effectiveUpscalerMode"] = Json(upscalerModeId(effUm));
+            st["upscalerPreset"]        = Json(upscalerPresetId(uPr));
+            st["upscalerFallbackReason"] = Json(uFb);
+            st["requestedFrameGenMode"] = Json(frameGenModeId(reqFg));
+            st["effectiveFrameGenMode"] = Json(frameGenModeId(effFg));
+            st["requestedFrameGenMult"] = Json(frameGenMult.load());
+            st["effectiveFrameGenMult"] = Json(effectiveFrameGenMult.load());
+            st["frameGenFallbackReason"] = Json(fgFb);
+            st["requestedLatencyMode"]  = Json(latencyModeId(reqLm));
+            st["effectiveLatencyMode"]  = Json(effLatStr);
+            st["latencyFallbackReason"] = Json(latFb);
+
+            Json caps = Json::object();
+            caps["taa"]            = Json(true);
+            caps["dlssRR"]         = Json(dlssRRSupported.load());
+            caps["dlssSR"]         = Json(dlssSRSupported.load());
+            caps["fsr"]            = Json(fsrSupported.load());
+            caps["xess"]           = Json(xessSupported.load());
+            caps["dlssG"]          = Json(dlssGSupported.load());
+            caps["dlssGMaxMult"]   = Json(dlssGMaxMult.load());
+            caps["fsrFg"]          = Json(fsrFgSupported.load());
+            caps["xessFg"]         = Json(xessFgSupported.load());
+            caps["reflex1"]        = Json(reflexSupported.load());
+            caps["antiLag2"]       = Json(antiLag2Supported.load());
+            caps["latewarpNgx"]    = Json(latewarpNgxSupported.load());
+            caps["latewarpShader"] = Json(latewarpShaderSupported.load());
+            st["caps"] = caps;
+
             st["paused"] = Json(paused.load());
             st["ptSpp"] = Json(ptSpp.load());
             st["ptBounces"] = Json(ptBounces.load());

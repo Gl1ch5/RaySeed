@@ -50,6 +50,8 @@ layout(std140, binding = 0) uniform SceneUBO {
     vec4 extraParams;         // x = dt, y = targetLum, z = lutSize, w = infiniteGround (0/1)
     vec4 worldParams;         // x = maxTraceDist, y = groundProtoId (20..25), z = sunSpecScale, w = hazeDensity
     vec4 skyProcParams;       // x = skyMode (0=hdri,1=procedural), y = turbidity, z = sunElevRad, w = sunAzimRad
+    vec4 jitterParams;        // xy = jitterCurr (px), zw = jitterPrev (px)
+    mat4 latewarpReproj;      // delta reprojection matrix for Frame Warp / Latewarp
 } ubo;
 
 layout(std430, binding = 1) readonly buffer ObjectBuffer   { GpuObject   objects[];   };

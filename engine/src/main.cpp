@@ -195,15 +195,8 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
             if (ImGui::Combo("Reconstruct", &rec, recItems, 5)) {
                 renderer.setReconstructMode(ReconstructMode(rec));
             }
-
-            // NRD parameters shown when NRD REBLUR or NRD RELAX is selected
             if (renderer.reconstructMode == ReconstructMode::NrdReblur ||
                 renderer.reconstructMode == ReconstructMode::NrdRelax) {
-                const char* nrdVariants[] = {"REBLUR", "RELAX"};
-                int nrdIdx = (renderer.reconstructMode == ReconstructMode::NrdRelax) ? 1 : 0;
-                if (ImGui::Combo("NRD Mode", &nrdIdx, nrdVariants, 2)) {
-                    renderer.setReconstructMode(nrdIdx == 1 ? ReconstructMode::NrdRelax : ReconstructMode::NrdReblur);
-                }
                 if (ImGui::Checkbox("NRD Anti-Firefly", &renderer.nrd.settings.enableAntiFirefly)) {
                     renderer.nrdResetPending = true;
                 }
@@ -211,26 +204,76 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
                     renderer.nrdResetPending = true;
                 }
                 if (!renderer.nrd.isAvailable()) {
-                    ImGui::TextDisabled("NRD SDK not built — active fallback: SVGF");
+                    ImGui::TextDisabled("Effective: SVGF (NRD SDK not built)");
                 }
-            }
-
-            // Upscaler selection (None / DLSS RR / AMD FSR when DLL present)
-            if (renderer.upscaler.isFsrAvailable()) {
-                const char* upItems[] = {"None", "DLSS RR", "AMD FSR"};
-                int up = int(renderer.upscaler.activeMode);
-                if (ImGui::Combo("Upscaler", &up, upItems, 3)) {
-                    renderer.upscaler.activeMode = UpscalerMode(up);
-                    if (renderer.upscaler.activeMode == UpscalerMode::DlssRR && renderer.sl.dlssRRSupported) {
-                        renderer.setReconstructMode(ReconstructMode::DlssRR);
-                    }
-                }
-            }
-
-            if (renderer.reconstructMode == ReconstructMode::DlssRR) {
+            } else if (renderer.reconstructMode == ReconstructMode::DlssRR) {
                 const char* dlssItems[] = {"DLAA", "Quality", "Balanced", "Performance", "Ultra Perf"};
                 int dl = int(renderer.sl.dlssMode);
-                if (ImGui::Combo("DLSS Mode", &dl, dlssItems, 5)) renderer.setDlssMode(DlssMode(dl));
+                if (ImGui::Combo("DLSS-RR Preset", &dl, dlssItems, 5)) renderer.setDlssMode(DlssMode(dl));
+                if (!renderer.sl.isDlssRRActive()) {
+                    ImGui::TextDisabled("Effective: SVGF (DLSS-RR unavailable)");
+                }
+            }
+
+            ImGui::Separator();
+            bool rrOwnsUpscale = (renderer.effectiveReconstructMode() == ReconstructMode::DlssRR);
+            if (rrOwnsUpscale) {
+                ImGui::BeginDisabled(true);
+                int dummy = 0;
+                const char* handledItems[] = {"Handled by DLSS-RR"};
+                ImGui::Combo("Upscaler / AA", &dummy, handledItems, 1);
+                ImGui::EndDisabled();
+            } else {
+                const char* upItems[] = {"Off", "TAA (Built-in)", "DLSS-SR / DLAA", "AMD FSR", "Intel XeSS"};
+                int up = int(renderer.upscalerMode);
+                if (ImGui::Combo("Upscaler / AA", &up, upItems, 5)) {
+                    renderer.setUpscalerMode(UpscalerMode(up));
+                }
+                if (renderer.upscalerMode == UpscalerMode::DlssSR ||
+                    renderer.upscalerMode == UpscalerMode::Fsr ||
+                    renderer.upscalerMode == UpscalerMode::XeSS) {
+                    const char* prItems[] = {"Native AA", "Quality", "Balanced", "Performance"};
+                    int pr = int(renderer.upscalerPreset);
+                    if (ImGui::Combo("AA Preset", &pr, prItems, 4)) {
+                        renderer.setUpscalerPreset(UpscalerPreset(pr));
+                    }
+                }
+                std::string uFb = renderer.upscalerFallbackReason();
+                if (!uFb.empty()) {
+                    ImGui::TextDisabled("Effective: %s (%s)", upscalerModeName(renderer.effectiveUpscalerMode()), uFb.c_str());
+                }
+            }
+
+            const char* fgItems[] = {"Off", "DLSS-G", "FSR FG", "XeSS FG"};
+            int fgIdx = int(renderer.frameGenMode);
+            if (ImGui::Combo("Frame Gen", &fgIdx, fgItems, 4)) {
+                renderer.setFrameGenMode(FrameGenMode(fgIdx));
+            }
+            if (renderer.frameGenMode == FrameGenMode::DlssG) {
+                const char* multItems[] = {"2x", "3x", "4x", "6x"};
+                int mIdx = (renderer.frameGenMult == 3) ? 1 : (renderer.frameGenMult == 4 ? 2 : (renderer.frameGenMult == 6 ? 3 : 0));
+                if (ImGui::Combo("FG Multiplier", &mIdx, multItems, 4)) {
+                    static const int multVals[4] = {2, 3, 4, 6};
+                    renderer.setFrameGenMult(multVals[mIdx]);
+                }
+            }
+            {
+                std::string fgFb = renderer.frameGenFallbackReason();
+                if (!fgFb.empty()) {
+                    ImGui::TextDisabled("Effective FG: %s (%s)", frameGenModeName(renderer.effectiveFrameGenMode()), fgFb.c_str());
+                }
+            }
+
+            const char* latItems[] = {"Off", "NVIDIA Reflex", "AMD Anti-Lag 2", "Reflex 2 (Latewarp)"};
+            int latIdx = int(renderer.latencyMode);
+            if (ImGui::Combo("Low Latency", &latIdx, latItems, 4)) {
+                renderer.setLatencyMode(LatencyMode(latIdx));
+            }
+            {
+                std::string latFb = renderer.latencyFallbackReason();
+                if (!latFb.empty()) {
+                    ImGui::TextDisabled("Effective Latency: %s (%s)", renderer.effectiveLatencyModeName().c_str(), latFb.c_str());
+                }
             }
 
             int spp = renderer.ptSpp;
@@ -397,6 +440,11 @@ struct CliOptions {
     std::string outBmp;
     std::string scenePath;
     std::string reconstructOverride;
+    std::string aaOverride;
+    std::string aaPresetOverride;
+    std::string fgOverride;
+    int fgMultOverride = 0;
+    std::string latencyOverride;
     bool forceSw = false;
     bool validation = false;
     bool paused = false;
@@ -434,6 +482,16 @@ static CliOptions parseCli(int argc, char** argv) {
             if (const char* v = needNext("--scene")) o.scenePath = v;
         } else if (a == "--reconstruct") {
             if (const char* v = needNext("--reconstruct")) o.reconstructOverride = v;
+        } else if (a == "--aa") {
+            if (const char* v = needNext("--aa")) o.aaOverride = v;
+        } else if (a == "--aa-preset") {
+            if (const char* v = needNext("--aa-preset")) o.aaPresetOverride = v;
+        } else if (a == "--fg") {
+            if (const char* v = needNext("--fg")) o.fgOverride = v;
+        } else if (a == "--fg-mult") {
+            if (const char* v = needNext("--fg-mult")) o.fgMultOverride = std::atoi(v);
+        } else if (a == "--latency") {
+            if (const char* v = needNext("--latency")) o.latencyOverride = v;
         } else if (!a.empty() && a[0] != '-' && o.scenePath.empty()) {
             o.scenePath = a;
         }
@@ -478,7 +536,12 @@ int main(int argc, char** argv) {
                   << "  --sw                  Force software Linear BVH (recommended for Lavapipe)\n"
                   << "  --validation          Enable VK_LAYER_KHRONOS_validation if installed\n"
                   << "  --paused              Start in paused deterministic mode (advance via HTTP step)\n"
-                  << "  --reconstruct <mode>  raw | svgf | nrd_reblur | nrd_relax | dlss_rr\n";
+                  << "  --reconstruct <mode>  raw | svgf | nrd_reblur | nrd_relax | dlss_rr\n"
+                  << "  --aa <mode>           none | taa | dlss_rr | dlss_sr | fsr | xess\n"
+                  << "  --aa-preset <preset>  native_aa | quality | balanced | performance | ultra_perf\n"
+                  << "  --fg <mode>           off | dlss_g | fsr_fg | xess_fg\n"
+                  << "  --fg-mult <N>         2 | 3 | 4 | 6\n"
+                  << "  --latency <mode>      off | reflex | reflex_boost | antilag2 | latewarp\n";
         return 0;
     }
 
@@ -549,6 +612,41 @@ int main(int argc, char** argv) {
             std::cerr << "[RaySeed] Unknown --reconstruct mode: " << cli.reconstructOverride << "\n";
         }
     }
+    if (!cli.aaPresetOverride.empty()) {
+        UpscalerPreset pr{};
+        if (parseUpscalerPreset(cli.aaPresetOverride, pr)) {
+            renderer.setUpscalerPreset(pr);
+        } else {
+            std::cerr << "[RaySeed] Unknown --aa-preset: " << cli.aaPresetOverride << "\n";
+        }
+    }
+    if (!cli.aaOverride.empty()) {
+        UpscalerMode um{};
+        if (parseUpscalerMode(cli.aaOverride, um)) {
+            renderer.setUpscalerMode(um);
+        } else {
+            std::cerr << "[RaySeed] Unknown --aa mode: " << cli.aaOverride << "\n";
+        }
+    }
+    if (cli.fgMultOverride > 0) {
+        renderer.setFrameGenMult(cli.fgMultOverride);
+    }
+    if (!cli.fgOverride.empty()) {
+        FrameGenMode fgm{};
+        if (parseFrameGenMode(cli.fgOverride, fgm)) {
+            renderer.setFrameGenMode(fgm);
+        } else {
+            std::cerr << "[RaySeed] Unknown --fg mode: " << cli.fgOverride << "\n";
+        }
+    }
+    if (!cli.latencyOverride.empty()) {
+        LatencyMode lm{};
+        if (parseLatencyMode(cli.latencyOverride, lm)) {
+            renderer.setLatencyMode(lm);
+        } else {
+            std::cerr << "[RaySeed] Unknown --latency mode: " << cli.latencyOverride << "\n";
+        }
+    }
 
     AddonHost addonHost;
     addonHost.init(&scene, [&](const std::string& feat) -> bool {
@@ -583,6 +681,10 @@ int main(int argc, char** argv) {
         std::cout << "[RaySeed] Headless render: " << cli.width << "x" << cli.height
                   << " | frames=" << cli.frames
                   << " | backend=" << (renderer.hwRtSupported ? "HW_RT" : "SW_BVH")
+                  << " | reconstruct=" << reconstructModeId(renderer.effectiveReconstructMode())
+                  << " | aa=" << upscalerModeId(renderer.effectiveUpscalerMode())
+                  << " | fg=" << frameGenModeId(renderer.effectiveFrameGenMode())
+                  << " | latency=" << renderer.effectiveLatencyModeName()
                   << " | reconstruct=" << reconstructModeName(renderer.reconstructMode)
                   << " | effectiveReconstruct=" << reconstructModeId(renderer.effectiveReconstructMode())
                   << " | scene=" << scenePath << "\n";
@@ -625,7 +727,18 @@ int main(int argc, char** argv) {
     server.start(&scene, renderer.gpuName, port);
     server.hwRtSupported = renderer.hwRtSupported;
     server.dlssRRSupported = renderer.sl.dlssRRSupported;
-    server.reflexSupported = renderer.sl.reflexSupported;
+    server.dlssSRSupported = renderer.sl.dlssSRSupported;
+    server.dlssGSupported  = renderer.sl.dlssGSupported;
+    server.dlssGMaxMult    = renderer.sl.dlssGMaxMult;
+    server.reflexSupported = renderer.latency.reflex1Supported;
+    server.antiLag2Supported = renderer.latency.antiLag2Supported;
+    server.latewarpNgxSupported = renderer.latency.latewarpNgxReady;
+    server.latewarpShaderSupported = renderer.latency.latewarpShaderAvailable;
+    server.nrdSupported = renderer.nrd.isAvailable();
+    server.fsrSupported = renderer.upscaler.isFsrAvailable();
+    server.xessSupported = renderer.upscaler.isXessAvailable();
+    server.fsrFgSupported = renderer.fg.isFsrFgAvailable();
+    server.xessFgSupported = renderer.fg.isXessFgAvailable();
     auto syncReconstructToServer = [&]() {
         server.reconstructMode = int(renderer.reconstructMode);
         server.effectiveReconstructMode = int(renderer.effectiveReconstructMode());
@@ -634,9 +747,23 @@ int main(int argc, char** argv) {
         if (std::strcmp(reason, "nrd_unavailable") == 0) rcode = 1;
         else if (std::strcmp(reason, "dlss_rr_unavailable") == 0) rcode = 2;
         server.fallbackReasonCode = rcode;
+
+        server.upscalerMode = int(renderer.upscalerMode);
+        server.effectiveUpscalerMode = int(renderer.effectiveUpscalerMode());
+        server.upscalerPreset = int(renderer.upscalerPreset);
+        server.frameGenMode = int(renderer.frameGenMode);
+        server.effectiveFrameGenMode = int(renderer.effectiveFrameGenMode());
+        server.frameGenMult = renderer.frameGenMult;
+        server.effectiveFrameGenMult = renderer.effectiveFrameGenMult();
+        server.latencyMode = int(renderer.latencyMode);
+        {
+            std::lock_guard<std::mutex> lk(server.layerStateMtx);
+            server.upscalerFallbackReason = renderer.upscalerFallbackReason();
+            server.frameGenFallbackReason = renderer.frameGenFallbackReason();
+            server.effectiveLatencyModeStr = renderer.effectiveLatencyModeName();
+            server.latencyFallbackReason = renderer.latencyFallbackReason();
+        }
     };
-    server.nrdSupported = renderer.nrd.isAvailable();
-    server.fsrSupported = renderer.upscaler.isFsrAvailable();
     server.paused = cli.paused;
     syncReconstructToServer();
     server.renderW = renderer.renderW;
@@ -716,6 +843,31 @@ int main(int argc, char** argv) {
         int reqRc = server.requestedReconstructMode.exchange(-1);
         if (reqRc >= 0) {
             renderer.setReconstructMode(ReconstructMode(reqRc));
+            syncReconstructToServer();
+        }
+        int reqUp = server.requestedUpscalerMode.exchange(-1);
+        if (reqUp >= 0) {
+            renderer.setUpscalerMode(UpscalerMode(reqUp));
+            syncReconstructToServer();
+        }
+        int reqUpPr = server.requestedUpscalerPreset.exchange(-1);
+        if (reqUpPr >= 0) {
+            renderer.setUpscalerPreset(UpscalerPreset(reqUpPr));
+            syncReconstructToServer();
+        }
+        int reqFg = server.requestedFrameGenMode.exchange(-1);
+        if (reqFg >= 0) {
+            renderer.setFrameGenMode(FrameGenMode(reqFg));
+            syncReconstructToServer();
+        }
+        int reqFgM = server.requestedFrameGenMult.exchange(-1);
+        if (reqFgM > 0) {
+            renderer.setFrameGenMult(reqFgM);
+            syncReconstructToServer();
+        }
+        int reqLat = server.requestedLatencyMode.exchange(-1);
+        if (reqLat >= 0) {
+            renderer.setLatencyMode(LatencyMode(reqLat));
             syncReconstructToServer();
         }
         int reqSpp = server.requestedPtSpp.exchange(-1);
@@ -840,6 +992,11 @@ int main(int argc, char** argv) {
                 if (renderer.reconstructMode == ReconstructMode::DlssRR && !renderer.sl.isDlssRRActive()) recLbl = "SVGF";
                 else if ((renderer.reconstructMode == ReconstructMode::NrdReblur || renderer.reconstructMode == ReconstructMode::NrdRelax) && !renderer.nrd.isAvailable()) recLbl = "SVGF";
                 hudState.reconstructStatus = recLbl;
+                hudState.aaStatus = upscalerModeName(renderer.effectiveUpscalerMode());
+                hudState.fgStatus = (renderer.effectiveFrameGenMode() == FrameGenMode::Off)
+                    ? "OFF"
+                    : (std::string(frameGenModeName(renderer.effectiveFrameGenMode())) + " " + std::to_string(renderer.effectiveFrameGenMult()) + "x");
+                hudState.latencyStatus = renderer.effectiveLatencyModeName();
                 hudState.mouseCaptured = g_mouseCaptured;
                 hud.render(hudState);
             }

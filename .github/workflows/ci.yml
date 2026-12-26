@@ -32,6 +32,11 @@ jobs:
             g++ gcc python3 glslang-tools spirv-tools \
             libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
 
+      - name: Lint Linux shell scripts (bash -n)
+        run: |
+          chmod +x scripts/linux/*.sh engine/tools/setup_sdk_linux.sh
+          bash -n scripts/linux/*.sh engine/tools/setup_sdk_linux.sh
+
       - name: Run Linux Headless Auto-Test Suite
         run: |
           chmod +x build.sh engine/build_shaders.sh engine/tools/test_linux_headless.sh engine/tools/scan_addons.py

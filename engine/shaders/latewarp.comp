@@ -1,0 +1,70 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// RaySeed Pass 7: Experimental Reflex 2 / Latewarp (Frame Warp) Compute Shader
+// Runs after postprocess.comp (before present) when LatencyMode == Reflex2Latewarp
+// and nvngx_latewarp.dll is absent (effectiveLatencyMode = "latewarp_shader").
+// Skipped completely when debugMode != 0 so diagnostic AOVs remain untouched.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(r32f,  binding = 11) readonly  uniform image2D gDepth;
+layout(rgba8, binding = 51) readonly  uniform image2D imgPreWarp;
+layout(rgba8, binding = 15) writeonly uniform image2D imgFinal;
+
+vec3 samplePreWarpBilinear(vec2 uv, ivec2 dims) {
+    vec2 fpos = uv * vec2(dims) - 0.5;
+    ivec2 p0 = ivec2(floor(fpos));
+    vec2 f = fract(fpos);
+    ivec2 p00 = clamp(p0,               ivec2(0), dims - 1);
+    ivec2 p10 = clamp(p0 + ivec2(1, 0), ivec2(0), dims - 1);
+    ivec2 p01 = clamp(p0 + ivec2(0, 1), ivec2(0), dims - 1);
+    ivec2 p11 = clamp(p0 + ivec2(1, 1), ivec2(0), dims - 1);
+    vec3 c00 = imageLoad(imgPreWarp, p00).rgb;
+    vec3 c10 = imageLoad(imgPreWarp, p10).rgb;
+    vec3 c01 = imageLoad(imgPreWarp, p01).rgb;
+    vec3 c11 = imageLoad(imgPreWarp, p11).rgb;
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dispDims = ivec2(ubo.skyHorizon_reflStr.xy);
+    if (px.x >= dispDims.x || px.y >= dispDims.y) return;
+
+    ivec2 renDims = ivec2(ubo.renderParams.xy);
+    ivec2 renPx = clamp(ivec2((vec2(px) + 0.5) * (vec2(renDims) / vec2(dispDims))), ivec2(0), renDims - 1);
+    float depth = clamp(imageLoad(gDepth, renPx).r, 0.0, 1.0);
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(dispDims);
+    vec2 ndc = uv * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+
+    // Reproject fresh-camera NDC ray back into rendered-frame clip space
+    vec4 srcClip = ubo.latewarpReproj * vec4(ndc, depth, 1.0);
+    if (srcClip.w <= 1e-4) {
+        imageStore(imgFinal, px, imageLoad(imgPreWarp, px));
+        return;
+    }
+
+    vec2 srcNdc = srcClip.xy / srcClip.w;
+    vec2 srcUv = vec2(srcNdc.x * 0.5 + 0.5, 0.5 - srcNdc.y * 0.5);
+
+    vec3 warped;
+    if (srcUv.x >= 0.0 && srcUv.x <= 1.0 && srcUv.y >= 0.0 && srcUv.y <= 1.0) {
+        warped = samplePreWarpBilinear(srcUv, dispDims);
+    } else {
+        // Clamp + 3x3 neighbor fill for disoccluded border regions
+        vec2 clampedUv = clamp(srcUv, vec2(0.0), vec2(1.0));
+        ivec2 cp = clamp(ivec2(clampedUv * vec2(dispDims)), ivec2(0), dispDims - 1);
+        vec3 acc = vec3(0.0);
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                acc += imageLoad(imgPreWarp, clamp(cp + ivec2(dx, dy), ivec2(0), dispDims - 1)).rgb;
+            }
+        }
+        warped = acc / 9.0;
+    }
+
+    imageStore(imgFinal, px, vec4(warped, 1.0));
+}

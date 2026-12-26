@@ -2,7 +2,20 @@
 
 All notable changes to the `experimental` branch of **RaySeed** are documented here.
 
-## [Unreleased / nightly-experimental] — 2026-12-25
+## [Unreleased / nightly-experimental] — 2026-12-26
+
+### Added
+- **4-Layer Modular AA / Upscaling / Frame Generation / Low-Latency Pipeline:**
+  - **Built-in Cross-Vendor TAA (`engine/shaders/taa.comp`):** Halton(2,3) subpixel jitter (`SceneUBO` extended to 464 bytes, 16-byte aligned), 3×3 closest-depth velocity dilation, YCoCg variance clipping (`gamma = 1.15`), Reinhard HDR compression, and velocity-adaptive history blend. Works on any Vulkan 1.2+ GPU including Lavapipe.
+  - **DLSS-SR / DLAA & DLSS-G Frame Generation (`engine/src/streamline_bridge.hpp`):** Streamline `kFeatureDLSS` and `kFeatureDLSS_G` (2x/3x/4x/6x) integration with zero extra headers required for core build; automatically disabled in `--headless` (`fallbackReason = "headless"`).
+  - **Cross-Vendor Optional Bridges (`upscaler_bridge.hpp`, `fg_bridge.hpp`, `latency_bridge.hpp`):** Dynamic `LoadLibraryA` / `dlopen` loading for AMD FSR, Intel XeSS, FSR FG, XeSS FG, NVIDIA Reflex 1, AMD Anti-Lag 2 (`VK_AMD_anti_lag`), and NVIDIA Reflex 2 / Latewarp (`nvngx_latewarp.dll` + built-in `engine/shaders/latewarp.comp` shader fallback, skipped on AOVs).
+  - **Honest 4-Layer HTTP API, CLI & ImGui UI:** Added CLI flags `--aa`, `--aa-preset`, `--fg`, `--fg-mult`, `--latency`; HTTP commands `setUpscalerMode`, `setFrameGenMode`, `setLatencyMode`; `GET /api/state` reports `requested*`, `effective*`, `*FallbackReason`, and `caps` for all 4 layers; removed duplicate `NRD Mode` dropdown in Studio Controls; added Obsidian Mono v2.3 HUD scrim & glyph drop-shadow (`hud_overlay.hpp`).
+- **Cross-Platform `scripts/windows/` & `scripts/linux/` Layout + Optional SDK Installers:**
+  - Moved all 13 Windows `.bat` scripts into `scripts/windows/` (CRLF, updated `%~dp0..\..`) and added 7 new `.bat` wrappers (`Download_FSR.bat`, `Download_XeSS.bat`, `Download_MFG_Unlocker.bat`, `Remove_MFG_Unlocker.bat`, `Setup_Reflex2.bat`, `Run_NRD_TAA.bat`, `Run_NRD_DLAA.bat`).
+  - Added 20 executable Linux `.sh` scripts in `scripts/linux/` (LF, `chmod +x`, `ROOT_DIR`-relative) plus SDK installers in `engine/tools/` (`setup_fsr.ps1`, `setup_xess.ps1`, `setup_mfg_unlocker.ps1`, `setup_reflex2.ps1`, `setup_sdk_linux.sh`) and bilingual `scripts/README.md`.
+- **Expanded Linux Headless Tests & CI:** Added C++ unit tests (`SceneUBO` alignment, Halton jitter, 4-layer parsers), Lavapipe TAA+Latewarp validation render, HTTP API fallback honesty check, and albedo AOV invariance test (`test_linux_headless.sh`, `ci.yml`).
+
+## [Prebuilt NRD 4.18.1 & Quick Scripts] — 2026-12-25
 
 ### Added
 - **Prebuilt Windows NVIDIA NRD 4.18.1 in GitHub Actions CI & Releases:**

@@ -58,12 +58,12 @@ Build.bat
 Export.bat project/prototype_showcase --zip
 ```
 
-## Quick Scripts (`scripts\`) / Быстрые батники без флагов
-Double-click any `.bat` file in `scripts\` (you can also drag & drop any `scene.json` onto `Run_*.bat` or `Headless_Screenshot.bat`):
-- **NRD & Build:** `Download_NRD.bat`, `Build_with_NRD.bat`, `Rebuild_Shaders.bat`
-- **Scenes:** `Run_Noclip_Starter.bat`, `Run_Prototype_Showcase.bat`
-- **Denoisers & Modes:** `Run_NRD_REBLUR.bat`, `Run_NRD_RELAX.bat`, `Run_SVGF.bat`, `Run_RAW.bat`, `Run_SW_BVH.bat`
-- **Export & Screenshot:** `Export_Noclip_Starter.bat`, `Export_Prototype_Showcase.bat`, `Headless_Screenshot.bat` (`dist\screenshot.bmp`, 1280×720)
+## Quick Scripts (`scripts/windows/` & `scripts/linux/`) / Кросс-платформенные скрипты
+All launchers, shader rebuilders, headless runners, and optional SDK helpers are organized in `scripts/windows/` (`.bat`, CRLF) and `scripts/linux/` (`.sh`, LF, executable). See [`scripts/README.md`](scripts/README.md) for the full bilingual table.
+- **Build & Shaders:** `scripts/windows/Build_with_NRD.bat`, `Rebuild_Shaders.bat` | `scripts/linux/build.sh`, `build_with_nrd.sh`, `build_sanitize.sh`, `rebuild_shaders.sh`, `test_headless.sh`
+- **Denoisers & AA Modes:** `Run_NRD_REBLUR`, `Run_NRD_RELAX`, `Run_NRD_TAA`, `Run_NRD_DLAA` (Win), `Run_SVGF`, `Run_RAW`, `Run_SW_BVH`
+- **Optional SDK Installers (git-ignored):** `Download_NRD`, `Download_FSR`, `Download_XeSS`, `Download_MFG_Unlocker` / `Remove_MFG_Unlocker`, `Setup_Reflex2`
+- **Export & Headless:** `scripts/windows/Export_Noclip_Starter.bat`, `Export_Prototype_Showcase.bat`, `Headless_Screenshot.bat` | `scripts/linux/headless_screenshot.sh`, `run_api_server.sh`
 
 ## Controls / Управление (Dev Build)
 - **LMB / RMB / Esc:** lock / release mouse (захват / отпускание мыши)
@@ -84,9 +84,14 @@ Switch live with **`F7`**, **Studio Controls** (ImGui), or HTTP API `{"action": 
 | **NRD RELAX** | `nrd_relax` | Windows, Linux | AMD / Intel / NVIDIA | Optional NVIDIA NRD (`-DRAYSEED_ENABLE_NRD`), sharper low-latency alternative |
 | **DLSS RR** | `dlss_rr` | Windows x64 | NVIDIA RTX | Streamline DLSS Ray Reconstruction (bundled DLLs on Windows) |
 
-- **Optional AMD FSR Hook (`engine/src/upscaler_bridge.hpp`):** Dynamically probes signed AMD FSR SDK 2.4 Vulkan DLLs (`amd_fidelityfx_*.dll`) in `engine/bin/` on Windows (FSR 4.1.2 ML with fallback to FSR 3.1.6). Hidden automatically when DLLs are absent.
+- **4-Layer Modular Pipeline (Denoiser → Upscaler/AA → Frame Gen → Low Latency):**
+  - **Layer 1 — Reconstruct / Denoiser (`--reconstruct`):** `raw`, `svgf`, `nrd_reblur`, `nrd_relax`, `dlss_rr`.
+  - **Layer 2 — Upscaler / AA (`--aa`, `--aa-preset`):** `off`, built-in cross-vendor **`taa`** (Halton(2,3) jitter + closest-depth velocity dilation + YCoCg variance clipping + Reinhard HDR), **`dlss_sr`** (DLSS-SR / DLAA via Streamline), optional **`fsr`** (AMD FSR Vulkan), optional **`xess`** (Intel XeSS Vulkan). Automatically disabled (`Handled by DLSS-RR`) when `Reconstruct == dlss_rr`.
+  - **Layer 3 — Frame Generation (`--fg`, `--fg-mult 2|3|4|6`):** `off`, `dlss_g` (Streamline), optional `fsr_fg`, optional `xess_fg` (always `off` with `fallbackReason="headless"` in `--headless`).
+  - **Layer 4 — Low Latency (`--latency`):** `off`, `reflex` (NVIDIA Reflex 1 / `VK_NV_low_latency2`), `antilag2` (AMD Anti-Lag 2 via `VK_AMD_anti_lag`), `latewarp` (NVIDIA Reflex 2 / Latewarp NGX probe + built-in cross-vendor `latewarp.comp` compute shader fallback; skipped on AOV passes).
+  - **Honest API (`GET /api/state` & `POST /api/command`):** Reports `requested*`, `effective*`, `*FallbackReason`, and `caps` for all 4 layers; supports `setUpscalerMode`, `setFrameGenMode`, `setLatencyMode`.
 - **Optional NVIDIA NRD 4.18.1 / Опциональный NVIDIA NRD 4.18.1:**
-  - **Windows (Prebuilt, no CMake/VS/dxc needed):** `RaySeed-nightly-experimental-win64.zip` in [`nightly-experimental`](https://github.com/Gl1ch5/RaySeed/releases/tag/nightly-experimental) already ships with `NRD.dll`, NRD-compiled shaders, and the compact SDK in `engine\external\nrd\`. To install NRD into a fresh git clone, double-click `scripts\Download_NRD.bat` or run `Build.bat --nrd` (downloads `NRD-4.18.1-win64.zip` automatically; pass `-FromSource` to `engine\tools\setup_nrd.ps1` to build from source).
+  - **Windows (Prebuilt, no CMake/VS/dxc needed):** `RaySeed-nightly-experimental-win64.zip` in [`nightly-experimental`](https://github.com/Gl1ch5/RaySeed/releases/tag/nightly-experimental) already ships with `NRD.dll`, NRD-compiled shaders, and the compact SDK in `engine\external\nrd\`. To install NRD into a fresh git clone, double-click `scripts\windows\Download_NRD.bat` or run `Build.bat --nrd` (downloads `NRD-4.18.1-win64.zip` automatically; pass `-FromSource` to `engine\tools\setup_nrd.ps1` to build from source).
   - **Linux:** `./engine/tools/setup_nrd.sh` → `./engine/build_shaders.sh` → `./build.sh --nrd`
 - **Linux Headless Build & Auto-Test / Сборка и автотест на Linux:**
   ```bash

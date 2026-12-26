@@ -12,6 +12,7 @@ layout(r32f,    binding = 11) readonly  uniform image2D gDepth;
 layout(rg16f,   binding = 12) readonly  uniform image2D gMotionVec;
 layout(rgba16f, binding = 21) readonly  uniform image2D imgHdrInput;
 layout(rgba16f, binding = 22) readonly  uniform image2D imgHdrOutput;
+layout(rgba16f, binding = 50) readonly  uniform image2D imgTaaHistOut;
 layout(rgba8,   binding = 23) readonly  uniform image2D imgHud;
 layout(rgba8,   binding = 15) writeonly uniform image2D imgFinal;
 
@@ -126,8 +127,9 @@ void main() {
     int modeFlags = int(ubo.skyHorizon_reflStr.z + 0.5);
     bool useDlss = ((modeFlags & 1) != 0);
     bool hdrOutFullRes = ((modeFlags & 8) != 0);
-    ivec2 hdrOutPx = hdrOutFullRes ? px : renPx;
-    ivec2 hdrOutDims = hdrOutFullRes ? dispDims : renDims;
+    bool useTaaOut = ((modeFlags & 128) != 0);
+    ivec2 hdrOutPx = (!useTaaOut && hdrOutFullRes) ? px : renPx;
+    ivec2 hdrOutDims = (!useTaaOut && hdrOutFullRes) ? dispDims : renDims;
     int tmMode = int(ubo.colorParams.x + 0.5);
     float expMul = getEffectiveExposure();
 
@@ -148,7 +150,7 @@ void main() {
         vec2 mv = imageLoad(gMotionVec, renPx).xy;
         outSrgb = vec3(clamp(abs(mv.x) * 20.0, 0.0, 1.0), clamp(abs(mv.y) * 20.0, 0.0, 1.0), 0.0);
     } else {
-        vec3 hdr = useDlss ? imageLoad(imgHdrOutput, hdrOutPx).rgb : imageLoad(imgHdrInput, renPx).rgb;
+        vec3 hdr = useTaaOut ? imageLoad(imgTaaHistOut, renPx).rgb : (useDlss ? imageLoad(imgHdrOutput, hdrOutPx).rgb : imageLoad(imgHdrInput, renPx).rgb);
         float bloomStr = ubo.postParams.x;
         if (bloomStr > 0.001 && debugMode == 0) {
             vec3 bloom = vec3(0.0);
@@ -156,13 +158,13 @@ void main() {
             for (int i = 0; i < 4; ++i) {
                 ivec2 q = clamp(hdrOutPx + offs[i], ivec2(0), hdrOutDims - 1);
                 ivec2 rq = clamp(renPx + offs[i], ivec2(0), renDims - 1);
-                vec3 c = useDlss ? imageLoad(imgHdrOutput, q).rgb : imageLoad(imgHdrInput, rq).rgb;
+                vec3 c = useTaaOut ? imageLoad(imgTaaHistOut, rq).rgb : (useDlss ? imageLoad(imgHdrOutput, q).rgb : imageLoad(imgHdrInput, rq).rgb);
                 float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
                 bloom += c * max(lum - 1.45, 0.0) / max(lum, 0.001);
             }
             hdr += (bloom * 0.25) * bloomStr;
         }
-        if (!useDlss && debugMode == 0) {
+        if (!useDlss && !useTaaOut && debugMode == 0) {
             // Single-tonemap edge AA: blend neighbors in compressed log-HDR space before running AgX/ACES once!
             vec3 hN = imageLoad(imgHdrInput, clamp(renPx + ivec2(0, -1), ivec2(0), renDims - 1)).rgb;
             vec3 hS = imageLoad(imgHdrInput, clamp(renPx + ivec2(0,  1), ivec2(0), renDims - 1)).rgb;
