@@ -451,6 +451,78 @@ struct ColorGradingSettings {
     int selectedLutIndex    = 0;
 };
 
+// Pipeline selector: Pure Path Tracing vs Cyberpunk 2077-style Hybrid RTX
+enum class RenderPipelineMode : uint32_t {
+    PathTracing = 0,
+    HybridRtx   = 1
+};
+
+inline const char* renderPipelineModeName(RenderPipelineMode m) {
+    return (m == RenderPipelineMode::HybridRtx) ? "Hybrid RTX" : "Path Tracing";
+}
+inline const char* renderPipelineModeId(RenderPipelineMode m) {
+    return (m == RenderPipelineMode::HybridRtx) ? "hybrid" : "pt";
+}
+inline bool parseRenderPipelineMode(const std::string& rawStr, RenderPipelineMode& out) {
+    std::string s = toLowerAscii(rawStr);
+    if (s == "pt" || s == "pathtracing" || s == "path_tracing") { out = RenderPipelineMode::PathTracing; return true; }
+    if (s == "hybrid" || s == "hybrid_rtx" || s == "hybridrtx") { out = RenderPipelineMode::HybridRtx; return true; }
+    return false;
+}
+
+enum class HybridGiPreset : uint32_t {
+    Medium = 0,  // DDGI + RTAO (0 long diffuse rays)
+    Ultra  = 1,  // 0.5 rpp checkerboard medium-range diffuse + emissive + DDGI
+    Psycho = 2   // 1 rpp full 1-bounce diffuse GI + emissive + DDGI
+};
+
+inline const char* hybridGiPresetId(HybridGiPreset p) {
+    switch (p) {
+        case HybridGiPreset::Medium: return "medium";
+        case HybridGiPreset::Ultra:  return "ultra";
+        default:                     return "psycho";
+    }
+}
+inline bool parseHybridGiPreset(const std::string& rawStr, HybridGiPreset& out) {
+    std::string s = toLowerAscii(rawStr);
+    if (s == "medium" || s == "med") { out = HybridGiPreset::Medium; return true; }
+    if (s == "ultra")                { out = HybridGiPreset::Ultra;  return true; }
+    if (s == "psycho" || s == "high") { out = HybridGiPreset::Psycho; return true; }
+    return false;
+}
+
+enum class HybridReflMode : uint32_t {
+    Off  = 0,  // DDGI fallback only
+    On   = 1,  // 0.5 rpp checkerboard + roughness cutoff
+    Full = 2   // 1.0 rpp full + roughness cutoff
+};
+
+inline const char* hybridReflModeId(HybridReflMode m) {
+    switch (m) {
+        case HybridReflMode::Off:  return "off";
+        case HybridReflMode::Full: return "full";
+        default:                   return "on";
+    }
+}
+inline bool parseHybridReflMode(const std::string& rawStr, HybridReflMode& out) {
+    std::string s = toLowerAscii(rawStr);
+    if (s == "off" || s == "false" || s == "0") { out = HybridReflMode::Off;  return true; }
+    if (s == "on"  || s == "true"  || s == "1" || s == "half" || s == "checkerboard") { out = HybridReflMode::On; return true; }
+    if (s == "full" || s == "2") { out = HybridReflMode::Full; return true; }
+    return false;
+}
+
+struct HybridConfig {
+    HybridGiPreset giPreset = HybridGiPreset::Psycho;
+    HybridReflMode reflections = HybridReflMode::On;
+    bool shadows = true;
+    bool rtao = true;
+    float roughnessCutoff = 0.65f;
+    float ddgiHysteresis = 0.96f;
+    float ddgiProbeSpacing = 2.0f;
+    float rtaoRadius = 1.8f;
+};
+
 // Lean SceneUBO — matches engine/shaders/common.glsl byte-for-byte!
 struct alignas(16) SceneUBO {
     Vec4 camPos_fov;          // 0
@@ -473,12 +545,17 @@ struct alignas(16) SceneUBO {
     Vec4 skyProcParams;       // 368  (x = skyMode 0=hdri/1=procedural, y = turbidity, z = sunElevationDeg, w = sunAzimuthDeg)
     Vec4 jitterParams;        // 384  (xy = jitterCurr [-0.5,0.5] px, zw = jitterPrev [-0.5,0.5] px)
     Mat4 latewarpReproj;      // 400  (renderedVP * inverse(freshVP) for Latewarp shader reprojection)
+    Vec4 hybridParams0;       // 464  (x = pipeline 0=pt/1=hybrid, y = giPreset 0..2, z = reflMode 0..2, w = shadows 0/1)
+    Vec4 hybridParams1;       // 480  (x = rtao 0/1, y = roughnessCutoff, z = ddgiHysteresis, w = ddgiReset 0/1)
+    Vec4 ddgiOrigin_spacing;  // 496  (xyz = volume world origin, w = probeSpacing)
+    Vec4 ddgiGrid_scroll;     // 512  (xyz = integer toroidal scroll offset, w = raysPerProbe)
+    Vec4 ddgiPrevOrigin;      // 528  (xyz = previous volume origin, w = rtaoRadius)
 };
 
 static_assert(sizeof(GpuObject) == 64, "GpuObject must be 64 bytes");
 static_assert(sizeof(GpuMaterial) == 48, "GpuMaterial must be 48 bytes");
 static_assert(sizeof(GpuLight) == 64, "GpuLight must be 64 bytes");
-static_assert(sizeof(SceneUBO) == 464, "SceneUBO must be 464 bytes");
+static_assert(sizeof(SceneUBO) == 544, "SceneUBO must be 544 bytes");
 static_assert((sizeof(SceneUBO) % 16) == 0, "SceneUBO must be 16-byte aligned for std140");
 
 } // namespace aether

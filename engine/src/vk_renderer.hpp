@@ -12,6 +12,7 @@
 #include "latency_bridge.hpp"
 #include "vk_loader.hpp"
 #include "rt_accel.hpp"
+#include "hybrid_raster_mesh.hpp"
 #if defined(_WIN32) && defined(AETHER_ENABLE_IMGUI)
   #ifndef IMGUI_IMPL_VULKAN_NO_PROTOTYPES
     #define IMGUI_IMPL_VULKAN_NO_PROTOTYPES
@@ -142,6 +143,54 @@ public:
     bool gpuTimingsValid = false;
     float gpuMsGBuffer = 0.0f, gpuMsPathTrace = 0.0f, gpuMsReconstruct = 0.0f;
     float gpuMsAutoExp = 0.0f, gpuMsPost = 0.0f, gpuMsTotal = 0.0f;
+    float gpuMsDdgiUpdate = 0.0f, gpuMsRtShadows = 0.0f, gpuMsRtLighting = 0.0f;
+    float gpuMsHybridDenoise = 0.0f, gpuMsHybridComposite = 0.0f;
+    bool lastFrameWasHybrid = false;
+
+    // Hybrid RTX (Cyberpunk 2077-style) state & resources
+    RenderPipelineMode pipelineMode = RenderPipelineMode::PathTracing;
+    HybridConfig hybridConfig{};
+    bool ddgiResetPending = true;
+    bool ddgiOriginInitialized = false;
+    Vec3 ddgiOrigin{0.0f, 0.0f, 0.0f};
+    Vec3 ddgiPrevOrigin{0.0f, 0.0f, 0.0f};
+    int ddgiScrollX = 0, ddgiScrollY = 0, ddgiScrollZ = 0;
+    bool lastRasterInfiniteGround = false;
+
+    // Hybrid render-res images
+    GpuImage gHybridShadowIn;
+    GpuImage gHybridShadowOut;
+    GpuImage gHybridRtao;
+    GpuImage gHybridDdgiVis;
+    GpuImage imgHybridDiffHist[2];
+    GpuImage imgHybridSpecHist[2];
+    GpuImage imgHybridShadowHist[2];
+    GpuImage hybridRasterDepth;
+
+    // DDGI fixed-size volume resources (16 x 8 x 16 = 2048 probes)
+    GpuImage imgDdgiIrradiance; // 2560 x 80  (8x8 + 1px border)
+    GpuImage imgDdgiDistance;   // 4608 x 144 (16x16 + 1px border)
+    VkSampler ddgiSampler = VK_NULL_HANDLE;
+    GpuBuffer ddgiRayBuf;
+    GpuBuffer ddgiProbeStateBuf;
+
+    // Hardware Raster G-Buffer resources
+    GpuBuffer rasterVertBuf;
+    GpuBuffer rasterIdxBuf;
+    uint32_t rasterIndexCount = 0;
+    VkRenderPass hybridGBufRenderPass = VK_NULL_HANDLE;
+    VkFramebuffer hybridGBufFramebuffer = VK_NULL_HANDLE;
+    VkPipeline pipeHybridGBufRaster = VK_NULL_HANDLE;
+
+    // Hybrid compute pipelines
+    VkPipeline pipeHybridGBufResolve = VK_NULL_HANDLE;
+    VkPipeline pipeHybridDdgiTrace = VK_NULL_HANDLE;
+    VkPipeline pipeHybridDdgiUpdate = VK_NULL_HANDLE;
+    VkPipeline pipeHybridDdgiBorder = VK_NULL_HANDLE;
+    VkPipeline pipeHybridShadows = VK_NULL_HANDLE;
+    VkPipeline pipeHybridRtLighting = VK_NULL_HANDLE;
+    VkPipeline pipeHybridDenoise = VK_NULL_HANDLE;
+    VkPipeline pipeHybridComposite = VK_NULL_HANDLE;
     GpuImage imgHistRefl[2];
     GpuImage imgTaaHist[2];
     GpuImage imgHdrInput;
@@ -702,6 +751,326 @@ public:
         return true;
     }
 
+    void setPipelineMode(RenderPipelineMode mode) {
+        if (pipelineMode != mode) {
+            pipelineMode = mode;
+            ddgiResetPending = true;
+            nrdResetPending = true;
+            taaResetPending = true;
+            dlssResetPending = true;
+            std::cout << "[RaySeed] Pipeline switched to: " << renderPipelineModeName(pipelineMode) << "\n";
+        }
+    }
+
+    void setHybridConfig(const HybridConfig& cfg) {
+        bool needReset = (cfg.giPreset != hybridConfig.giPreset) ||
+                         (cfg.reflections != hybridConfig.reflections) ||
+                         (cfg.shadows != hybridConfig.shadows) ||
+                         (std::abs(cfg.ddgiProbeSpacing - hybridConfig.ddgiProbeSpacing) > 1e-3f);
+        hybridConfig = cfg;
+        hybridConfig.roughnessCutoff = std::clamp(hybridConfig.roughnessCutoff, 0.05f, 1.0f);
+        hybridConfig.ddgiHysteresis  = std::clamp(hybridConfig.ddgiHysteresis, 0.0f, 0.985f);
+        hybridConfig.ddgiProbeSpacing = std::clamp(hybridConfig.ddgiProbeSpacing, 0.5f, 8.0f);
+        if (needReset) {
+            ddgiResetPending = true;
+            nrdResetPending = true;
+        }
+    }
+
+    void createDdgiResources() {
+        createStorageImage(imgDdgiIrradiance, 16 * 16 * 10, 8 * 10, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT);
+        createStorageImage(imgDdgiDistance,   16 * 16 * 18, 8 * 18, VK_FORMAT_R16G16_SFLOAT,       VK_IMAGE_USAGE_SAMPLED_BIT);
+        VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sci.magFilter = VK_FILTER_LINEAR;
+        sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        vk.vkCreateSampler(device, &sci, nullptr, &ddgiSampler);
+
+        VkMemoryPropertyFlags devProps = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        VkMemoryPropertyFlags hostProps = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        createBuffer(ddgiRayBuf, 2048ull * 64ull * sizeof(Vec4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, devProps, false);
+        createBuffer(ddgiProbeStateBuf, 2048ull * sizeof(Vec4), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hostProps, true);
+        if (ddgiProbeStateBuf.mapped) std::memset(ddgiProbeStateBuf.mapped, 0, 2048ull * sizeof(Vec4));
+    }
+
+    void destroyDdgiResources() {
+        if (ddgiSampler) { vk.vkDestroySampler(device, ddgiSampler, nullptr); ddgiSampler = VK_NULL_HANDLE; }
+        destroyImage(imgDdgiIrradiance);
+        destroyImage(imgDdgiDistance);
+        destroyBuffer(ddgiRayBuf);
+        destroyBuffer(ddgiProbeStateBuf);
+    }
+
+    void createDepthImage(GpuImage& img, uint32_t w, uint32_t h) {
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = VK_FORMAT_D32_SFLOAT;
+        ci.extent = {w, h, 1};
+        ci.mipLevels = 1;
+        ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        vk.vkCreateImage(device, &ci, nullptr, &img.image);
+
+        VkMemoryRequirements mr{};
+        vk.vkGetImageMemoryRequirements(device, img.image, &mr);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = mr.size;
+        ai.memoryTypeIndex = findMemoryType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        vk.vkAllocateMemory(device, &ai, nullptr, &img.memory);
+        vk.vkBindImageMemory(device, img.image, img.memory, 0);
+
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = img.image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = VK_FORMAT_D32_SFLOAT;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+        vk.vkCreateImageView(device, &vi, nullptr, &img.view);
+        img.width = w; img.height = h; img.format = VK_FORMAT_D32_SFLOAT;
+        img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+
+    void createHybridGBufRenderPass() {
+        if (hybridGBufRenderPass) return;
+        VkFormat colorFmts[5] = {
+            VK_FORMAT_R16G16B16A16_SFLOAT, // gAlbedoMetal
+            VK_FORMAT_R16G16B16A16_SFLOAT, // gNormalRough
+            VK_FORMAT_R32G32B32A32_SFLOAT, // gWorldPosDepth
+            VK_FORMAT_R16G16B16A16_SFLOAT, // gEmissiveCoat
+            VK_FORMAT_R16G16_SFLOAT        // gMotionVec
+        };
+        VkAttachmentDescription atts[6]{};
+        VkAttachmentReference colorRefs[5]{};
+        for (int i = 0; i < 5; ++i) {
+            atts[i].format = colorFmts[i];
+            atts[i].samples = VK_SAMPLE_COUNT_1_BIT;
+            atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            atts[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            atts[i].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            atts[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            atts[i].initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+            atts[i].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+            colorRefs[i] = { uint32_t(i), VK_IMAGE_LAYOUT_GENERAL };
+        }
+        atts[5].format = VK_FORMAT_D32_SFLOAT;
+        atts[5].samples = VK_SAMPLE_COUNT_1_BIT;
+        atts[5].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        atts[5].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        atts[5].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        atts[5].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        atts[5].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        atts[5].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference depthRef = { 5, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 5;
+        sub.pColorAttachments = colorRefs;
+        sub.pDepthStencilAttachment = &depthRef;
+
+        VkSubpassDependency dep{};
+        dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+        dep.dstSubpass = 0;
+        dep.srcStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+        dep.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+        dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+
+        VkRenderPassCreateInfo rpci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        rpci.attachmentCount = 6;
+        rpci.pAttachments = atts;
+        rpci.subpassCount = 1;
+        rpci.pSubpasses = &sub;
+        rpci.dependencyCount = 1;
+        rpci.pDependencies = &dep;
+        vk.vkCreateRenderPass(device, &rpci, nullptr, &hybridGBufRenderPass);
+    }
+
+    void createHybridGBufFramebuffer() {
+        destroyHybridGBufFramebuffer();
+        if (!hybridGBufRenderPass) createHybridGBufRenderPass();
+        VkImageView views[6] = {
+            gAlbedoMetal.view, gNormalRough.view, gWorldPosDepth.view,
+            gEmissiveCoat.view, gMotionVec.view, hybridRasterDepth.view
+        };
+        VkFramebufferCreateInfo fbci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fbci.renderPass = hybridGBufRenderPass;
+        fbci.attachmentCount = 6;
+        fbci.pAttachments = views;
+        fbci.width = renderW;
+        fbci.height = renderH;
+        fbci.layers = 1;
+        vk.vkCreateFramebuffer(device, &fbci, nullptr, &hybridGBufFramebuffer);
+    }
+
+    void destroyHybridGBufFramebuffer() {
+        if (hybridGBufFramebuffer) {
+            vk.vkDestroyFramebuffer(device, hybridGBufFramebuffer, nullptr);
+            hybridGBufFramebuffer = VK_NULL_HANDLE;
+        }
+    }
+
+    bool loadHybridRasterPipeline(const std::string& vertPath, const std::string& fragPath) {
+        if (!hybridGBufRenderPass) createHybridGBufRenderPass();
+        auto loadMod = [&](const std::string& path) -> VkShaderModule {
+            std::ifstream f(path, std::ios::binary | std::ios::ate);
+            if (!f.is_open()) { std::cerr << "[RaySeed] Missing SPIR-V shader: " << path << "\n"; return VK_NULL_HANDLE; }
+            size_t sz = size_t(f.tellg());
+            f.seekg(0);
+            std::vector<uint32_t> code((sz + 3) / 4);
+            f.read(reinterpret_cast<char*>(code.data()), std::streamsize(sz));
+            VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            smi.codeSize = sz;
+            smi.pCode = code.data();
+            VkShaderModule mod = VK_NULL_HANDLE;
+            if (vk.vkCreateShaderModule(device, &smi, nullptr, &mod) != VK_SUCCESS) return VK_NULL_HANDLE;
+            return mod;
+        };
+        VkShaderModule vMod = loadMod(vertPath);
+        VkShaderModule fMod = loadMod(fragPath);
+        if (!vMod || !fMod) {
+            if (vMod) vk.vkDestroyShaderModule(device, vMod, nullptr);
+            if (fMod) vk.vkDestroyShaderModule(device, fMod, nullptr);
+            return false;
+        }
+
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vMod;
+        stages[0].pName = "main";
+        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = fMod;
+        stages[1].pName = "main";
+
+        VkVertexInputBindingDescription vBind{};
+        vBind.binding = 0;
+        vBind.stride = sizeof(RasterVertex);
+        vBind.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+
+        VkVertexInputAttributeDescription vAttrs[5]{};
+        vAttrs[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(RasterVertex, px)};
+        vAttrs[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(RasterVertex, nx)};
+        vAttrs[2] = {2, 0, VK_FORMAT_R32G32_SFLOAT,    offsetof(RasterVertex, u)};
+        vAttrs[3] = {3, 0, VK_FORMAT_R32_SINT,         offsetof(RasterVertex, objId)};
+        vAttrs[4] = {4, 0, VK_FORMAT_R32_SINT,         offsetof(RasterVertex, matId)};
+
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        vi.vertexBindingDescriptionCount = 1;
+        vi.pVertexBindingDescriptions = &vBind;
+        vi.vertexAttributeDescriptionCount = 5;
+        vi.pVertexAttributeDescriptions = vAttrs;
+
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        vp.viewportCount = 1;
+        vp.scissorCount = 1;
+
+        VkDynamicState dynStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dyn.dynamicStateCount = 2;
+        dyn.pDynamicStates = dynStates;
+
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE; // Match ray tracer double-sided intersection
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+        VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        ds.depthTestEnable = VK_TRUE;
+        ds.depthWriteEnable = VK_TRUE;
+        ds.depthCompareOp = VK_COMPARE_OP_LESS;
+
+        VkPipelineColorBlendAttachmentState blends[5]{};
+        for (int i = 0; i < 5; ++i) {
+            blends[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                       VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        }
+        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        cb.attachmentCount = 5;
+        cb.pAttachments = blends;
+
+        VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        gpci.stageCount = 2;
+        gpci.pStages = stages;
+        gpci.pVertexInputState = &vi;
+        gpci.pInputAssemblyState = &ia;
+        gpci.pViewportState = &vp;
+        gpci.pRasterizationState = &rs;
+        gpci.pMultisampleState = &ms;
+        gpci.pDepthStencilState = &ds;
+        gpci.pColorBlendState = &cb;
+        gpci.pDynamicState = &dyn;
+        gpci.layout = pipeLayout;
+        gpci.renderPass = hybridGBufRenderPass;
+        gpci.subpass = 0;
+
+        VkPipeline newPipe = VK_NULL_HANDLE;
+        VkResult res = vk.vkCreateGraphicsPipelines(device, pipelineCache, 1, &gpci, nullptr, &newPipe);
+        vk.vkDestroyShaderModule(device, vMod, nullptr);
+        vk.vkDestroyShaderModule(device, fMod, nullptr);
+        if (res != VK_SUCCESS) return false;
+        if (pipeHybridGBufRaster) vk.vkDestroyPipeline(device, pipeHybridGBufRaster, nullptr);
+        pipeHybridGBufRaster = newPipe;
+        return true;
+    }
+
+    void uploadHybridRasterGeometry(const std::vector<GpuObject>& gpuObjs, const Scene& scene, bool infiniteGround) {
+        std::vector<RasterVertex> verts;
+        std::vector<uint32_t> indices;
+        buildHybridRasterGeometry(gpuObjs, scene, infiniteGround, verts, indices);
+        rasterIndexCount = uint32_t(indices.size());
+        lastRasterInfiniteGround = infiniteGround;
+        if (verts.empty() || indices.empty()) return;
+
+        VkDeviceSize vBytes = verts.size() * sizeof(RasterVertex);
+        VkDeviceSize iBytes = indices.size() * sizeof(uint32_t);
+        VkMemoryPropertyFlags hostProps = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if (vBytes > rasterVertBuf.size) {
+            destroyBuffer(rasterVertBuf);
+            createBuffer(rasterVertBuf, std::max<VkDeviceSize>(vBytes * 2, 65536), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, hostProps, true);
+        }
+        if (iBytes > rasterIdxBuf.size) {
+            destroyBuffer(rasterIdxBuf);
+            createBuffer(rasterIdxBuf, std::max<VkDeviceSize>(iBytes * 2, 65536), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, hostProps, true);
+        }
+        if (rasterVertBuf.mapped) std::memcpy(rasterVertBuf.mapped, verts.data(), vBytes);
+        if (rasterIdxBuf.mapped)  std::memcpy(rasterIdxBuf.mapped, indices.data(), iBytes);
+    }
+
+    bool reloadHybridPipelines() {
+        std::string sdir = hwRtSupported ? (shaderDir + "/rt") : shaderDir;
+        bool ok = true;
+        ok &= loadSpvPipeline(sdir + "/hybrid_gbuf_resolve.comp.spv", pipeHybridGBufResolve);
+        ok &= loadSpvPipeline(sdir + "/hybrid_ddgi_trace.comp.spv",   pipeHybridDdgiTrace);
+        ok &= loadSpvPipeline(sdir + "/hybrid_ddgi_update.comp.spv",  pipeHybridDdgiUpdate);
+        ok &= loadSpvPipeline(sdir + "/hybrid_ddgi_border.comp.spv",  pipeHybridDdgiBorder);
+        ok &= loadSpvPipeline(sdir + "/hybrid_shadows.comp.spv",      pipeHybridShadows);
+        ok &= loadSpvPipeline(sdir + "/hybrid_rt_lighting.comp.spv",  pipeHybridRtLighting);
+        ok &= loadSpvPipeline(sdir + "/hybrid_denoise.comp.spv",      pipeHybridDenoise);
+        ok &= loadSpvPipeline(sdir + "/hybrid_composite.comp.spv",    pipeHybridComposite);
+        ok &= loadHybridRasterPipeline(shaderDir + "/hybrid_gbuffer.vert.spv", shaderDir + "/hybrid_gbuffer.frag.spv");
+        return ok;
+    }
+
+    void ensureHybridPipelines() {
+        if (!pipeHybridGBufRaster || !pipeHybridDdgiTrace) {
+            reloadHybridPipelines();
+        }
+    }
+
     bool reloadShaders() {
         vk.vkDeviceWaitIdle(device);
         bool ok = true;
@@ -714,6 +1083,9 @@ public:
         ok &= loadSpvPipeline(sdir + "/auto_exposure.comp.spv",    pipeAutoExp);
         ok &= loadSpvPipeline(sdir + "/postprocess.comp.spv",      pipePost);
         ok &= loadSpvPipeline(sdir + "/latewarp.comp.spv",         pipeLatewarp);
+        if (pipelineMode == RenderPipelineMode::HybridRtx || pipeHybridGBufRaster != VK_NULL_HANDLE) {
+            ok &= reloadHybridPipelines();
+        }
         return ok;
     }
 
@@ -1292,7 +1664,7 @@ public:
             if (timestampPeriodNs > 0.0f && queueTimestampValidBits > 0 && vk.vkCreateQueryPool) {
                 VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
                 qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
-                qpci.queryCount = 6;
+                qpci.queryCount = 12;
                 vk.vkCreateQueryPool(device, &qpci, nullptr, &tsQueryPool);
             }
         }
@@ -1341,6 +1713,7 @@ public:
         std::memset(swMeshUvBuf.mapped,     0, sizeof(Vec4) * 4);
         std::memset(swMeshIndexBuf.mapped,  0, sizeof(uint32_t) * 6);
 
+        createDdgiResources();
         createDisplayResTargets();
         createRenderResTargets();
         uploadHdriTexture("");
@@ -1701,13 +2074,13 @@ public:
 #endif
 
     void createRenderResTargets() {
-        createStorageImage(gAlbedoMetal,   renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(gNormalRough,   renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(gWorldPosDepth, renderW, renderH, VK_FORMAT_R32G32B32A32_SFLOAT);
-        createStorageImage(gEmissiveCoat,  renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(gAlbedoMetal,   renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+        createStorageImage(gNormalRough,   renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+        createStorageImage(gWorldPosDepth, renderW, renderH, VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+        createStorageImage(gEmissiveCoat,  renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
         createStorageImage(imgDummy,       1, 1, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(gDepth,         renderW, renderH, VK_FORMAT_R32_SFLOAT);
-        createStorageImage(gMotionVec,     renderW, renderH, VK_FORMAT_R16G16_SFLOAT);
+        createStorageImage(gMotionVec,     renderW, renderH, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
         createStorageImage(gReactiveMask,  renderW, renderH, VK_FORMAT_R16_SFLOAT);
         createStorageImage(imgHistRefl[0], renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(imgHistRefl[1], renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
@@ -1725,6 +2098,18 @@ public:
         createStorageImage(gNrdSpecIn,     renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(gNrdDiffOut,    renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(gNrdSpecOut,    renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(gHybridShadowIn,  renderW, renderH, VK_FORMAT_R16_SFLOAT);
+        createStorageImage(gHybridShadowOut, renderW, renderH, VK_FORMAT_R16_SFLOAT);
+        createStorageImage(gHybridRtao,      renderW, renderH, VK_FORMAT_R16_SFLOAT);
+        createStorageImage(gHybridDdgiVis,   renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgHybridDiffHist[0], renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgHybridDiffHist[1], renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgHybridSpecHist[0], renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgHybridSpecHist[1], renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgHybridShadowHist[0], renderW, renderH, VK_FORMAT_R16G16_SFLOAT);
+        createStorageImage(imgHybridShadowHist[1], renderW, renderH, VK_FORMAT_R16G16_SFLOAT);
+        createDepthImage(hybridRasterDepth, renderW, renderH);
+        createHybridGBufFramebuffer();
     }
 
     void destroyRenderResTargets() {
@@ -1752,6 +2137,18 @@ public:
         destroyImage(gNrdSpecIn);
         destroyImage(gNrdDiffOut);
         destroyImage(gNrdSpecOut);
+        destroyHybridGBufFramebuffer();
+        destroyImage(hybridRasterDepth);
+        destroyImage(gHybridShadowIn);
+        destroyImage(gHybridShadowOut);
+        destroyImage(gHybridRtao);
+        destroyImage(gHybridDdgiVis);
+        destroyImage(imgHybridDiffHist[0]);
+        destroyImage(imgHybridDiffHist[1]);
+        destroyImage(imgHybridSpecHist[0]);
+        destroyImage(imgHybridSpecHist[1]);
+        destroyImage(imgHybridShadowHist[0]);
+        destroyImage(imgHybridShadowHist[1]);
     }
 
     void createDisplayResTargets() {
@@ -1769,10 +2166,11 @@ public:
     void createDescriptorsAndPipelines() {
         // Bindings 0..33 (+ 34=TLAS, 35=RtNormalBuffer when hwRtSupported) + 36=AutoExp + 37=Lut3D
         std::vector<VkDescriptorSetLayoutBinding> bindings(34);
-        bindings[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        bindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        bindings[2] = {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        bindings[3] = {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkShaderStageFlags allGfxComp = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        bindings[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, allGfxComp, nullptr};
+        bindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allGfxComp, nullptr};
+        bindings[2] = {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allGfxComp, nullptr};
+        bindings[3] = {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allGfxComp, nullptr};
         for (uint32_t i = 4; i <= 15; ++i) {
             bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         }
@@ -1785,9 +2183,9 @@ public:
         bindings[22] = {22, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         bindings[23] = {23, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         bindings[24] = {24, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        bindings[25] = {25, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        bindings[26] = {26, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        bindings[27] = {27, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        bindings[25] = {25, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, allGfxComp, nullptr};
+        bindings[26] = {26, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, allGfxComp, nullptr};
+        bindings[27] = {27, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, allGfxComp, nullptr};
         bindings[28] = {28, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         for (uint32_t i = 29; i <= 33; ++i) {
             bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -1802,8 +2200,18 @@ public:
         bindings.push_back({39, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         bindings.push_back({40, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         bindings.push_back({41, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
-        bindings.push_back({42, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        bindings.push_back({42, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, allGfxComp, nullptr});
         for (uint32_t i = 43; i <= 51; ++i) {
+            bindings.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        }
+        for (uint32_t i = 52; i <= 57; ++i) {
+            bindings.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        }
+        bindings.push_back({58, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        bindings.push_back({59, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        bindings.push_back({60, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        bindings.push_back({61, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        for (uint32_t i = 62; i <= 67; ++i) {
             bindings.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         }
 
@@ -1819,9 +2227,9 @@ public:
 
         std::vector<VkDescriptorPoolSize> sizes = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 84},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 96},
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 28}
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 96},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 140},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 36}
         };
         if (hwRtSupported) {
             sizes.push_back({VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 4});
@@ -1876,7 +2284,7 @@ public:
                 {pbrSampler, imgPbrRough.view,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
             };
 
-            std::vector<VkWriteDescriptorSet> writes(hwRtSupported ? 51 : 49);
+            std::vector<VkWriteDescriptorSet> writes(hwRtSupported ? 67 : 65);
             uint32_t wi = 0;
             uint32_t bufBindings[5] = {0, 1, 2, 3, 28};
             for (int i = 0; i < 5; ++i) {
@@ -1967,6 +2375,51 @@ public:
                 writes[wi].descriptorCount = 1;
                 writes[wi].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                 writes[wi].pBufferInfo = &meshBufInfos[k];
+                wi++;
+            }
+            VkImageView hybImgViews[12] = {
+                gHybridShadowIn.view, gHybridShadowOut.view, gHybridRtao.view, gHybridDdgiVis.view,
+                imgDdgiIrradiance.view, imgDdgiDistance.view,
+                imgHybridDiffHist[inIdx].view, imgHybridDiffHist[outIdx].view,
+                imgHybridSpecHist[inIdx].view, imgHybridSpecHist[outIdx].view,
+                imgHybridShadowHist[inIdx].view, imgHybridShadowHist[outIdx].view
+            };
+            uint32_t hybImgBindings[12] = {52, 53, 54, 55, 56, 57, 62, 63, 64, 65, 66, 67};
+            VkDescriptorImageInfo hybIInfos[12]{};
+            for (int k = 0; k < 12; ++k) {
+                hybIInfos[k] = {VK_NULL_HANDLE, hybImgViews[k], VK_IMAGE_LAYOUT_GENERAL};
+                writes[wi].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[wi].dstSet = descSets[p];
+                writes[wi].dstBinding = hybImgBindings[k];
+                writes[wi].descriptorCount = 1;
+                writes[wi].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                writes[wi].pImageInfo = &hybIInfos[k];
+                wi++;
+            }
+            VkDescriptorImageInfo ddgiSamInfos[2] = {
+                {ddgiSampler, imgDdgiIrradiance.view, VK_IMAGE_LAYOUT_GENERAL},
+                {ddgiSampler, imgDdgiDistance.view,   VK_IMAGE_LAYOUT_GENERAL}
+            };
+            for (int k = 0; k < 2; ++k) {
+                writes[wi].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[wi].dstSet = descSets[p];
+                writes[wi].dstBinding = 58 + uint32_t(k);
+                writes[wi].descriptorCount = 1;
+                writes[wi].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[wi].pImageInfo = &ddgiSamInfos[k];
+                wi++;
+            }
+            VkDescriptorBufferInfo ddgiBufInfos[2] = {
+                {ddgiRayBuf.buffer,        0, ddgiRayBuf.size},
+                {ddgiProbeStateBuf.buffer, 0, ddgiProbeStateBuf.size}
+            };
+            for (int k = 0; k < 2; ++k) {
+                writes[wi].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[wi].dstSet = descSets[p];
+                writes[wi].dstBinding = 60 + uint32_t(k);
+                writes[wi].descriptorCount = 1;
+                writes[wi].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                writes[wi].pBufferInfo = &ddgiBufInfos[k];
                 wi++;
             }
             vk.vkUpdateDescriptorSets(device, wi, writes.data(), 0, nullptr);
@@ -2152,7 +2605,8 @@ public:
         UpscalerMode effUp = effectiveUpscalerMode();
         bool useDlssSR = (!useDlssRR && effUp == UpscalerMode::DlssSR && env.debugMode == 0);
         bool useTaa    = (!useDlssRR && effUp == UpscalerMode::Taa && env.debugMode == 0);
-        bool useHdrOut = (useDlssRR || useNrd || useSvgf || useDlssSR);
+        bool hybDenoiseAov = (pipelineMode == RenderPipelineMode::HybridRtx && env.debugMode >= 10 && reconstructMode != ReconstructMode::Raw);
+        bool useHdrOut = (useDlssRR || useNrd || useSvgf || useDlssSR || hybDenoiseAov);
         bool useRelax  = (reconstructMode == ReconstructMode::NrdRelax);
         bool taaReadHdrIn = (!useDlssRR && !useNrd && !useSvgf);
         bool taaReset  = (taaResetPending || frameIndex == 0 || outReset);
@@ -2210,6 +2664,58 @@ public:
                                  env.sunAzimuth * 3.14159265f / 180.0f);
         ubo.jitterParams = Vec4(outJitterX, outJitterY, prevJitterX, prevJitterY);
         ubo.latewarpReproj = Mat4{}; ubo.latewarpReproj.m[0] = ubo.latewarpReproj.m[5] = ubo.latewarpReproj.m[10] = ubo.latewarpReproj.m[15] = 1.0f;
+        // Hybrid RTX: upload raster geometry when geometry or infiniteGround changed
+        if (needGeomUpload || rasterIndexCount == 0 || env.infiniteGround != lastRasterInfiniteGround) {
+            uploadHybridRasterGeometry(cachedGpuObjs, scene, env.infiniteGround);
+        }
+
+        // Hybrid RTX: DDGI 16x8x16 toroidal scrolling volume centered on camera
+        float spacing = std::max(hybridConfig.ddgiProbeSpacing, 0.5f);
+        Vec3 desiredCenter = outCam.position;
+        int targetCellX = int(std::floor(desiredCenter.x / spacing)) - 8;
+        int targetCellY = int(std::floor(desiredCenter.y / spacing)) - 3;
+        int targetCellZ = int(std::floor(desiredCenter.z / spacing)) - 8;
+        Vec3 newOrigin(float(targetCellX) * spacing, float(targetCellY) * spacing, float(targetCellZ) * spacing);
+        bool ddgiDoReset = ddgiResetPending || outReset || !ddgiOriginInitialized || frameIndex == 0;
+        if (!ddgiOriginInitialized || ddgiDoReset) {
+            ddgiOrigin = newOrigin;
+            ddgiPrevOrigin = newOrigin;
+            ddgiScrollX = 0; ddgiScrollY = 0; ddgiScrollZ = 0;
+            ddgiOriginInitialized = true;
+        } else {
+            int dx = int(std::round((newOrigin.x - ddgiOrigin.x) / spacing));
+            int dy = int(std::round((newOrigin.y - ddgiOrigin.y) / spacing));
+            int dz = int(std::round((newOrigin.z - ddgiOrigin.z) / spacing));
+            ddgiPrevOrigin = ddgiOrigin;
+            if (dx != 0 || dy != 0 || dz != 0) {
+                if (std::abs(dx) >= 16 || std::abs(dy) >= 8 || std::abs(dz) >= 16) {
+                    ddgiDoReset = true;
+                    ddgiScrollX = ddgiScrollY = ddgiScrollZ = 0;
+                } else {
+                    ddgiScrollX += dx;
+                    ddgiScrollY += dy;
+                    ddgiScrollZ += dz;
+                }
+                ddgiOrigin = newOrigin;
+            }
+        }
+        ddgiResetPending = false;
+
+        ubo.hybridParams0 = Vec4(
+            pipelineMode == RenderPipelineMode::HybridRtx ? 1.0f : 0.0f,
+            float(int(hybridConfig.giPreset)),
+            float(int(hybridConfig.reflections)),
+            hybridConfig.shadows ? 1.0f : 0.0f
+        );
+        ubo.hybridParams1 = Vec4(
+            hybridConfig.rtao ? 1.0f : 0.0f,
+            hybridConfig.roughnessCutoff,
+            hybridConfig.ddgiHysteresis,
+            ddgiDoReset ? 1.0f : 0.0f
+        );
+        ubo.ddgiOrigin_spacing = Vec4(ddgiOrigin, spacing);
+        ubo.ddgiGrid_scroll    = Vec4(float(ddgiScrollX), float(ddgiScrollY), float(ddgiScrollZ), 64.0f);
+        ubo.ddgiPrevOrigin     = Vec4(ddgiPrevOrigin, hybridConfig.rtaoRadius);
         std::memcpy(uboBuf.mapped, &ubo, sizeof(SceneUBO));
 
         prevViewProj = outCurrVP;
@@ -2232,15 +2738,34 @@ public:
 
         // Read back GPU timestamps from previous completed frame (zero extra stall!)
         if (tsQueryPool && frameIndex > 0 && vk.vkGetQueryPoolResults) {
-            uint64_t ts[6] = {};
-            if (vk.vkGetQueryPoolResults(device, tsQueryPool, 0, 6, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            uint32_t qCnt = lastFrameWasHybrid ? 10u : 6u;
+            uint64_t ts[12] = {};
+            if (vk.vkGetQueryPoolResults(device, tsQueryPool, 0, qCnt, qCnt * sizeof(uint64_t), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
                 float toMs = timestampPeriodNs * 1e-6f;
-                gpuMsGBuffer     = float(ts[1] - ts[0]) * toMs;
-                gpuMsPathTrace   = float(ts[2] - ts[1]) * toMs;
-                gpuMsReconstruct = float(ts[3] - ts[2]) * toMs;
-                gpuMsAutoExp     = float(ts[4] - ts[3]) * toMs;
-                gpuMsPost        = float(ts[5] - ts[4]) * toMs;
-                gpuMsTotal       = float(ts[5] - ts[0]) * toMs;
+                auto diffMs = [&](int a, int b) -> float {
+                    return (ts[b] >= ts[a]) ? float(ts[b] - ts[a]) * toMs : 0.0f;
+                };
+                if (lastFrameWasHybrid) {
+                    gpuMsGBuffer         = diffMs(0, 1);
+                    gpuMsDdgiUpdate      = diffMs(1, 2);
+                    gpuMsRtShadows       = diffMs(2, 3);
+                    gpuMsRtLighting      = diffMs(3, 4);
+                    gpuMsHybridDenoise   = diffMs(4, 5);
+                    gpuMsHybridComposite = diffMs(5, 6);
+                    gpuMsPathTrace       = gpuMsDdgiUpdate + gpuMsRtShadows + gpuMsRtLighting;
+                    gpuMsReconstruct     = gpuMsHybridDenoise + gpuMsHybridComposite + diffMs(6, 7);
+                    gpuMsAutoExp         = diffMs(7, 8);
+                    gpuMsPost            = diffMs(8, 9);
+                    gpuMsTotal           = diffMs(0, 9);
+                } else {
+                    gpuMsGBuffer         = diffMs(0, 1);
+                    gpuMsPathTrace       = diffMs(1, 2);
+                    gpuMsReconstruct     = diffMs(2, 3);
+                    gpuMsAutoExp         = diffMs(3, 4);
+                    gpuMsPost            = diffMs(4, 5);
+                    gpuMsTotal           = diffMs(0, 5);
+                    gpuMsDdgiUpdate = gpuMsRtShadows = gpuMsRtLighting = gpuMsHybridDenoise = gpuMsHybridComposite = 0.0f;
+                }
                 gpuTimingsValid  = true;
             }
         }
@@ -2266,6 +2791,7 @@ public:
         bool resetHist = false;
         int curDebugMode = 0;
         Mat4 currVP{}, prevVPForSl{};
+        if (pipelineMode == RenderPipelineMode::HybridRtx) ensureHybridPipelines();
         syncSceneToGpu(scene, elapsedTime, cam, jx, jy, resetHist, currVP, prevVPForSl, curDebugMode);
 
         bool uploadHud = false;
@@ -2318,6 +2844,12 @@ public:
         ensureGeneral(gNrdViewZ);      ensureGeneral(gNrdNormalRough);
         ensureGeneral(gNrdDiffIn);     ensureGeneral(gNrdSpecIn);
         ensureGeneral(gNrdDiffOut);    ensureGeneral(gNrdSpecOut);
+        ensureGeneral(gHybridShadowIn);  ensureGeneral(gHybridShadowOut);
+        ensureGeneral(gHybridRtao);      ensureGeneral(gHybridDdgiVis);
+        ensureGeneral(imgHybridDiffHist[0]); ensureGeneral(imgHybridDiffHist[1]);
+        ensureGeneral(imgHybridSpecHist[0]); ensureGeneral(imgHybridSpecHist[1]);
+        ensureGeneral(imgHybridShadowHist[0]); ensureGeneral(imgHybridShadowHist[1]);
+        ensureGeneral(imgDdgiIrradiance); ensureGeneral(imgDdgiDistance);
 
         auto writeTs = [&](uint32_t idx) {
             if (tsQueryPool && vk.vkCmdWriteTimestamp) {
@@ -2325,7 +2857,7 @@ public:
             }
         };
         if (tsQueryPool && vk.vkCmdResetQueryPool) {
-            vk.vkCmdResetQueryPool(cmdBuf, tsQueryPool, 0, 6);
+            vk.vkCmdResetQueryPool(cmdBuf, tsQueryPool, 0, 12);
             writeTs(0);
         }
 
@@ -2383,6 +2915,175 @@ public:
         vk.vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &descSets[pingPong], 0, nullptr);
         runAddonStage(RS_STAGE_PRE_GBUFFER);
 
+        bool isHybrid = (pipelineMode == RenderPipelineMode::HybridRtx);
+        bool dlssFallbackOccurred = false;
+        lastFrameWasHybrid = isHybrid;
+        bool slConstantsSetThisFrame = false;
+
+        if (isHybrid) {
+            // ==================== HYBRID RTX PIPELINE (Cyberpunk 2077 Style) ====================
+            // Pass 1: Hardware Raster G-Buffer (VkGraphicsPipeline) + Guide Resolve
+            VkClearValue clears[6]{};
+            clears[0].color = {{0.0f, 0.0f, 0.0f, 0.0f}};     // gAlbedoMetal
+            clears[1].color = {{0.0f, 1.0f, 0.0f, 1.0f}};     // gNormalRough
+            clears[2].color = {{0.0f, 0.0f, 0.0f, -1.0f}};    // gWorldPosDepth (w=-1 sky sentinel)
+            clears[3].color = {{0.0f, 0.0f, 0.0f, 0.0f}};     // gEmissiveCoat
+            clears[4].color = {{0.0f, 0.0f, 0.0f, 0.0f}};     // gMotionVec
+            clears[5].depthStencil = {1.0f, 0};               // hybridRasterDepth
+
+            VkRenderPassBeginInfo rpbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+            rpbi.renderPass = hybridGBufRenderPass;
+            rpbi.framebuffer = hybridGBufFramebuffer;
+            rpbi.renderArea = {{0, 0}, {renderW, renderH}};
+            rpbi.clearValueCount = 6;
+            rpbi.pClearValues = clears;
+            vk.vkCmdBeginRenderPass(cmdBuf, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+
+            if (pipeHybridGBufRaster && rasterIndexCount > 0 && rasterVertBuf.buffer && rasterIdxBuf.buffer) {
+                vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeHybridGBufRaster);
+                vk.vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout, 0, 1, &descSets[pingPong], 0, nullptr);
+                VkViewport vp{0.0f, 0.0f, float(renderW), float(renderH), 0.0f, 1.0f};
+                VkRect2D sc{{0, 0}, {renderW, renderH}};
+                vk.vkCmdSetViewport(cmdBuf, 0, 1, &vp);
+                vk.vkCmdSetScissor(cmdBuf, 0, 1, &sc);
+                VkDeviceSize vOff = 0;
+                vk.vkCmdBindVertexBuffers(cmdBuf, 0, 1, &rasterVertBuf.buffer, &vOff);
+                vk.vkCmdBindIndexBuffer(cmdBuf, rasterIdxBuf.buffer, 0, VK_INDEX_TYPE_UINT32);
+                vk.vkCmdDrawIndexed(cmdBuf, rasterIndexCount, 1, 0, 0, 0);
+            }
+            vk.vkCmdEndRenderPass(cmdBuf);
+
+            {
+                VkMemoryBarrier g2c{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                g2c.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                g2c.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                vk.vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &g2c, 0, nullptr, 0, nullptr);
+            }
+            vk.vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &descSets[pingPong], 0, nullptr);
+            if (pipeHybridGBufResolve) {
+                vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeHybridGBufResolve);
+                vk.vkCmdDispatch(cmdBuf, rgx, rgy, 1);
+                computeBarrier();
+            }
+            writeTs(1);
+
+            // Pass 2: DDGI 16x8x16 Probe Volume Update (Trace -> Octahedral Blend -> 1px Border Wrap)
+            if (pipeHybridDdgiTrace && pipeHybridDdgiUpdate && pipeHybridDdgiBorder) {
+                vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeHybridDdgiTrace);
+                vk.vkCmdDispatch(cmdBuf, 2048, 1, 1);
+                computeBarrier();
+
+                vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeHybridDdgiUpdate);
+                vk.vkCmdDispatch(cmdBuf, 2048, 1, 1);
+                computeBarrier();
+
+                vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeHybridDdgiBorder);
+                vk.vkCmdDispatch(cmdBuf, 2048, 1, 1);
+                computeBarrier();
+            }
+            writeTs(2);
+
+            // Pass 3: RT Soft Sun Shadows (1 cone ray -> NRD SIGMA penumbra)
+            if (pipeHybridShadows) {
+                vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeHybridShadows);
+                vk.vkCmdDispatch(cmdBuf, rgx, rgy, 1);
+                computeBarrier();
+            }
+            writeTs(3);
+
+            // Pass 4: Modular Secondary RT Lighting (RT Reflections + Diffuse GI / Emissive / RTAO)
+            if (pipeHybridRtLighting) {
+                vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeHybridRtLighting);
+                vk.vkCmdDispatch(cmdBuf, rgx, rgy, 1);
+                computeBarrier();
+            }
+            runAddonStage(RS_STAGE_POST_PT);
+            writeTs(4);
+
+            // Pass 5: Denoising (NRD REBLUR/RELAX + SIGMA_SHADOW, or built-in demodulated SVGF, or RAW)
+            bool hybDenoiseDone = false;
+            bool runDenoise = (reconstructMode != ReconstructMode::Raw) && (curDebugMode == 0 || curDebugMode >= 10);
+            if (runDenoise && (reconstructMode == ReconstructMode::NrdReblur || reconstructMode == ReconstructMode::NrdRelax) && nrd.isAvailable()) {
+                Vec3 r, u, f;
+                cam.getBasis(r, u, f);
+                float tanHalfFov = std::tan(cam.fovDeg * 0.5f * 3.14159265f / 180.0f);
+                float aspect = float(displayW) / float(displayH);
+                Mat4 w2v{};
+                w2v.m[0] = r.x;  w2v.m[4] = r.y;  w2v.m[8]  = r.z;  w2v.m[12] = -dot(r, cam.position);
+                w2v.m[1] = u.x;  w2v.m[5] = u.y;  w2v.m[9]  = u.z;  w2v.m[13] = -dot(u, cam.position);
+                w2v.m[2] = f.x;  w2v.m[6] = f.y;  w2v.m[10] = f.z;  w2v.m[14] = -dot(f, cam.position);
+                w2v.m[3] = 0.0f; w2v.m[7] = 0.0f; w2v.m[11] = 0.0f; w2v.m[15] = 1.0f;
+                const float zn = 0.05f, zf = 600.0f;
+                Mat4 v2c{}; std::memset(v2c.m, 0, sizeof(v2c.m));
+                v2c.m[0]  = 1.0f / (tanHalfFov * aspect);
+                v2c.m[5]  = 1.0f / tanHalfFov;
+                v2c.m[10] = zf / (zf - zn);
+                v2c.m[11] = 1.0f;
+                v2c.m[14] = -(zf * zn) / (zf - zn);
+
+                if (frameIndex == 0 || resetHist) {
+                    prevWorldToView = w2v; prevViewToClip = v2c;
+                    prevJitterX = jx; prevJitterY = jy;
+                }
+                nrd.settings.useRelax = (reconstructMode == ReconstructMode::NrdRelax);
+                auto mkNrdImg = [](const GpuImage& g) { return NrdVkImageDesc{g.image, g.view, g.format, g.width, g.height}; };
+                NrdFrameInputs ni{};
+                ni.viewZ          = mkNrdImg(gNrdViewZ);
+                ni.normalRough    = mkNrdImg(gNrdNormalRough);
+                ni.motionVec      = mkNrdImg(gMotionVec);
+                ni.diffRadiance   = mkNrdImg(gNrdDiffIn);
+                ni.specRadiance   = mkNrdImg(gNrdSpecIn);
+                ni.outDiff        = mkNrdImg(gNrdDiffOut);
+                ni.outSpec        = mkNrdImg(gNrdSpecOut);
+                ni.shadowPenumbra = mkNrdImg(gHybridShadowIn);
+                ni.outShadow      = mkNrdImg(gHybridShadowOut);
+                ni.enableSigmaShadow = hybridConfig.shadows;
+                ni.sunDir         = normalize(scene.env.sunDir);
+                ni.worldToView    = w2v;
+                ni.worldToViewPrev = prevWorldToView;
+                ni.viewToClip     = v2c;
+                ni.viewToClipPrev = prevViewToClip;
+                ni.jitterX = jx; ni.jitterY = jy;
+                ni.jitterPrevX = prevJitterX; ni.jitterPrevY = prevJitterY;
+                ni.frameIndex = frameIndex;
+                ni.resetHistory = resetHist;
+                if (nrd.evaluate(cmdBuf, ni)) {
+                    vk.vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &descSets[pingPong], 0, nullptr);
+                    hybDenoiseDone = true;
+                }
+                prevWorldToView = w2v; prevViewToClip = v2c;
+            }
+            if (runDenoise && !hybDenoiseDone && pipeHybridDenoise) {
+                vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeHybridDenoise);
+                vk.vkCmdDispatch(cmdBuf, rgx, rgy, 1);
+                computeBarrier();
+                hybDenoiseDone = true;
+            }
+            writeTs(5);
+
+            // Pass 6: Physically-Based Composite & Remodulation
+            if (pipeHybridComposite) {
+                vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeHybridComposite);
+                vk.vkCmdDispatch(cmdBuf, rgx, rgy, 1);
+                computeBarrier();
+            }
+            writeTs(6);
+
+            // Layer 2: TAA / Upscaler
+            if (curDebugMode == 0) {
+                UpscalerMode effUp = effectiveUpscalerMode();
+                if (effUp == UpscalerMode::Taa && pipeTaa) {
+                    vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeTaa);
+                    vk.vkCmdDispatch(cmdBuf, rgx, rgy, 1);
+                    computeBarrier();
+                    taaResetPending = false;
+                }
+            }
+            prevJitterX = jx;
+            prevJitterY = jy;
+            writeTs(7);
+        } else {
         // Pass 1: Analytical G-Buffer + Real Glass Fresnel/Refraction + Depth/MVec/ReactiveMask
         vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeGBuffer);
         vk.vkCmdDispatch(cmdBuf, rgx, rgy, 1);
@@ -2534,7 +3235,7 @@ public:
             prevJitterY = jy;
         }
 
-        bool dlssFallbackOccurred = (rrAttempted && !rrSucceeded);
+        dlssFallbackOccurred = (rrAttempted && !rrSucceeded);
         if (dlssFallbackOccurred && uboBuf.mapped) {
             // Clear bit 3 (hdrOutFullRes) so auto_exposure & postprocess sample SVGF output at renderW x renderH
             auto* uboPtr = static_cast<SceneUBO*>(uboBuf.mapped);
@@ -2550,7 +3251,7 @@ public:
 
         // Layer 2: Upscaler / Anti-Aliasing (skipped when DLSS-RR already reconstructed + upscaled)
         bool dlssRRExecuted = (rrAttempted && rrSucceeded);
-        bool slConstantsSetThisFrame = dlssRRExecuted;
+        slConstantsSetThisFrame = dlssRRExecuted;
         if (!dlssRRExecuted && curDebugMode == 0) {
             UpscalerMode effUp = effectiveUpscalerMode();
             if (effUp == UpscalerMode::DlssSR && sl.isDlssSRActive()) {
@@ -2589,6 +3290,7 @@ public:
         prevJitterX = jx;
         prevJitterY = jy;
         writeTs(3);
+        }
 
         // Pass 5.5: Compute Auto-Exposure (skipped completely when autoExposure == false)
         if (pipeAutoExp && colorGrading.autoExposure) {
@@ -2598,7 +3300,7 @@ public:
         } else {
             gpuMsAutoExp = 0.0f;
         }
-        writeTs(4);
+        writeTs(isHybrid ? 8 : 4);
 
         // Pass 6: Mini-ReShade Tone Mapping + 3D LUT + Direct Vulkan HUD Overlay
         vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipePost);
@@ -2631,7 +3333,7 @@ public:
         }
 
         runAddonStage(RS_STAGE_PRE_IMGUI);
-        writeTs(5);
+        writeTs(isHybrid ? 9 : 5);
 
         transitionImage(cmdBuf, imgFinal.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
@@ -2861,6 +3563,20 @@ public:
         if (pipeTaa) vk.vkDestroyPipeline(device, pipeTaa, nullptr);
         if (pipePost) vk.vkDestroyPipeline(device, pipePost, nullptr);
         if (pipeLatewarp) vk.vkDestroyPipeline(device, pipeLatewarp, nullptr);
+        if (pipeHybridGBufRaster)  vk.vkDestroyPipeline(device, pipeHybridGBufRaster, nullptr);
+        if (pipeHybridGBufResolve) vk.vkDestroyPipeline(device, pipeHybridGBufResolve, nullptr);
+        if (pipeHybridDdgiTrace)   vk.vkDestroyPipeline(device, pipeHybridDdgiTrace, nullptr);
+        if (pipeHybridDdgiUpdate)  vk.vkDestroyPipeline(device, pipeHybridDdgiUpdate, nullptr);
+        if (pipeHybridDdgiBorder)  vk.vkDestroyPipeline(device, pipeHybridDdgiBorder, nullptr);
+        if (pipeHybridShadows)     vk.vkDestroyPipeline(device, pipeHybridShadows, nullptr);
+        if (pipeHybridRtLighting)  vk.vkDestroyPipeline(device, pipeHybridRtLighting, nullptr);
+        if (pipeHybridDenoise)     vk.vkDestroyPipeline(device, pipeHybridDenoise, nullptr);
+        if (pipeHybridComposite)   vk.vkDestroyPipeline(device, pipeHybridComposite, nullptr);
+        destroyHybridGBufFramebuffer();
+        if (hybridGBufRenderPass)  { vk.vkDestroyRenderPass(device, hybridGBufRenderPass, nullptr); hybridGBufRenderPass = VK_NULL_HANDLE; }
+        destroyDdgiResources();
+        destroyBuffer(rasterVertBuf);
+        destroyBuffer(rasterIdxBuf);
         if (descPool) vk.vkDestroyDescriptorPool(device, descPool, nullptr);
         if (pipeLayout) vk.vkDestroyPipelineLayout(device, pipeLayout, nullptr);
         if (descLayout) vk.vkDestroyDescriptorSetLayout(device, descLayout, nullptr);

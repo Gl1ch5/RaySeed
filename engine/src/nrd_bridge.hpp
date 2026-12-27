@@ -43,6 +43,11 @@ struct NrdFrameInputs {
     NrdVkImageDesc specRadiance;   // IN_SPEC_RADIANCE_HITDIST (RGBA16F: demodulated spec + hitT)
     NrdVkImageDesc outDiff;        // OUT_DIFF_RADIANCE_HITDIST (RGBA16F)
     NrdVkImageDesc outSpec;        // OUT_SPEC_RADIANCE_HITDIST (RGBA16F)
+    NrdVkImageDesc shadowPenumbra; // IN_PENUMBRA (R16F) for SIGMA_SHADOW
+    NrdVkImageDesc outShadow;      // OUT_SHADOW_TRANSLUCENCY (R16F/RGBA8) for SIGMA_SHADOW
+    bool enableSigmaShadow = false;
+    Vec3 sunDir{0.0f, 1.0f, 0.0f};
+    float sunAngularRadius = 0.015f;
 
     Mat4 worldToView{};
     Mat4 worldToViewPrev{};
@@ -74,6 +79,7 @@ public:
 #ifdef RAYSEED_ENABLE_NRD
     static constexpr nrd::Identifier kIdReblur = 0;
     static constexpr nrd::Identifier kIdRelax  = 1;
+    static constexpr nrd::Identifier kIdSigma  = 2;
 
     VkApi* vk = nullptr;
     VkPhysicalDevice physDevice = VK_NULL_HANDLE;
@@ -221,13 +227,14 @@ public:
         std::cout << "[RaySeed NRD] NVIDIA NRD v" << int(libDesc.versionMajor) << "."
                   << int(libDesc.versionMinor) << "." << int(libDesc.versionBuild) << "\n";
 
-        nrd::DenoiserDesc denoisers[2] = {
+        nrd::DenoiserDesc denoisers[3] = {
             { kIdReblur, nrd::Denoiser::REBLUR_DIFFUSE_SPECULAR },
-            { kIdRelax,  nrd::Denoiser::RELAX_DIFFUSE_SPECULAR  }
+            { kIdRelax,  nrd::Denoiser::RELAX_DIFFUSE_SPECULAR  },
+            { kIdSigma,  nrd::Denoiser::SIGMA_SHADOW            }
         };
         nrd::InstanceCreationDesc icd{};
         icd.denoisers = denoisers;
-        icd.denoisersNum = 2;
+        icd.denoisersNum = 3;
         if (nrd::CreateInstance(icd, instance) != nrd::Result::SUCCESS || !instance) {
             std::cerr << "[RaySeed NRD] nrd::CreateInstance failed — falling back to SVGF.\n";
             return false;
@@ -455,9 +462,21 @@ public:
             if (nrd::SetDenoiserSettings(*instance, kIdReblur, &rs) != nrd::Result::SUCCESS) return false;
         }
 
+        nrd::Identifier activeIds[2] = { activeId, kIdSigma };
+        uint32_t activeCount = 1;
+        if (in.enableSigmaShadow && in.shadowPenumbra.view && in.outShadow.view) {
+            nrd::SigmaSettings ss{};
+            ss.lightDirection[0] = in.sunDir.x;
+            ss.lightDirection[1] = in.sunDir.y;
+            ss.lightDirection[2] = in.sunDir.z;
+            ss.planeDistanceSensitivity = 0.02f;
+            if (nrd::SetDenoiserSettings(*instance, kIdSigma, &ss) == nrd::Result::SUCCESS) {
+                activeCount = 2;
+            }
+        }
         const nrd::DispatchDesc* dispatches = nullptr;
         uint32_t dispatchCount = 0;
-        if (nrd::GetComputeDispatches(*instance, &activeId, 1, dispatches, dispatchCount) != nrd::Result::SUCCESS) {
+        if (nrd::GetComputeDispatches(*instance, activeIds, activeCount, dispatches, dispatchCount) != nrd::Result::SUCCESS) {
             return false;
         }
 
@@ -474,6 +493,8 @@ public:
                 case nrd::ResourceType::IN_SPEC_RADIANCE_HITDIST:  return in.specRadiance;
                 case nrd::ResourceType::OUT_DIFF_RADIANCE_HITDIST: return in.outDiff;
                 case nrd::ResourceType::OUT_SPEC_RADIANCE_HITDIST: return in.outSpec;
+                case nrd::ResourceType::IN_PENUMBRA:               return in.shadowPenumbra;
+                case nrd::ResourceType::OUT_SHADOW_TRANSLUCENCY:   return in.outShadow;
                 default:                                           return {};
             }
         };

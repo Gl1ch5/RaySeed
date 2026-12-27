@@ -100,6 +100,12 @@ struct VkApi {
     PFN_vkCreatePipelineLayout vkCreatePipelineLayout = nullptr;
     PFN_vkDestroyPipelineLayout vkDestroyPipelineLayout = nullptr;
     PFN_vkCreateComputePipelines vkCreateComputePipelines = nullptr;
+    PFN_vkCreateGraphicsPipelines vkCreateGraphicsPipelines = nullptr;
+    PFN_vkCmdBindVertexBuffers vkCmdBindVertexBuffers = nullptr;
+    PFN_vkCmdBindIndexBuffer vkCmdBindIndexBuffer = nullptr;
+    PFN_vkCmdDrawIndexed vkCmdDrawIndexed = nullptr;
+    PFN_vkCmdSetViewport vkCmdSetViewport = nullptr;
+    PFN_vkCmdSetScissor vkCmdSetScissor = nullptr;
     PFN_vkDestroyPipeline vkDestroyPipeline = nullptr;
     PFN_vkCreateDescriptorPool vkCreateDescriptorPool = nullptr;
     PFN_vkDestroyDescriptorPool vkDestroyDescriptorPool = nullptr;
@@ -323,6 +329,12 @@ struct VkApi {
         LOAD_D(vkCreatePipelineLayout);
         LOAD_D(vkDestroyPipelineLayout);
         LOAD_D(vkCreateComputePipelines);
+        LOAD_D(vkCreateGraphicsPipelines);
+        LOAD_D(vkCmdBindVertexBuffers);
+        LOAD_D(vkCmdBindIndexBuffer);
+        LOAD_D(vkCmdDrawIndexed);
+        LOAD_D(vkCmdSetViewport);
+        LOAD_D(vkCmdSetScissor);
         LOAD_D(vkDestroyPipeline);
         LOAD_D(vkCreateDescriptorPool);
         LOAD_D(vkDestroyDescriptorPool);
