@@ -195,9 +195,9 @@ struct alignas(16) GpuBvhNode {
 };
 static_assert(sizeof(GpuBvhNode) == 32, "GpuBvhNode must be 32 bytes");
 
-inline constexpr uint32_t GI_GRID_X = 16;
-inline constexpr uint32_t GI_GRID_Y = 8;
-inline constexpr uint32_t GI_GRID_Z = 16;
+inline constexpr uint32_t GI_GRID_X = 24;
+inline constexpr uint32_t GI_GRID_Y = 10;
+inline constexpr uint32_t GI_GRID_Z = 24;
 inline constexpr uint32_t GI_PROBE_COUNT = GI_GRID_X * GI_GRID_Y * GI_GRID_Z;
 
 struct alignas(16) GpuGiProbe {

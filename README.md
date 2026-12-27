@@ -28,9 +28,9 @@ Clone the low-spec-hybrid branch of https://github.com/Gl1ch5/RaySeed.git (git c
 
 ### English Summary
 - **GPU Multi-Bounce Path-Traced GI Probe Baker (`engine/shaders/gi_bake.comp`, `gi_probe.glsl`):**
-  - Auto-fitted `16 × 8 × 16` (**2,048 probes**, **128 KB** total in `binding 19`) 3D L1 Spherical Harmonics + Chebyshev Visibility probe volume.
+  - Auto-fitted `16 × 8 × 16` (**5,760 probes**, **368 KB** total in `binding 19`) 3D L1 Spherical Harmonics + Chebyshev Visibility probe volume.
   - Progressively traces 64 multi-bounce PT rays per probe per pass (up to 16 passes = 1,024 PT rays/probe) with Fibonacci sphere sampling, backface inside-wall rejection, and Chebyshev distance moments to prevent light leaking.
-  - **Instant `.rsgi` Disk Cache:** Save and auto-load baked probe volumes alongside any scene (`scene.rsgi`, 128 KB) with scene-hash validation — zero startup bake wait for players.
+  - **Instant `.rsgi` Disk Cache:** Save and auto-load baked probe volumes alongside any scene (`scene.rsgi`, 368 KB) with scene-hash validation — zero startup bake wait for players.
 - **Hardware Rasterized G-Buffer (`gbuffer_raster.vert`, `gbuffer_raster.frag`):**
   - Full 6-MRT Vulkan graphics pipeline (`gAlbedoMetal`, `gNormalRough`, `gWorldPosDepth`, `gEmissiveCoat`, `gDepth`, `gMotionVec`) + `D32_SFLOAT` hardware depth buffer with early-Z.
   - Automatically tessellates `box`, `sphere`, `cylinder`, `glTF/GLB mesh`, and `infiniteGround` primitives — **zero primary SW-BVH rays per pixel** while staying pixel-for-pixel aligned with TAA jitter and motion vectors.
@@ -47,9 +47,9 @@ Clone the low-spec-hybrid branch of https://github.com/Gl1ch5/RaySeed.git (git c
 
 ### Кратко на русском
 - **GPU-запекание многоотскокового Path Tracing GI (`engine/shaders/gi_bake.comp`, `gi_probe.glsl`):**
-  - 3D-сетка `16 × 8 × 16` (**2048 зондов**, всего **128 КБ** в `binding 19`), автоматически подгоняемая под сцену (`fitGiGridToScene`).
+  - 3D-сетка `16 × 8 × 16` (**2048 зондов**, всего **368 КБ** в `binding 19`), автоматически подгоняемая под сцену (`fitGiGridToScene`).
   - Прогрессивная трассировка путей (64 луча/зонд за проход × до 16 проходов = 1024 PT-луча/зонд) с проекцией в **L1 Spherical Harmonics**, отсечением зондов внутри стен и тестом **Chebyshev** против протечек света.
-  - **Мгновенный кэш `.rsgi` на диске:** сохранение и автозагрузка запечённого света рядом со сценой (`scene.rsgi`, 128 КБ) с проверкой хэша сцены.
+  - **Мгновенный кэш `.rsgi` на диске:** сохранение и автозагрузка запечённого света рядом со сценой (`scene.rsgi`, 368 КБ) с проверкой хэша сцены.
 - **Аппаратная растеризация G-буфера (`gbuffer_raster.vert`, `gbuffer_raster.frag`):**
   - 6-MRT графический пайплайн Vulkan + аппаратный Z-буфер `D32_SFLOAT` (early-Z) с автоматической тесселяцией всех примитивов (`box`, `sphere`, `cylinder`, `glTF/GLB mesh`, `infiniteGround`).
   - **0 первичных BVH-лучей на пиксель** при полном попиксельном совпадении с TAA-джиттером и векторами движения.

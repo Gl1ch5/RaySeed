@@ -7,9 +7,9 @@
 // Designed for very weak PCs (Intel HD/UHD, Vega iGPU, GT 1030 / GTX 750 Ti):
 //   - Direct Sun + Top-4 Local Lights (GGX PBR + TAA-jittered soft sun shadow)
 //   - Multi-Bounce Indirect Diffuse GI from Baked PT L1 SH Probe Grid (ZERO GI rays!)
-//   - Fast 6-tap Screen-Space Contact AO (crisp corner & contact darkening)
-//   - Fast 16-step Screen-Space Reflections (SSR) for glossy/metallic/clearcoat surfaces
-//     with smooth fallback to Baked Directional Probe SH + Sky HDRI
+//   - Fast 12-tap Screen-Space Contact AO + Short-Range SSGI Color Bleeding (0 BVH rays!)
+//   - Fast 20-step Roughness-Aware Glossy SSR (roughness < 0.68) for metallic/glossy/semi-matte
+//     surfaces with smooth fallback to Baked Directional Probe SH + Sky HDRI
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(rgba16f, binding = 4)  readonly  uniform image2D gAlbedoMetal;
@@ -35,40 +35,72 @@ vec2 projectWorldToUv(vec3 worldPos, out float outLinearZ) {
     return vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
 }
 
-// Fast 6-tap Screen-Space Contact AO in world-position buffer (sharpens probe GI in corners)
-float computeFastSSAO(ivec2 px, ivec2 dims, vec3 p, vec3 N, float linearDist, uint frame) {
-    float radiusPx = clamp(24.0 / max(linearDist, 0.5), 3.0, 22.0);
+// Fast 12-tap Screen-Space Contact AO + Short-Range SSGI Color Bleeding (0 BVH rays!)
+// Replaces the occluded near-field solid angle with actual bounced radiance from nearby surfaces.
+void computeFastSSAOAndSSGI(ivec2 px, ivec2 dims, vec3 p, vec3 N, float linearDist, uint frame,
+                            out float outAO, out vec3 outSSGI) {
+    float aoRadiusPx = clamp(26.0 / max(linearDist, 0.5), 4.0, 26.0);
+    float giRadiusPx = clamp(72.0 / max(linearDist, 0.5), 10.0, 72.0);
     float angleBase = ignNoise(vec2(px), frame) * 2.0 * PI;
     float occ = 0.0;
-    const int kTaps = 6;
+    vec3 ssgiSum = vec3(0.0);
+    const int kTaps = 12;
     for (int i = 0; i < kTaps; ++i) {
         float ang = angleBase + float(i) * (2.0 * PI / float(kTaps));
-        float rad = radiusPx * (0.45 + 0.55 * fract(float(i) * 0.6180339 + 0.25));
+        float u = fract(float(i) * 0.6180339 + 0.17);
+        // Inner 6 taps sample contact AO + tight bounce; outer 6 taps sample wider color bleeding
+        bool isOuter = (i >= 6);
+        float rad = isOuter ? (giRadiusPx * (0.35 + 0.65 * u))
+                            : (aoRadiusPx * (0.35 + 0.65 * u));
         ivec2 q = clamp(px + ivec2(round(vec2(cos(ang), sin(ang)) * rad)), ivec2(0), dims - 1);
         vec4 qPosD = imageLoad(gWorldPosDepth, q);
         if (qPosD.w < 0.0) continue;
         vec3 diff = qPosD.xyz - p;
         float dist = length(diff);
-        if (dist > 0.015 && dist < 2.2) {
-            float nd = dot(N, diff / dist);
-            float rangeFade = 1.0 - smoothstep(0.4, 2.2, dist);
+        if (dist <= 0.02) continue;
+        vec3 dir = diff / dist;
+        float nd = dot(N, dir);
+        if (nd <= 0.04) continue;
+
+        if (!isOuter && dist < 2.2) {
+            float rangeFade = 1.0 - smoothstep(0.35, 2.2, dist);
             occ += clamp(nd - 0.12, 0.0, 1.0) * rangeFade;
         }
+        if (frame > 0u && dist < 4.5) {
+            vec3 qN = normalize(imageLoad(gNormalRough, q).xyz);
+            float qFacing = max(dot(qN, -dir), 0.12);
+            float giFade = (1.0 - smoothstep(0.25, 4.5, dist)) / (1.0 + dist * dist * 0.25);
+            vec3 qCol = min(imageLoad(imgTaaHistIn, q).rgb, vec3(8.0));
+            ssgiSum += qCol * nd * qFacing * giFade;
+        }
     }
-    float ao = 1.0 - clamp((occ / float(kTaps)) * 1.65, 0.0, 0.78);
-    return ao;
+    outAO = 1.0 - clamp((occ / 6.0) * 1.65, 0.0, 0.78);
+    // Physically bounded near-field diffuse bounce (matches multi-bounce energy without feedback)
+    outSSGI = min((ssgiSum / float(kTaps)) * 1.65, vec3(3.5));
 }
 
-// Fast 16-step Screen-Space Reflections (SSR) against gWorldPosDepth + previous frame HDR
-bool traceFastSSR(vec3 p, vec3 N, vec3 R, float rough, ivec2 dims, float jitter, out vec3 outColor, out float outFade) {
+// Fast 20-step Roughness-Aware Screen-Space Reflections (SSR) against gWorldPosDepth + previous frame HDR
+bool traceFastSSR(vec3 p, vec3 N, vec3 R, float rough, ivec2 dims, float j1, float j2,
+                  out vec3 outColor, out float outFade) {
     outColor = vec3(0.0);
     outFade = 0.0;
-    // Raymarch distance scales gently with view distance
-    float maxDist = 18.0;
-    const int kSteps = 16;
+
+    // Roughness-scaled cone jitter so TAA resolves soft glossy reflections on semi-matte floors/walls
+    vec3 rayR = R;
+    if (rough > 0.08) {
+        vec3 rT, rB;
+        buildBasis(R, rT, rB);
+        float coneRad = rough * rough * 0.24 * sqrt(j1);
+        float coneAng = 2.0 * PI * j2;
+        rayR = normalize(R + (rT * cos(coneAng) + rB * sin(coneAng)) * coneRad);
+        if (dot(rayR, N) < 0.02) rayR = R;
+    }
+
+    float maxDist = 22.0;
+    const int kSteps = 20;
     float stepLen = maxDist / float(kSteps);
 
-    vec3 currPos = p + N * 0.04 + R * (stepLen * (0.25 + 0.75 * jitter));
+    vec3 currPos = p + N * 0.04 + rayR * (stepLen * (0.25 + 0.75 * j1));
     for (int i = 0; i < kSteps; ++i) {
         float rayZ;
         vec2 uv = projectWorldToUv(currPos, rayZ);
@@ -80,10 +112,10 @@ bool traceFastSSR(vec3 p, vec3 N, vec3 R, float rough, ivec2 dims, float jitter,
         if (gPosD.w > 0.0) {
             float sceneZ = dot(gPosD.xyz - ubo.camPos_fov.xyz, ubo.camForward_frame.xyz);
             float dz = rayZ - sceneZ;
-            float thickness = max(0.18, stepLen * 0.85);
+            float thickness = max(0.20, stepLen * 0.85);
             if (dz > 0.02 && dz < thickness) {
                 // 3-step binary refinement for crisp reflections
-                vec3 lo = currPos - R * stepLen;
+                vec3 lo = currPos - rayR * stepLen;
                 vec3 hi = currPos;
                 for (int b = 0; b < 3; ++b) {
                     vec3 mid = 0.5 * (lo + hi);
@@ -100,15 +132,15 @@ bool traceFastSSR(vec3 p, vec3 N, vec3 R, float rough, ivec2 dims, float jitter,
                     ivec2 fq = clamp(ivec2(fUv * vec2(dims)), ivec2(0), dims - 1);
                     outColor = min(imageLoad(imgTaaHistIn, fq).rgb, vec3(12.0));
                     vec2 edge = smoothstep(vec2(0.0), vec2(0.08), fUv) * (1.0 - smoothstep(vec2(0.92), vec2(1.0), fUv));
-                    float roughFade = 1.0 - smoothstep(0.18, 0.45, rough);
+                    float roughFade = 1.0 - smoothstep(0.18, 0.68, rough);
                     float distFade = 1.0 - float(i) / float(kSteps);
                     outFade = clamp(edge.x * edge.y * roughFade * (0.35 + 0.65 * distFade), 0.0, 1.0);
                     return (outFade > 0.01);
                 }
             }
         }
-        currPos += R * stepLen;
-        stepLen *= 1.12; // gently grow step size with distance
+        currPos += rayR * stepLen;
+        stepLen *= 1.10; // gently grow step size with distance
     }
     return false;
 }
@@ -236,23 +268,26 @@ void main() {
     float skyVis;
     sampleBakedGiVolume(p, N, V, bakedDiffGI, bakedGlossyGI, skyVis);
 
-    // 2. Fast Screen-Space Contact AO
-    float ao = ssaoEnabled ? computeFastSSAO(px, dims, p, N, linearDist, frame) : 1.0;
+    // 2. Fast Screen-Space Contact AO + Short-Range SSGI Color Bleeding (0 BVH rays!)
+    float ao = 1.0;
+    vec3 ssgiBounce = vec3(0.0);
+    if (ssaoEnabled) {
+        computeFastSSAOAndSSGI(px, dims, p, N, linearDist, frame, ao, ssgiBounce);
+    }
 
-    vec3 diffGI = bakedDiffGI * ao * ubo.skyTop_giStrength.w;
+    vec3 diffGI = (bakedDiffGI * ao + ssgiBounce) * ubo.skyTop_giStrength.w;
 
-    // 3. Hybrid Specular IBL + Screen-Space Reflections (SSR)
-    // Blend baked directional SH with sky HDRI weighted by probe sky visibility & roughness
+    // 3. Hybrid Specular IBL + Roughness-Aware Glossy SSR (up to roughness 0.68)
     vec3 skyRefl = min(sampleHdri(R), vec3(8.0)) * skyVis;
     vec3 envSpec = mix(skyRefl, bakedGlossyGI, clamp(rough * 0.85 + (1.0 - skyVis) * 0.7, 0.0, 0.95));
     // Specular occlusion from AO + roughness (Lagarde & de Rousiers)
     float specAO = clamp(pow(NdotV + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
     vec3 specRefl = envSpec * specAO;
 
-    if (ssrEnabled && rough < 0.45 && frame > 0u) {
+    if (ssrEnabled && rough < 0.68 && frame > 0u) {
         vec3 ssrCol;
         float ssrFade;
-        if (traceFastSSR(p, N, R, rough, dims, j1, ssrCol, ssrFade)) {
+        if (traceFastSSR(p, N, R, rough, dims, j1, j2, ssrCol, ssrFade)) {
             specRefl = mix(specRefl, ssrCol, ssrFade);
         }
     }
@@ -268,7 +303,7 @@ void main() {
         if (ssrEnabled && frame > 0u) {
             vec3 cSsr;
             float cFade;
-            if (traceFastSSR(p, N, R, 0.05, dims, j2, cSsr, cFade)) {
+            if (traceFastSSR(p, N, R, 0.05, dims, j2, j1, cSsr, cFade)) {
                 coatRefl = mix(coatRefl, cSsr, cFade);
             }
         }
