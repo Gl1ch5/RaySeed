@@ -1,0 +1,239 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "gi_probe.glsl"
+
+// RaySeed Low-Spec Hybrid — GPU Multi-Bounce Path-Traced GI Probe Baker
+// Bakes true multi-bounce path tracing (Sun + Local Lights + Sky HDRI + Emissive + Color Bleeding)
+// into a compact 3D L1 Spherical Harmonics + Chebyshev Visibility Probe Volume (128 KB).
+// Runs progressively (e.g. 64 rays/probe/pass x 16 passes = 1024 PT rays/probe) or on-demand!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+vec3 fibonacciSphereDir(int i, int n, mat3 rot) {
+    const float goldenAngle = 2.399963229728653;
+    float y = 1.0 - (2.0 * (float(i) + 0.5)) / float(n);
+    float r = sqrt(max(0.0, 1.0 - y * y));
+    float theta = goldenAngle * float(i);
+    return normalize(rot * vec3(cos(theta) * r, y, sin(theta) * r));
+}
+
+mat3 randomRotationMat(inout uint seed) {
+    float u1 = rand01(seed) * 2.0 * PI;
+    float u2 = rand01(seed) * 2.0 * PI;
+    float u3 = rand01(seed);
+    float r = sqrt(u3);
+    float v1 = cos(u2) * r;
+    float v2 = sin(u2) * r;
+    float v3 = sqrt(max(0.0, 1.0 - u3));
+    float c = cos(u1), s = sin(u1);
+    mat3 rz = mat3(c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0);
+    vec3 v = vec3(v1, v2, v3);
+    mat3 H = mat3(1.0) - 2.0 * outerProduct(v, v);
+    return -H * rz;
+}
+
+vec3 sampleCosineHemi(vec3 N, float u1, float u2) {
+    float r = sqrt(clamp(u1, 0.0, 1.0));
+    float phi = 2.0 * PI * u2;
+    vec3 T, B;
+    buildBasis(N, T, B);
+    return normalize(T * (r * cos(phi)) + B * (r * sin(phi)) + N * sqrt(max(0.0, 1.0 - u1)));
+}
+
+// Fast direct lighting NEE for GI bounces (diffuse-focused for clean, firefly-free GI)
+vec3 evalBakeDirectNEE(vec3 p, vec3 N) {
+    vec3 sum = vec3(0.0);
+    vec3 sunDir = normalize(ubo.sunDir_intensity.xyz);
+    vec3 sunRad = ubo.sunColor_fogDensity.rgb * ubo.sunDir_intensity.w;
+    float ndl = max(dot(N, sunDir), 0.0);
+    float sunMaxT = max(ubo.worldParams.x, 250.0);
+    if (ndl > 0.001 && !traceShadow(p + N * 0.02, sunDir, sunMaxT)) {
+        sum += sunRad * ndl * INV_PI;
+    }
+
+    int lCount = int(ubo.renderParams.w);
+    for (int li = 0; li < lCount; ++li) {
+        GpuLight lt = lights[li];
+        vec3 toL = lt.pos_radius.xyz - p;
+        float dist = length(toL);
+        if (dist < lt.pos_radius.w && dist > 0.05) {
+            vec3 L = toL / dist;
+            float lndl = max(dot(N, L), 0.0);
+            if (lndl > 0.001) {
+                float spotFactor = 1.0;
+                if (lt.dir_type.w > 0.5) {
+                    spotFactor = smoothstep(lt.extra.y, lt.extra.x, dot(-L, normalize(lt.dir_type.xyz)));
+                }
+                if (spotFactor > 0.001 && !traceShadow(p + N * 0.02, L, dist - 0.05)) {
+                    float att = pow(clamp(1.0 - dist / lt.pos_radius.w, 0.0, 1.0), 2.0) / (1.0 + dist * dist * 0.35);
+                    sum += lt.color_intensity.rgb * lt.color_intensity.w * att * spotFactor * lndl * INV_PI;
+                }
+            }
+        }
+    }
+    return sum;
+}
+
+// Multi-bounce path tracing from a probe origin
+vec3 traceProbeRay(vec3 ro, vec3 rd, int maxBounces, inout uint seed,
+                   out float firstHitDist, out bool hitBackface, out bool hitSky) {
+    vec3 throughput = vec3(1.0);
+    vec3 rad = vec3(0.0);
+    firstHitDist = MAX_DIST;
+    hitBackface = false;
+    hitSky = false;
+
+    for (int b = 0; b < maxBounces; ++b) {
+        HitInfo h = traceSceneEx(ro, rd, MAX_DIST, true);
+        if (h.matId == -1) {
+            if (b == 0) hitSky = true;
+            rad += throughput * min(sampleHdri(rd), vec3(10.0));
+            break;
+        }
+        if (b == 0) {
+            firstHitDist = max(h.t, 0.0);
+            // Detect probe trapped inside a solid primitive/mesh
+            if (h.matId >= 0 && dot(h.normal, rd) > 0.0) {
+                hitBackface = true;
+                return vec3(0.0);
+            }
+        }
+
+        vec3 hp = ro + rd * h.t;
+        vec3 hn = h.normal;
+        if (dot(hn, rd) > 0.0) hn = -hn;
+
+        vec3 alb; float rgh = 0.7; float met = 0.0; vec3 em = vec3(0.0);
+        if (h.matId == -2) {
+            evalInfiniteGround(hp, hn, h.t, alb, rgh, met);
+        } else {
+            GpuMaterial m = materials[safeMatId(h.matId)];
+            alb = m.albedo_metallic.rgb;
+            met = clamp(m.albedo_metallic.w, 0.0, 1.0);
+            rgh = clamp(m.pbr_params.x, 0.05, 0.98);
+            int did = int(m.pbr_params.w + 0.5);
+            if (did > 0) evaluateMaterialDetailEx(did, hp, hn, h.t, alb, rgh, met);
+            em = m.emissive_strength.rgb * m.emissive_strength.w;
+        }
+
+        vec3 directDiff = evalBakeDirectNEE(hp, hn);
+        vec3 diffAlb = alb * (1.0 - met * 0.85);
+        rad += throughput * (em + diffAlb * directDiff);
+
+        if (b == maxBounces - 1) break;
+
+        // Next diffuse bounce (cosine-weighted hemisphere -> throughput *= diffAlb)
+        rd = sampleCosineHemi(hn, rand01(seed), rand01(seed));
+        ro = hp + hn * 0.02;
+        throughput *= diffAlb;
+        float maxTp = max(throughput.r, max(throughput.g, throughput.b));
+        if (maxTp < 0.02) break;
+    }
+    return min(rad, vec3(12.0));
+}
+
+void main() {
+    uint probeIdx = gl_GlobalInvocationID.x;
+    ivec3 dims = ivec3(ubo.giGridDims_flags.xyz + 0.5);
+    uint totalProbes = uint(dims.x * dims.y * dims.z);
+    if (probeIdx >= totalProbes) return;
+
+    int iz = int((probeIdx / uint(dims.x)) % uint(dims.z));
+    int iy = int(probeIdx / uint(dims.x * dims.z));
+    int ix = int(probeIdx % uint(dims.x));
+
+    vec3 gridMin = ubo.giGridMin_bakePass.xyz;
+    vec3 cellStep = max(ubo.giGridStep_raysPerProbe.xyz, vec3(0.05));
+    int bakePass = int(ubo.giGridMin_bakePass.w + 0.5);
+    int raysPerProbe = clamp(int(ubo.giGridStep_raysPerProbe.w + 0.5), 16, 256);
+    int maxBounces = clamp(int(ubo.postParams.y + 0.5), 2, 4);
+    float maxCellDist = length(cellStep) * 1.65;
+
+    vec3 probePos = giProbeWorldPos(ivec3(ix, iy, iz), gridMin, cellStep);
+    uint seed = hashU32(probeIdx * 747796405u + uint(bakePass) * 2891336453u + 1337u);
+    mat3 rot = randomRotationMat(seed);
+
+    vec4 accR = vec4(0.0);
+    vec4 accG = vec4(0.0);
+    vec4 accB = vec4(0.0);
+    float accDist = 0.0;
+    float accDist2 = 0.0;
+    float accSky = 0.0;
+    int backfaceHits = 0;
+    int validRays = 0;
+
+    // 4*PI / N integrates sphere radiance into SH coefficients
+    float weightNorm = (4.0 * PI) / float(raysPerProbe);
+
+    for (int r = 0; r < raysPerProbe; ++r) {
+        vec3 rd = fibonacciSphereDir(r, raysPerProbe, rot);
+        float hitT = MAX_DIST;
+        bool isBack = false;
+        bool isSky = false;
+        vec3 L = traceProbeRay(probePos, rd, maxBounces, seed, hitT, isBack, isSky);
+        if (isBack) {
+            backfaceHits++;
+            continue;
+        }
+        vec4 sh = shBasisL1(rd) * weightNorm;
+        accR += sh * L.r;
+        accG += sh * L.g;
+        accB += sh * L.b;
+
+        float clampedT = min(hitT, maxCellDist);
+        accDist  += clampedT;
+        accDist2 += clampedT * clampedT;
+        accSky   += isSky ? 1.0 : 0.0;
+        validRays++;
+    }
+
+    // If >30% of rays hit backfaces, probe is inside solid geometry -> mark invalid
+    if (backfaceHits * 10 > raysPerProbe * 3 || validRays == 0) {
+        GpuGiProbe invalidP;
+        invalidP.shR = vec4(0.0);
+        invalidP.shG = vec4(0.0);
+        invalidP.shB = vec4(0.0);
+        invalidP.vis = vec4(0.0, 0.0, 0.0, -1.0);
+        giProbes[probeIdx] = invalidP;
+        return;
+    }
+
+    float invValid = 1.0 / float(validRays);
+    // Rescale SH if a few rays were rejected
+    float scaleUp = float(raysPerProbe) * invValid;
+    accR *= scaleUp;
+    accG *= scaleUp;
+    accB *= scaleUp;
+    float meanD  = accDist * invValid;
+    float meanD2 = accDist2 * invValid;
+    float skyVis = accSky * invValid;
+
+    GpuGiProbe outP;
+    if (bakePass <= 0) {
+        outP.shR = accR;
+        outP.shG = accG;
+        outP.shB = accB;
+        outP.vis = vec4(meanD, meanD2, skyVis, 1.0);
+    } else {
+        GpuGiProbe prev = giProbes[probeIdx];
+        if (prev.vis.w <= 0.0) {
+            outP.shR = accR;
+            outP.shG = accG;
+            outP.shB = accB;
+            outP.vis = vec4(meanD, meanD2, skyVis, 1.0);
+        } else {
+            float n = prev.vis.w + 1.0;
+            float blend = 1.0 / n;
+            outP.shR = mix(prev.shR, accR, blend);
+            outP.shG = mix(prev.shG, accG, blend);
+            outP.shB = mix(prev.shB, accB, blend);
+            outP.vis = vec4(
+                mix(prev.vis.x, meanD, blend),
+                mix(prev.vis.y, meanD2, blend),
+                mix(prev.vis.z, skyVis, blend),
+                n
+            );
+        }
+    }
+    giProbes[probeIdx] = outP;
+}

@@ -100,6 +100,7 @@ void main() {
         ubo.camUp_time.xyz * (ndc.y * tanHalfFov)
     );
 
+    bool isHybrid = ((int(ubo.giGridDims_flags.w + 0.5) & 1) != 0);
     HitInfo hit = traceSceneEx(ro, rd, MAX_DIST, false);
 
     if (hit.matId == -1) {
@@ -110,12 +111,14 @@ void main() {
         imageStore(gDepth,          px, vec4(1.0, 0.0, 0.0, 0.0));
         imageStore(gMotionVec,      px, vec4(0.0));
         imageStore(gReactiveMask,   px, vec4(0.0));
-        imageStore(gRrAlbedo,       px, vec4(0.0));
-        imageStore(gRrSpecAlbedo,   px, vec4(0.0));
-        imageStore(gRrNormals,      px, vec4(0.0, 1.0, 0.0, 0.0));
-        imageStore(gRrRoughness,    px, vec4(1.0, 0.0, 0.0, 0.0));
-        imageStore(gNrdViewZ,       px, vec4(1e6, 0.0, 0.0, 0.0));
-        imageStore(gNrdNormalRough, px, rsNrdPackNormalRough(vec3(0.0, 1.0, 0.0), 1.0));
+        if (!isHybrid) {
+            imageStore(gRrAlbedo,       px, vec4(0.0));
+            imageStore(gRrSpecAlbedo,   px, vec4(0.0));
+            imageStore(gRrNormals,      px, vec4(0.0, 1.0, 0.0, 0.0));
+            imageStore(gRrRoughness,    px, vec4(1.0, 0.0, 0.0, 0.0));
+            imageStore(gNrdViewZ,       px, vec4(1e6, 0.0, 0.0, 0.0));
+            imageStore(gNrdNormalRough, px, rsNrdPackNormalRough(vec3(0.0, 1.0, 0.0), 1.0));
+        }
         return;
     }
 
@@ -136,12 +139,14 @@ void main() {
         imageStore(gDepth,          px, vec4(nonLinearDepth(viewZ), 0.0, 0.0, 0.0));
         imageStore(gMotionVec,      px, vec4(mv, 0.0, 0.0));
         imageStore(gReactiveMask,   px, vec4(0.0));
-        imageStore(gRrAlbedo,       px, vec4(alb * (1.0 - met), 1.0));
-        imageStore(gRrSpecAlbedo,   px, vec4(mix(vec3(0.04), alb, met), 1.0));
-        imageStore(gRrNormals,      px, vec4(gn, 0.0));
-        imageStore(gRrRoughness,    px, vec4(rgh, 0.0, 0.0, 0.0));
-        imageStore(gNrdViewZ,       px, vec4(viewZ, 0.0, 0.0, 0.0));
-        imageStore(gNrdNormalRough, px, rsNrdPackNormalRough(gn, rgh));
+        if (!isHybrid) {
+            imageStore(gRrAlbedo,       px, vec4(alb * (1.0 - met), 1.0));
+            imageStore(gRrSpecAlbedo,   px, vec4(mix(vec3(0.04), alb, met), 1.0));
+            imageStore(gRrNormals,      px, vec4(gn, 0.0));
+            imageStore(gRrRoughness,    px, vec4(rgh, 0.0, 0.0, 0.0));
+            imageStore(gNrdViewZ,       px, vec4(viewZ, 0.0, 0.0, 0.0));
+            imageStore(gNrdNormalRough, px, rsNrdPackNormalRough(gn, rgh));
+        }
         return;
     }
 
@@ -181,12 +186,14 @@ void main() {
             imageStore(gDepth,          px, vec4(nonLinearDepth(gViewZ), 0.0, 0.0, 0.0));
             imageStore(gMotionVec,      px, vec4(computeUnjitteredMotionVec(gp, hit.objId), 0.0, 0.0));
             imageStore(gReactiveMask,   px, vec4(reactive, 0.0, 0.0, 0.0));
-            imageStore(gRrAlbedo,       px, vec4(0.0));
-            imageStore(gRrSpecAlbedo,   px, vec4(0.043, 0.043, 0.043, 1.0));
-            imageStore(gRrNormals,      px, vec4(gn, 0.0));
-            imageStore(gRrRoughness,    px, vec4(0.02, 0.0, 0.0, 0.0));
-            imageStore(gNrdViewZ,       px, vec4(gViewZ, 0.0, 0.0, 0.0));
-            imageStore(gNrdNormalRough, px, rsNrdPackNormalRough(gn, 0.02));
+            if (!isHybrid) {
+                imageStore(gRrAlbedo,       px, vec4(0.0));
+                imageStore(gRrSpecAlbedo,   px, vec4(0.043, 0.043, 0.043, 1.0));
+                imageStore(gRrNormals,      px, vec4(gn, 0.0));
+                imageStore(gRrRoughness,    px, vec4(0.02, 0.0, 0.0, 0.0));
+                imageStore(gNrdViewZ,       px, vec4(gViewZ, 0.0, 0.0, 0.0));
+                imageStore(gNrdNormalRough, px, rsNrdPackNormalRough(gn, 0.02));
+            }
             return;
         }
         p = behindRo + behindRd * behind.t;
@@ -231,12 +238,14 @@ void main() {
     imageStore(gMotionVec,      px, vec4(mv, 0.0, 0.0));
     imageStore(gReactiveMask,   px, vec4(reactive, 0.0, 0.0, 0.0));
 
-    vec3 diffAlb = albedo * (1.0 - metallic);
-    vec3 specF0  = mix(vec3(0.04), albedo, metallic);
-    imageStore(gRrAlbedo,       px, vec4(diffAlb, 1.0));
-    imageStore(gRrSpecAlbedo,   px, vec4(specF0, 1.0));
-    imageStore(gRrNormals,      px, vec4(n, 0.0));
-    imageStore(gRrRoughness,    px, vec4(rough, 0.0, 0.0, 0.0));
-    imageStore(gNrdViewZ,       px, vec4(viewZ, 0.0, 0.0, 0.0));
-    imageStore(gNrdNormalRough, px, rsNrdPackNormalRough(n, rough));
+    if (!isHybrid) {
+        vec3 diffAlb = albedo * (1.0 - metallic);
+        vec3 specF0  = mix(vec3(0.04), albedo, metallic);
+        imageStore(gRrAlbedo,       px, vec4(diffAlb, 1.0));
+        imageStore(gRrSpecAlbedo,   px, vec4(specF0, 1.0));
+        imageStore(gRrNormals,      px, vec4(n, 0.0));
+        imageStore(gRrRoughness,    px, vec4(rough, 0.0, 0.0, 0.0));
+        imageStore(gNrdViewZ,       px, vec4(viewZ, 0.0, 0.0, 0.0));
+        imageStore(gNrdNormalRough, px, rsNrdPackNormalRough(n, rough));
+    }
 }

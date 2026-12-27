@@ -58,6 +58,8 @@ static int  g_setDebugMode = -1;
 static int  g_setDlssMode = -1;
 static bool g_cycleReflex = false;
 static bool g_cycleReconstruct = false;
+static bool g_toggleHybridMode = false;
+static bool g_triggerGiBake = false;
 static bool g_cycleSpp = false;
 static float g_wheelDelta = 0.0f;
 
@@ -143,6 +145,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == VK_F4) g_setDlssMode = 3;
             if (wp == VK_F6) g_cycleReflex = true;
             if (wp == VK_F7) g_cycleReconstruct = true;
+            if (wp == VK_F9) g_toggleHybridMode = true;
+            if (wp == 'B')   g_triggerGiBake = true;
             if (wp == VK_F8) g_cycleSpp = true;
             if (wp >= '1' && wp <= '8') g_setDebugMode = int(wp - '1');
 #endif
@@ -189,7 +193,35 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
         }
         ImGui::Separator();
 
-        if (ImGui::CollapsingHeader("Path Tracing & Denoiser", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (ImGui::CollapsingHeader("Baked PT + Hybrid (Low-Spec)", ImGuiTreeNodeFlags_DefaultOpen)) {
+            const char* pipeItems[] = {"Baked PT + Hybrid (Fast)", "Pure Path Tracing (Ref)"};
+            int pm = int(renderer.renderPipelineMode);
+            if (ImGui::Combo("Pipeline [F9]", &pm, pipeItems, 2)) {
+                renderer.setRenderPipelineMode(RenderPipelineMode(pm));
+            }
+            if (renderer.renderPipelineMode == RenderPipelineMode::Hybrid) {
+                ImGui::Checkbox("Hardware Raster G-Buffer", &renderer.hybridRasterGBuffer);
+                ImGui::Checkbox("Screen-Space AO (SSAO)", &renderer.hybridSsao);
+                ImGui::Checkbox("Screen-Space Reflections (SSR)", &renderer.hybridSsr);
+                ImGui::Checkbox("Soft Sun Penumbra", &renderer.hybridSoftSun);
+                ImGui::Checkbox("CAS Sharpening (Upscale)", &renderer.hybridCasSharpen);
+
+                float prog = float(renderer.giBakePassesDone) / float(std::max(1, renderer.giBakeTargetPasses));
+                char ov[64];
+                std::snprintf(ov, sizeof(ov), "GI Probes: %d/%d (%u)",
+                              renderer.giBakePassesDone, renderer.giBakeTargetPasses, GI_PROBE_COUNT);
+                ImGui::ProgressBar(std::clamp(prog, 0.0f, 1.0f), ImVec2(-1, 0), ov);
+                if (ImGui::Button("Re-bake PT GI [B]", ImVec2(165, 0))) {
+                    renderer.requestGiBake(16, false);
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Save .rsgi Cache", ImVec2(-1, 0))) {
+                    renderer.saveGiCache(renderer.giCachePath);
+                }
+            }
+        }
+
+        if (ImGui::CollapsingHeader("Path Tracing & Denoiser")) {
             const char* recItems[] = {"Raw PT", "SVGF", "NRD REBLUR", "NRD RELAX", "DLSS RR"};
             int rec = int(renderer.reconstructMode);
             if (ImGui::Combo("Reconstruct", &rec, recItems, 5)) {
@@ -229,7 +261,8 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
                 if (ImGui::Combo("Upscaler / AA", &up, upItems, 5)) {
                     renderer.setUpscalerMode(UpscalerMode(up));
                 }
-                if (renderer.upscalerMode == UpscalerMode::DlssSR ||
+                if (renderer.upscalerMode == UpscalerMode::Taa ||
+                    renderer.upscalerMode == UpscalerMode::DlssSR ||
                     renderer.upscalerMode == UpscalerMode::Fsr ||
                     renderer.upscalerMode == UpscalerMode::XeSS) {
                     const char* prItems[] = {"Native AA", "Quality", "Balanced", "Performance"};
@@ -439,6 +472,10 @@ struct CliOptions {
     int frames = 2;
     std::string outBmp;
     std::string scenePath;
+    std::string modeOverride;
+    int bakePassesOverride = 0;
+    bool saveGiCache = false;
+    int rasterGBufferOverride = -1;
     std::string reconstructOverride;
     std::string aaOverride;
     std::string aaPresetOverride;
@@ -480,6 +517,14 @@ static CliOptions parseCli(int argc, char** argv) {
             if (const char* v = needNext("--out")) o.outBmp = v;
         } else if (a == "--scene") {
             if (const char* v = needNext("--scene")) o.scenePath = v;
+        } else if (a == "--mode") {
+            if (const char* v = needNext("--mode")) o.modeOverride = v;
+        } else if (a == "--bake-passes") {
+            if (const char* v = needNext("--bake-passes")) o.bakePassesOverride = std::clamp(std::atoi(v), 1, 64);
+        } else if (a == "--save-gi") {
+            o.saveGiCache = true;
+        } else if (a == "--raster-gbuffer") {
+            if (const char* v = needNext("--raster-gbuffer")) o.rasterGBufferOverride = std::atoi(v) != 0 ? 1 : 0;
         } else if (a == "--reconstruct") {
             if (const char* v = needNext("--reconstruct")) o.reconstructOverride = v;
         } else if (a == "--aa") {
@@ -536,6 +581,9 @@ int main(int argc, char** argv) {
                   << "  --sw                  Force software Linear BVH (recommended for Lavapipe)\n"
                   << "  --validation          Enable VK_LAYER_KHRONOS_validation if installed\n"
                   << "  --paused              Start in paused deterministic mode (advance via HTTP step)\n"
+                  << "  --mode <mode>         hybrid (default, Baked PT GI + Hybrid) | pathtrace\n"
+                  << "  --bake-passes <N>     GPU PT GI bake passes (default: 16 x 64 rays/probe)\n"
+                  << "  --save-gi             Save baked .rsgi probe cache alongside scene\n"
                   << "  --reconstruct <mode>  raw | svgf | nrd_reblur | nrd_relax | dlss_rr\n"
                   << "  --aa <mode>           none | taa | dlss_rr | dlss_sr | fsr | xess\n"
                   << "  --aa-preset <preset>  native_aa | quality | balanced | performance | ultra_perf\n"
@@ -604,6 +652,23 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    renderer.setGiCachePathFromScene(scenePath);
+    if (!cli.modeOverride.empty()) {
+        RenderPipelineMode rpm{};
+        if (parseRenderPipelineMode(cli.modeOverride, rpm)) {
+            renderer.setRenderPipelineMode(rpm);
+        } else {
+            std::cerr << "[RaySeed] Unknown --mode: " << cli.modeOverride << "\n";
+        }
+    }
+    if (cli.rasterGBufferOverride >= 0) {
+        renderer.hybridRasterGBuffer = (cli.rasterGBufferOverride != 0);
+    }
+    if (cli.bakePassesOverride > 0) {
+        renderer.requestGiBake(cli.bakePassesOverride, cli.saveGiCache);
+    } else if (cli.saveGiCache) {
+        renderer.giSaveAfterBake = true;
+    }
     if (!cli.reconstructOverride.empty()) {
         ReconstructMode rm{};
         if (parseReconstructMode(cli.reconstructOverride, rm)) {
@@ -700,6 +765,9 @@ int main(int argc, char** argv) {
                 ok = false;
                 break;
             }
+        }
+        if (ok && renderer.giSaveAfterBake && renderer.giBakedValid) {
+            renderer.saveGiCache(renderer.giCachePath);
         }
         if (ok && !cli.outBmp.empty()) {
             std::vector<uint8_t> bmp = renderer.encodeBmpFromReadback();
@@ -843,6 +911,28 @@ int main(int argc, char** argv) {
         int reqRc = server.requestedReconstructMode.exchange(-1);
         if (reqRc >= 0) {
             renderer.setReconstructMode(ReconstructMode(reqRc));
+        }
+        int reqMode = server.requestedRenderPipelineMode.exchange(-1);
+        if (reqMode >= 0) {
+            renderer.setRenderPipelineMode(RenderPipelineMode(reqMode));
+        }
+        int reqBake = server.requestedGiBakePasses.exchange(0);
+        if (reqBake > 0) {
+            bool doSave = server.requestedGiSave.exchange(false);
+            renderer.requestGiBake(reqBake, doSave);
+        }
+        server.renderPipelineMode = int(renderer.renderPipelineMode);
+        server.giBakePassesDone = renderer.giBakePassesDone;
+        server.giBakeTargetPasses = renderer.giBakeTargetPasses;
+        int reqRaster = server.requestedRasterGBuffer.exchange(-1);
+        if (reqRaster >= 0) {
+            renderer.hybridRasterGBuffer = (reqRaster != 0);
+        }
+        server.giBakedValid = renderer.giBakedValid;
+        server.rasterGBuffer = renderer.hybridRasterGBuffer;
+        if (renderer.giSaveAfterBake && !renderer.giAutoBakePending && renderer.giBakedValid) {
+            renderer.giSaveAfterBake = false;
+            renderer.saveGiCache(renderer.giCachePath);
             syncReconstructToServer();
         }
         int reqUp = server.requestedUpscalerMode.exchange(-1);
@@ -877,6 +967,17 @@ int main(int argc, char** argv) {
 
         if (g_setDlssMode >= 0) { renderer.setDlssMode(DlssMode(g_setDlssMode)); g_setDlssMode = -1; }
         if (g_cycleReflex) { g_cycleReflex = false; renderer.setReflexMode(ReflexMode((int(renderer.sl.reflexMode) + 1) % 3)); }
+        if (g_toggleHybridMode) {
+            g_toggleHybridMode = false;
+            renderer.setRenderPipelineMode(
+                renderer.renderPipelineMode == RenderPipelineMode::Hybrid
+                    ? RenderPipelineMode::PathTrace
+                    : RenderPipelineMode::Hybrid);
+        }
+        if (g_triggerGiBake) {
+            g_triggerGiBake = false;
+            renderer.requestGiBake(16, false);
+        }
         if (g_cycleReconstruct) {
             g_cycleReconstruct = false;
             renderer.setReconstructMode(ReconstructMode((int(renderer.reconstructMode) + 1) % 5));

@@ -126,6 +126,12 @@ struct VkApi {
     PFN_vkDestroyFramebuffer vkDestroyFramebuffer = nullptr;
     PFN_vkCmdBeginRenderPass vkCmdBeginRenderPass = nullptr;
     PFN_vkCmdEndRenderPass vkCmdEndRenderPass = nullptr;
+    PFN_vkCreateGraphicsPipelines vkCreateGraphicsPipelines = nullptr;
+    PFN_vkCmdBindVertexBuffers vkCmdBindVertexBuffers = nullptr;
+    PFN_vkCmdBindIndexBuffer vkCmdBindIndexBuffer = nullptr;
+    PFN_vkCmdDrawIndexed vkCmdDrawIndexed = nullptr;
+    PFN_vkCmdSetViewport vkCmdSetViewport = nullptr;
+    PFN_vkCmdSetScissor vkCmdSetScissor = nullptr;
     // Hardware Ray Tracing (Vulkan 1.2 + VK_KHR_acceleration_structure)
     PFN_vkGetBufferDeviceAddress vkGetBufferDeviceAddress = nullptr;
     PFN_vkGetAccelerationStructureBuildSizesKHR vkGetAccelerationStructureBuildSizesKHR = nullptr;
@@ -348,6 +354,12 @@ struct VkApi {
         LOAD_D(vkDestroyFramebuffer);
         LOAD_D(vkCmdBeginRenderPass);
         LOAD_D(vkCmdEndRenderPass);
+        LOAD_D(vkCreateGraphicsPipelines);
+        LOAD_D(vkCmdBindVertexBuffers);
+        LOAD_D(vkCmdBindIndexBuffer);
+        LOAD_D(vkCmdDrawIndexed);
+        LOAD_D(vkCmdSetViewport);
+        LOAD_D(vkCmdSetScissor);
         LOAD_D(vkGetBufferDeviceAddress);
         LOAD_D(vkGetAccelerationStructureBuildSizesKHR);
         LOAD_D(vkCreateAccelerationStructureKHR);

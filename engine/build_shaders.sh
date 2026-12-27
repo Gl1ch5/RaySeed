@@ -57,12 +57,16 @@ mkdir -p "$SCRIPT_DIR/shaders/rt"
 SHADERS=(
     gbuffer.comp
     pathtrace.comp
+    gi_bake.comp
+    hybrid_shade.comp
     pt_denoise.comp
     nrd_composite.comp
     taa.comp
     auto_exposure.comp
     postprocess.comp
     latewarp.comp
+    gbuffer_raster.vert
+    gbuffer_raster.frag
 )
 
 echo "[RaySeed] Compiling SW-BVH + HW-RT Vulkan 1.2 SPIR-V shaders ($GLSL)..."

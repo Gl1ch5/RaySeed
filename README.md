@@ -1,54 +1,73 @@
-# RaySeed — Experimental (Nightly)
+# RaySeed — Low-Spec Hybrid (`low-spec-hybrid`)
 
-> **IMPORTANT / ВАЖНО:** You are on the **`experimental`** branch (latest renderer upgrades, Three.js-style addon system, glTF 2.0, procedural Nishita sky, and standalone game export). The stable baseline remains untouched on `main`.
+> **IMPORTANT / ВАЖНО:** You are on the **`low-spec-hybrid`** branch — a dedicated low-spec edition of RaySeed combining **Baked Multi-Bounce Path Tracing GI** with **Hardware Rasterized G-Buffer + Real-Time Hybrid Shading** for ultra-weak PCs (Intel HD/UHD Graphics, AMD Vega iGPU, GT 710/1030, GTX 750 Ti). The pure path tracing branches remain on `experimental` and `main`.
 >
-> - **Pre-release (Windows x64):** [Releases → `nightly-experimental`](https://github.com/Gl1ch5/RaySeed/releases/tag/nightly-experimental)
-> - **Clone:** `git clone -b experimental https://github.com/Gl1ch5/RaySeed.git`
-> - **ZIP:** [experimental.zip](https://github.com/Gl1ch5/RaySeed/archive/refs/heads/experimental.zip)
+> - **Clone:** `git clone -b low-spec-hybrid https://github.com/Gl1ch5/RaySeed.git`
+> - **ZIP:** [low-spec-hybrid.zip](https://github.com/Gl1ch5/RaySeed/archive/refs/heads/low-spec-hybrid.zip)
 > - **Changelog:** [CHANGELOG.md](CHANGELOG.md)
 
-**Minimal, agent-native Vulkan 1.2+ pure path tracing starter engine.**  
-*Минималистичный стартовый движок с чистым Path Tracing на Vulkan 1.2+ для ИИ-агентов: система аддонов без правок ядра, glTF 2.0, процедурное небо Nishita и экспорт готовой игры в одну команду.*
+**Path-traced lighting quality at high FPS on very weak PCs.**  
+*Запекание многоотскокового Path Tracing GI + аппаратная растеризация G-буфера + гибридный рендер (SSAO, SSR, мягкие тени, встроенный апскейлинг с CAS-шарпенингом) на Vulkan 1.2+ без внешних SDK и DLL.*
 
-## Quick Start Prompt (Experimental) / Промпт для ИИ-агента (Experimental)
+## Quick Start Prompt (`low-spec-hybrid`) / Промпт для ИИ-агента (`low-spec-hybrid`)
 
 **Русский:**
 ```text
-Склонируй ветку experimental репозитория https://github.com/Gl1ch5/RaySeed.git (git clone -b experimental https://github.com/Gl1ch5/RaySeed.git; если git не установлен — скачай и распакуй https://github.com/Gl1ch5/RaySeed/archive/refs/heads/experimental.zip). Перейди в папку, внимательно прочитай AGENTS.md и запусти Build.bat (он сам докачает портативный Zig C++ и glslang, если их нет, и соберёт шейдеры и engine/bin/RaySeed.exe). Пока не добавляй никаких игровых механик — когда сборка успешно завершится, подтверди готовность и спроси меня, какую игру я хочу создать.
+Склонируй ветку low-spec-hybrid репозитория https://github.com/Gl1ch5/RaySeed.git (git clone -b low-spec-hybrid https://github.com/Gl1ch5/RaySeed.git; если git не установлен — скачай и распакуй https://github.com/Gl1ch5/RaySeed/archive/refs/heads/low-spec-hybrid.zip). Перейди в папку, внимательно прочитай AGENTS.md и запусти Build.bat (он сам докачает портативный Zig C++ и glslang, если их нет, и соберёт шейдеры и engine/bin/RaySeed.exe). Пока не добавляй никаких игровых механик — когда сборка успешно завершится, подтверди готовность и спроси меня, какую игру я хочу создать.
 ```
 
 **English:**
 ```text
-Clone the experimental branch of https://github.com/Gl1ch5/RaySeed.git (git clone -b experimental https://github.com/Gl1ch5/RaySeed.git; if git is not installed, download and extract https://github.com/Gl1ch5/RaySeed/archive/refs/heads/experimental.zip). Enter the folder, read AGENTS.md carefully, and run Build.bat (it automatically downloads portable Zig C++ and glslang if missing and compiles the shaders and engine/bin/RaySeed.exe). Do not add any extra game features yet — once the build succeeds, confirm everything is ready and ask me what game I want to build.
+Clone the low-spec-hybrid branch of https://github.com/Gl1ch5/RaySeed.git (git clone -b low-spec-hybrid https://github.com/Gl1ch5/RaySeed.git; if git is not installed, download and extract https://github.com/Gl1ch5/RaySeed/archive/refs/heads/low-spec-hybrid.zip). Enter the folder, read AGENTS.md carefully, and run Build.bat (it automatically downloads portable Zig C++ and glslang if missing and compiles the shaders and engine/bin/RaySeed.exe). Do not add any extra game features yet — once the build succeeds, confirm everything is ready and ask me what game I want to build.
 ```
 
 ![RaySeed UE5-Style Prototype Arena](docs/screenshots/ue5_prototype_arena.png)
 ![RaySeed Noclip Starter Platform](docs/screenshots/starter_platform.png)
 
-## What's New in `experimental` / Что нового в ветке `experimental`
+## What's New in `low-spec-hybrid` / Что нового в ветке `low-spec-hybrid`
 
 ### English Summary
-- **Three.js-style Addon System (`engine/include/rayseed_api.h`, `addons/`):** Stable versioned C ABI (`RaySeedAPI`, `api_version = 1`, opaque `uint32_t` object IDs, `on_update`, `on_imgui`, `on_http_command`, `register_pass` with automatic barriers). Auto-discovered and cached by `Build.bat`; includes `addons/vignette_example/` and `recipes/` (`miniaudio_3d`, `jolt_physics`, `fluid_smoke`).
-- **glTF 2.0 / `.glb` Meshes & Object Motion Vectors:** `cgltf.h` triangle mesh loader with BLAS/TLAS + SW-BVH support and per-object `prevModel` -> `objPrevFromCurr` motion vectors for sharp DLSS-RR on moving objects.
-- **Procedural Physical Sky (Nishita) & 3D LUT Selector:** Switch between HDRI and real-time Rayleigh+Mie sky (`sunElevation`, `sunAzimuth`, `turbidity`) and pick `.cube` 3D LUTs in Studio Controls or `setEnv`. Includes `engine/assets/pbr/build_pbr_pack.py` (honest 5 Poly Haven PBR layers).
-- **Performance & Audit Fixes:** Split `geometryDirty` vs `resetHistory` (no TLAS/BVH rebuild on camera movement), skip `pipeAutoExp` when disabled, single-clear hidden CPU HUD, plus all 11 P0/P1 audit fixes (pre-BVH limits, SAH depth `<= 32`, independent BRDF `uLobe`, Vulkan NDC `[0,1]`, planar depth, per-image `semRenderDone`, honest `wallDt`/`simDt`, `requestId` screenshots, opt-in telemetry).
-- **Agent-Native HTTP API (`127.0.0.1:7777`):** Extended `setEnv`, deterministic `step`, `injectInput`, named AOV screenshots (`?pass=final|normals|albedo|roughness|depth|motion`), and full `/api/state`.
-- **Standalone Game Export (`Export.bat` + `RAYSEED_SHIPPING`):** One-command shipping build into `dist/<name>/` (and optional `--zip`) with embedded `.ico`/`.png` icon, custom window title from `game.json`, and all dev tools stripped.
+- **GPU Multi-Bounce Path-Traced GI Probe Baker (`engine/shaders/gi_bake.comp`, `gi_probe.glsl`):**
+  - Auto-fitted `16 × 8 × 16` (**2,048 probes**, **128 KB** total in `binding 19`) 3D L1 Spherical Harmonics + Chebyshev Visibility probe volume.
+  - Progressively traces 64 multi-bounce PT rays per probe per pass (up to 16 passes = 1,024 PT rays/probe) with Fibonacci sphere sampling, backface inside-wall rejection, and Chebyshev distance moments to prevent light leaking.
+  - **Instant `.rsgi` Disk Cache:** Save and auto-load baked probe volumes alongside any scene (`scene.rsgi`, 128 KB) with scene-hash validation — zero startup bake wait for players.
+- **Hardware Rasterized G-Buffer (`gbuffer_raster.vert`, `gbuffer_raster.frag`):**
+  - Full 6-MRT Vulkan graphics pipeline (`gAlbedoMetal`, `gNormalRough`, `gWorldPosDepth`, `gEmissiveCoat`, `gDepth`, `gMotionVec`) + `D32_SFLOAT` hardware depth buffer with early-Z.
+  - Automatically tessellates `box`, `sphere`, `cylinder`, `glTF/GLB mesh`, and `infiniteGround` primitives — **zero primary SW-BVH rays per pixel** while staying pixel-for-pixel aligned with TAA jitter and motion vectors.
+- **Ultra-Fast Hybrid Real-Time Shading (`engine/shaders/hybrid_shade.comp`):**
+  - **0 GI rays per frame:** O(1) trilinear L1 SH probe lookup with normal/view bias and Chebyshev visibility weighting.
+  - Direct Sun (with TAA-jittered soft penumbra shadows) + top-4 distance-culled local lights with GGX PBR specular.
+  - Fast **6-tap Screen-Space Contact AO (SSAO)** for crisp corner and contact shadows.
+  - Fast **16-step Screen-Space Reflections (SSR)** for smooth, metallic, and clearcoat surfaces with seamless fallback to baked directional SH probes and sky HDRI.
+- **Built-In Low-Spec Resolution Scaling + CAS Sharpening (`postprocess.comp`):**
+  - Works with zero external DLLs/SDKs (`Native AA 100%`, `Quality 67%`, `Balanced 59%`, `Performance 50%`) using bilinear reconstruction and lightweight 5-tap AMD-CAS-style Contrast-Adaptive Sharpening.
+  - Skips writing 6 unused DLSS-RR/NRD guide buffers in `gbuffer.comp` when running compute fallback in Hybrid mode.
+- **Live Toggle & Studio Controls (ImGui):**
+  - Switch live between **`Baked PT + Hybrid`** and **`Pure Path Tracing`** (`F9` or Studio Controls), re-bake GI (`B`), save `.rsgi` cache, and toggle Hardware Raster G-Buffer / SSAO / SSR / Soft Sun / CAS in real time.
 
 ### Кратко на русском
-- **Система аддонов в стиле Three.js (`engine/include/rayseed_api.h`, `addons/`):** стабильный версионированный C-контракт (`api_version = 1`, непрозрачные `uint32_t` ID, хуки `on_update`, `on_imgui`, `on_http_command`, `register_pass` с автоматическими барьерами). Автопоиск и кэширование в `Build.bat`, эталонный аддон `addons/vignette_example/` и рецепты в `recipes/`.
-- **Загрузка `.glb` / `glTF 2.0` и Object Motion Vectors:** меши с BLAS/TLAS и SW-BVH, плюс матрицы `prevFromCurr` для чётких векторов движения под DLSS-RR.
-- **Процедурное небо Nishita и выбор 3D LUT:** переключение `HDRI` / `Procedural (Nishita)` (`sunElevation`, `sunAzimuth`, `turbidity`) и выбор `.cube` LUT в `Studio Controls` и `setEnv`. Скрипт `engine/assets/pbr/build_pbr_pack.py` собирает 5 слоёв Poly Haven PBR.
-- **Оптимизации и 11 фиксов аудита:** разделение `geometryDirty`/`resetHistory` (движение камеры не пересобирает TLAS/BVH), пропуск `pipeAutoExp` при выключенной автоэкспозиции, однократная очистка скрытого HUD, plus все 11 фиксов P0/P1.
-- **Agent-Native API (`127.0.0.1:7777`):** расширенный `setEnv`, детерминированный `step`, `injectInput`, именованные AOV-скриншоты и полный `/api/state`.
-- **Экспорт готовой игры (`Export.bat` + `RAYSEED_SHIPPING`):** сборка автономной папки `dist/<name>/` (и `--zip`) со своей иконкой (`.ico`/`.png`), заголовком из `game.json` и вырезанным dev-функционалом.
+- **GPU-запекание многоотскокового Path Tracing GI (`engine/shaders/gi_bake.comp`, `gi_probe.glsl`):**
+  - 3D-сетка `16 × 8 × 16` (**2048 зондов**, всего **128 КБ** в `binding 19`), автоматически подгоняемая под сцену (`fitGiGridToScene`).
+  - Прогрессивная трассировка путей (64 луча/зонд за проход × до 16 проходов = 1024 PT-луча/зонд) с проекцией в **L1 Spherical Harmonics**, отсечением зондов внутри стен и тестом **Chebyshev** против протечек света.
+  - **Мгновенный кэш `.rsgi` на диске:** сохранение и автозагрузка запечённого света рядом со сценой (`scene.rsgi`, 128 КБ) с проверкой хэша сцены.
+- **Аппаратная растеризация G-буфера (`gbuffer_raster.vert`, `gbuffer_raster.frag`):**
+  - 6-MRT графический пайплайн Vulkan + аппаратный Z-буфер `D32_SFLOAT` (early-Z) с автоматической тесселяцией всех примитивов (`box`, `sphere`, `cylinder`, `glTF/GLB mesh`, `infiniteGround`).
+  - **0 первичных BVH-лучей на пиксель** при полном попиксельном совпадении с TAA-джиттером и векторами движения.
+- **Быстрый гибридный рендер (`engine/shaders/hybrid_shade.comp`):**
+  - **0 лучей на GI в кадре** — трилинейная выборка запечённого PT GI из SH-зондов.
+  - Прямой свет (солнце с мягкой полутенью через TAA + до 4 ближайших локальных источников с GGX PBR).
+  - Быстрый **6-tap Screen-Space Contact AO (SSAO)** и **16-step Screen-Space Reflections (SSR)** с плавным фолбеком в направленные SH-зонды и HDRI-небо.
+- **Встроенный апскейлинг + CAS-шарпенинг без внешних DLL:**
+  - Пресеты разрешения (`Native AA 100%`, `Quality 67%`, `Balanced 59%`, `Performance 50%`) работают прямо со встроенным `TAA (Built-in)` и 5-tap CAS-шарпенингом в `postprocess.comp`.
+- **Управление в Studio Controls (ImGui) и горячие клавиши:**
+  - Мгновенное переключение **`Baked PT + Hybrid`** ↔ **`Pure Path Tracing`** (`F9`), перезапекание GI (`B`), сохранение `.rsgi` и отдельные тумблеры Raster G-Buffer / SSAO / SSR / Soft Sun / CAS.
 
 ## Quick Start / Быстрый старт
 ```bat
-:: Run starter template / Запустить стартовый шаблон
+:: Run starter template (Baked PT + Hybrid by default) / Запустить стартовый шаблон
 Run.bat
 
-:: Run UE5-style prototype arena / Запустить тестовую арену
+:: Run UE5-style prototype arena (uses cached scene.rsgi) / Запустить тестовую арену
 Run.bat project/prototype_showcase/scene.json
 
 :: Rebuild shaders, addons and engine / Пересобрать шейдеры, аддоны и движок
@@ -58,42 +77,40 @@ Build.bat
 Export.bat project/prototype_showcase --zip
 ```
 
-## Quick Scripts (`scripts/windows/` & `scripts/linux/`) / Кросс-платформенные скрипты
-All launchers, shader rebuilders, headless runners, and optional SDK helpers are organized in `scripts/windows/` (`.bat`, CRLF) and `scripts/linux/` (`.sh`, LF, executable). See [`scripts/README.md`](scripts/README.md) for the full bilingual table.
-- **Build & Shaders:** `scripts/windows/Build_with_NRD.bat`, `Rebuild_Shaders.bat` | `scripts/linux/build.sh`, `build_with_nrd.sh`, `build_sanitize.sh`, `rebuild_shaders.sh`, `test_headless.sh`
-- **Denoisers & AA Modes:** `Run_NRD_REBLUR`, `Run_NRD_RELAX`, `Run_NRD_TAA`, `Run_NRD_DLAA` (Win), `Run_SVGF`, `Run_RAW`, `Run_SW_BVH`
-- **Optional SDK Installers (git-ignored):** `Download_NRD`, `Download_FSR`, `Download_XeSS`, `Download_MFG_Unlocker` / `Remove_MFG_Unlocker`, `Setup_Reflex2`
-- **Export & Headless:** `scripts/windows/Export_Noclip_Starter.bat`, `Export_Prototype_Showcase.bat`, `Headless_Screenshot.bat` | `scripts/linux/headless_screenshot.sh`, `run_api_server.sh`
+## Low-Spec CLI & HTTP API Options / Флаги CLI и HTTP API
+```bash
+# Default: Baked PT + Hybrid with Hardware Raster G-Buffer
+./engine/bin/RaySeed --scene project/prototype_showcase/scene.json
+
+# Ultra-weak PC preset (50% internal resolution + CAS sharpening + Raster G-Buffer)
+./engine/bin/RaySeed --mode hybrid --raster-gbuffer 1 --aa-preset performance --scene project/prototype_showcase/scene.json
+
+# Bake 16 passes (1024 PT rays/probe) and save scene.rsgi cache
+./engine/bin/RaySeed --headless --sw --mode hybrid --bake-passes 16 --save-gi --frames 16 --scene project/prototype_showcase/scene.json
+
+# Switch to Pure Path Tracing reference mode
+./engine/bin/RaySeed --mode pathtrace --scene project/prototype_showcase/scene.json
+```
+
+**HTTP API (`http://127.0.0.1:7777`):**
+- `POST /api/command` → `{"action":"setRenderMode","mode":"hybrid"}` (`"hybrid"` | `"pathtrace"`)
+- `POST /api/command` → `{"action":"bakeGI","passes":16,"save":true}`
+- `POST /api/command` → `{"action":"setHybridOptions","rasterGBuffer":true}`
+- `GET /api/state` → includes `renderMode`, `rasterGBuffer`, `giBaked`, `giBakePassesDone`, `giBakeTargetPasses`, `giProbeCount`.
 
 ## Controls / Управление (Dev Build)
 - **LMB / RMB / Esc:** lock / release mouse (захват / отпускание мыши)
 - **WASD + Space/E + Ctrl/Q/C + Shift:** noclip flight | **Wheel:** speed
 - **F11 / TAB:** Studio Controls (ImGui) | **H:** HUD | **Alt+Enter:** fullscreen | **F5:** hot-reload shaders
-- **F1–F4:** DLSS mode | **F6:** Reflex | **F7:** Reconstruct | **F8:** SPP | **1–8:** AOVs
+- **F9:** Toggle `Baked PT + Hybrid` ↔ `Pure Path Tracing` | **B:** Re-bake PT GI probes
+- **F1–F4:** Upscaler preset | **F6:** Reflex | **F7:** Reconstruct | **F8:** SPP | **1–8:** AOVs
 
-## Denoisers & Upscalers / Денойзеры и апскейлеры
+## Headless Linux Build & Benchmark / Сборка и замер на Linux
+```bash
+./engine/build_shaders.sh
+./build.sh
+./engine/bin/RaySeed --headless --sw --mode hybrid --raster-gbuffer 1 --aa-preset performance \
+  --width 640 --height 360 --frames 4 --scene project/prototype_showcase/scene.json --out /tmp/frame.bmp
+```
 
-Auto-selection at startup: **`DLSS_RR`** (Windows RTX) → **`NRD_REBLUR`** (if compiled with `-DRAYSEED_ENABLE_NRD`) → **`SVGF`**.  
-Switch live with **`F7`**, **Studio Controls** (ImGui), or HTTP API `{"action": "setReconstructMode", "mode": "nrd_reblur"}`.
-
-| Mode / Режим | API ID | Platforms / Платформы | GPU / SDK | Notes / Примечания |
-|---|---|---|---|---|
-| **RAW** | `raw` | Windows, Linux | Any Vulkan 1.2+ | Unfiltered stochastic path tracing / Сырой path tracing без фильтрации |
-| **SVGF** | `svgf` | Windows, Linux | Any Vulkan 1.2+ | Built-in temporal + A-Trous fallback, zero external SDK / Встроенный денойзер по умолчанию |
-| **NRD REBLUR** | `nrd_reblur` | Windows, Linux | AMD / Intel / NVIDIA | Optional NVIDIA NRD (`-DRAYSEED_ENABLE_NRD`), anti-firefly + prepass blur |
-| **NRD RELAX** | `nrd_relax` | Windows, Linux | AMD / Intel / NVIDIA | Optional NVIDIA NRD (`-DRAYSEED_ENABLE_NRD`), sharper low-latency alternative |
-| **DLSS RR** | `dlss_rr` | Windows x64 | NVIDIA RTX | Streamline DLSS Ray Reconstruction (bundled DLLs on Windows) |
-
-- **4-Layer Modular Pipeline (Denoiser → Upscaler/AA → Frame Gen → Low Latency):**
-  - **Layer 1 — Reconstruct / Denoiser (`--reconstruct`):** `raw`, `svgf`, `nrd_reblur`, `nrd_relax`, `dlss_rr`.
-  - **Layer 2 — Upscaler / AA (`--aa`, `--aa-preset`):** `off`, built-in cross-vendor **`taa`** (Halton(2,3) jitter + closest-depth velocity dilation + YCoCg variance clipping + Reinhard HDR), **`dlss_sr`** (DLSS-SR / DLAA via Streamline), optional **`fsr`** (AMD FSR Vulkan), optional **`xess`** (Intel XeSS Vulkan). Automatically disabled (`Handled by DLSS-RR`) when `Reconstruct == dlss_rr`.
-  - **Layer 3 — Frame Generation (`--fg`, `--fg-mult 2|3|4|6`):** `off`, `dlss_g` (full Streamline `sl_dlss_g.h` with `slDLSSGGetState`, pre-ImGui `kBufferTypeHUDLessColor`, and TAA/Off-compatible tagging), `fsr_fg` (full AMD FidelityFX SDK Vulkan FFX API swapchain replacement + `PrepareV2`/dispatch via bundled MIT headers in `engine/external/ffx_api/`, dynamic DLL/SO loading), and `xess_fg` (real export probe; Intel XeSS-FG SDK currently supports DX12 only so Vulkan honestly reports `vulkan_unsupported_by_sdk`). Always `off` (`headless`) in `--headless`.
-  - **Layer 4 — Low Latency (`--latency`):** `off`, `reflex` (NVIDIA Reflex 1 / `VK_NV_low_latency2`), `antilag2` (AMD Anti-Lag 2 via `VK_AMD_anti_lag`), `latewarp` (NVIDIA Reflex 2 / Latewarp NGX probe + built-in cross-vendor `latewarp.comp` compute shader fallback; skipped on AOV passes).
-  - **Honest API (`GET /api/state` & `POST /api/command`):** Reports `requested*`, `effective*`, `*FallbackReason`, and `caps` for all 4 layers; supports `setUpscalerMode`, `setFrameGenMode`, `setLatencyMode`.
-- **Optional NVIDIA NRD 4.18.1 / Опциональный NVIDIA NRD 4.18.1:**
-  - **Windows (Prebuilt, no CMake/VS/dxc needed):** `RaySeed-nightly-experimental-win64.zip` in [`nightly-experimental`](https://github.com/Gl1ch5/RaySeed/releases/tag/nightly-experimental) already ships with `NRD.dll`, NRD-compiled shaders, and the compact SDK in `engine\external\nrd\`. To install NRD into a fresh git clone, double-click `scripts\windows\Download_NRD.bat` or run `Build.bat --nrd` (downloads `NRD-4.18.1-win64.zip` automatically; pass `-FromSource` to `engine\tools\setup_nrd.ps1` to build from source).
-  - **Linux:** `./engine/tools/setup_nrd.sh` → `./engine/build_shaders.sh` → `./build.sh --nrd`
-- **Linux Headless Build & Auto-Test / Сборка и автотест на Linux:**
-  ```bash
-  RAYSEED_NO_TELEMETRY=1 ./engine/tools/test_linux_headless.sh
-  ```
+*Includes all `experimental` features: Three.js-style C ABI Addon System (`addons/`), glTF 2.0 / `.glb` meshes, Procedural Nishita Sky, 3D LUTs, Poly Haven PBR pack, 4-layer optional SDK pipeline (NRD / DLSS / FSR / XeSS / Reflex / Latewarp), and `Export.bat` standalone shipping builds.*

@@ -195,6 +195,46 @@ struct alignas(16) GpuBvhNode {
 };
 static_assert(sizeof(GpuBvhNode) == 32, "GpuBvhNode must be 32 bytes");
 
+inline constexpr uint32_t GI_GRID_X = 16;
+inline constexpr uint32_t GI_GRID_Y = 8;
+inline constexpr uint32_t GI_GRID_Z = 16;
+inline constexpr uint32_t GI_PROBE_COUNT = GI_GRID_X * GI_GRID_Y * GI_GRID_Z;
+
+struct alignas(16) GpuGiProbe {
+    Vec4 shR;
+    Vec4 shG;
+    Vec4 shB;
+    Vec4 vis;
+};
+static_assert(sizeof(GpuGiProbe) == 64, "GpuGiProbe must be 64 bytes");
+
+enum class RenderPipelineMode : uint32_t {
+    Hybrid = 0,     // Baked Multi-Bounce Path-Traced GI + Real-Time Hybrid (SSAO + SSR + Direct NEE)
+    PathTrace = 1   // Full Real-Time Multi-Bounce Path Tracing
+};
+
+inline const char* renderPipelineModeName(RenderPipelineMode m) {
+    return (m == RenderPipelineMode::Hybrid) ? "Baked PT + Hybrid" : "Path Trace";
+}
+
+inline const char* renderPipelineModeId(RenderPipelineMode m) {
+    return (m == RenderPipelineMode::Hybrid) ? "hybrid" : "pathtrace";
+}
+
+inline bool parseRenderPipelineMode(const std::string& rawStr, RenderPipelineMode& out) {
+    std::string s = rawStr;
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    if (s == "hybrid" || s == "baked" || s == "low" || s == "lowspec" || s == "lite") {
+        out = RenderPipelineMode::Hybrid;
+        return true;
+    }
+    if (s == "pathtrace" || s == "pt" || s == "path_trace" || s == "full") {
+        out = RenderPipelineMode::PathTrace;
+        return true;
+    }
+    return false;
+}
+
 inline std::string toLowerAscii(const std::string& rawStr) {
     std::string s = rawStr;
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return char(std::tolower(c)); });
@@ -473,12 +513,15 @@ struct alignas(16) SceneUBO {
     Vec4 skyProcParams;       // 368  (x = skyMode 0=hdri/1=procedural, y = turbidity, z = sunElevationDeg, w = sunAzimuthDeg)
     Vec4 jitterParams;        // 384  (xy = jitterCurr [-0.5,0.5] px, zw = jitterPrev [-0.5,0.5] px)
     Mat4 latewarpReproj;      // 400  (renderedVP * inverse(freshVP) for Latewarp shader reprojection)
+    Vec4 giGridMin_bakePass;  // 464  (xyz = probe grid min, w = bakePassIndex)
+    Vec4 giGridStep_raysPerProbe; // 480 (xyz = cellStep, w = raysPerProbe)
+    Vec4 giGridDims_flags;    // 496  (xyz = dimX/Y/Z, w = hybridFlags)
 };
 
 static_assert(sizeof(GpuObject) == 64, "GpuObject must be 64 bytes");
 static_assert(sizeof(GpuMaterial) == 48, "GpuMaterial must be 48 bytes");
 static_assert(sizeof(GpuLight) == 64, "GpuLight must be 64 bytes");
-static_assert(sizeof(SceneUBO) == 464, "SceneUBO must be 464 bytes");
+static_assert(sizeof(SceneUBO) == 512, "SceneUBO must be 512 bytes");
 static_assert((sizeof(SceneUBO) % 16) == 0, "SceneUBO must be 16-byte aligned for std140");
 
 } // namespace aether

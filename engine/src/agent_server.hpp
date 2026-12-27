@@ -128,6 +128,15 @@ public:
     std::atomic<int> requestedDlssMode{-1};
     std::atomic<int> requestedReflexMode{-1};
     std::atomic<int> requestedReconstructMode{-1};
+    std::atomic<int> requestedRenderPipelineMode{-1};
+    std::atomic<int> requestedGiBakePasses{0};
+    std::atomic<bool> requestedGiSave{false};
+    std::atomic<int> renderPipelineMode{int(RenderPipelineMode::Hybrid)};
+    std::atomic<int> giBakePassesDone{0};
+    std::atomic<int> giBakeTargetPasses{16};
+    std::atomic<bool> giBakedValid{false};
+    std::atomic<bool> rasterGBuffer{true};
+    std::atomic<int> requestedRasterGBuffer{-1};
     std::atomic<int> requestedUpscalerMode{-1};
     std::atomic<int> requestedUpscalerPreset{-1};
     std::atomic<int> requestedFrameGenMode{-1};
@@ -339,6 +348,34 @@ private:
         Json ok = Json::object(); ok["ok"] = Json(true); ok["action"] = Json(act);
 
         if (act == "reloadShaders") { self->reloadShadersRequested = true; return ok.dump(); }
+        if ((act == "setRenderMode" || act == "setPipelineMode") && cmd.has("mode")) {
+            RenderPipelineMode rpm = RenderPipelineMode::Hybrid;
+            if (!parseRenderPipelineMode(cmd["mode"].asStr(""), rpm)) {
+                Json err = Json::object(); err["ok"] = Json(false);
+                err["error"] = Json("Unknown render mode (use hybrid|pathtrace)");
+                return err.dump();
+            }
+            self->requestedRenderPipelineMode = int(rpm);
+            ok["mode"] = Json(renderPipelineModeId(rpm));
+            return ok.dump();
+        }
+        if (act == "bakeGI") {
+            int passes = std::clamp(cmd["passes"].asInt(16), 1, 64);
+            bool save = cmd["save"].asBool(true);
+            self->requestedGiBakePasses = passes;
+            self->requestedGiSave = save;
+            ok["passes"] = Json(passes);
+            ok["save"] = Json(save);
+            return ok.dump();
+        }
+        if (act == "setHybridOptions") {
+            if (cmd.has("rasterGBuffer")) {
+                bool rv = cmd["rasterGBuffer"].asBool(true);
+                self->requestedRasterGBuffer = rv ? 1 : 0;
+                ok["rasterGBuffer"] = Json(rv);
+            }
+            return ok.dump();
+        }
         if (act == "setDlss" && cmd.has("mode")) { self->requestedDlssMode = std::clamp(cmd["mode"].asInt(1), 0, 4); return ok.dump(); }
         if (act == "setReflex" && cmd.has("mode")) { self->requestedReflexMode = std::clamp(cmd["mode"].asInt(2), 0, 2); return ok.dump(); }
         if ((act == "setReconstructMode" || act == "setReconstruct") && cmd.has("mode")) {
@@ -696,6 +733,12 @@ private:
             st["paused"] = Json(paused.load());
             st["ptSpp"] = Json(ptSpp.load());
             st["ptBounces"] = Json(ptBounces.load());
+            st["renderMode"] = Json(renderPipelineModeId(RenderPipelineMode(renderPipelineMode.load())));
+            st["giBaked"] = Json(giBakedValid.load());
+            st["giBakePassesDone"] = Json(giBakePassesDone.load());
+            st["giBakeTargetPasses"] = Json(giBakeTargetPasses.load());
+            st["giProbeCount"] = Json(int(GI_PROBE_COUNT));
+            st["rasterGBuffer"] = Json(rasterGBuffer.load());
             Json timings = Json::object();
             timings["valid"]        = Json(gpuTimingsValid.load());
             timings["GBuffer"]      = Json(gpuMsGBuffer.load());
