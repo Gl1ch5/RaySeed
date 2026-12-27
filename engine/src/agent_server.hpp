@@ -99,6 +99,11 @@ public:
     std::atomic<bool> gpuTimingsValid{false};
     std::atomic<float> gpuMsGBuffer{0.0f}, gpuMsPathTrace{0.0f}, gpuMsReconstruct{0.0f};
     std::atomic<float> gpuMsAutoExp{0.0f}, gpuMsPost{0.0f}, gpuMsTotal{0.0f};
+    std::atomic<float> gpuMsDdgiUpdate{0.0f}, gpuMsRtShadows{0.0f}, gpuMsRtLighting{0.0f};
+    std::atomic<float> gpuMsHybridDenoise{0.0f}, gpuMsHybridComposite{0.0f};
+    std::atomic<int> pipelineMode{int(RenderPipelineMode::PathTracing)};
+    std::mutex hybridCfgMtx;
+    HybridConfig hybridConfig{};
     std::atomic<uint32_t> renderW{1280}, renderH{720}, displayW{1280}, displayH{720};
     std::atomic<int> dlssMode{1}, reflexMode{2}, reconstructMode{int(ReconstructMode::Svgf)}, effectiveReconstructMode{int(ReconstructMode::Svgf)}, fallbackReasonCode{0}, rrPreset{0}, ptSpp{1}, ptBounces{2};
     std::atomic<bool> paused{false};
@@ -136,6 +141,9 @@ public:
     std::atomic<int> requestedRrPreset{-1};
     std::atomic<int> requestedPtSpp{-1};
     std::atomic<int> requestedPtBounces{-1};
+    std::atomic<int> requestedPipelineMode{-1};
+    std::atomic<bool> hybridConfigRequested{false};
+    HybridConfig requestedHybridConfig{};
     std::atomic<bool> cameraOverridePending{false};
     std::atomic<float> camOverrideX{0}, camOverrideY{3.2f}, camOverrideZ{10.5f};
     std::atomic<float> camOverrideYaw{0}, camOverridePitch{-0.18f};
@@ -431,9 +439,93 @@ private:
         }
         if (act == "setSpp" && cmd.has("spp")) { self->requestedPtSpp = std::clamp(cmd["spp"].asInt(1), 1, 8); return ok.dump(); }
         if (act == "setBounces" && cmd.has("bounces")) { self->requestedPtBounces = std::clamp(cmd["bounces"].asInt(2), 1, 4); return ok.dump(); }
+        if (act == "setPipeline" && (cmd.has("mode") || cmd.has("pipeline"))) {
+            const Json& v = cmd.has("mode") ? cmd["mode"] : cmd["pipeline"];
+            RenderPipelineMode pm = RenderPipelineMode::PathTracing;
+            if (v.type == Json::Type::String) {
+                if (!parseRenderPipelineMode(v.asStr(""), pm)) {
+                    Json err = Json::object();
+                    err["ok"] = Json(false);
+                    err["error"] = Json("Unknown pipeline mode (use pt|hybrid)");
+                    return err.dump();
+                }
+            } else {
+                pm = (v.asInt(0) != 0) ? RenderPipelineMode::HybridRtx : RenderPipelineMode::PathTracing;
+            }
+            self->requestedPipelineMode = int(pm);
+            ok["pipeline"] = Json(renderPipelineModeId(pm));
+            return ok.dump();
+        }
+        if (act == "setHybridConfig") {
+            std::lock_guard<std::mutex> lk(self->hybridCfgMtx);
+            HybridConfig hc = self->hybridConfigRequested.load() ? self->requestedHybridConfig : self->hybridConfig;
+            if (cmd.has("gi") || cmd.has("giPreset")) {
+                const Json& v = cmd.has("gi") ? cmd["gi"] : cmd["giPreset"];
+                HybridGiPreset gp = hc.giPreset;
+                if (v.type == Json::Type::String) {
+                    if (!parseHybridGiPreset(v.asStr(""), gp)) {
+                        Json err = Json::object(); err["ok"] = Json(false);
+                        err["error"] = Json("Unknown hybrid GI preset (use medium|ultra|psycho)");
+                        return err.dump();
+                    }
+                } else {
+                    gp = HybridGiPreset(std::clamp(v.asInt(int(hc.giPreset)), 0, 2));
+                }
+                hc.giPreset = gp;
+            }
+            if (cmd.has("reflections")) {
+                const Json& v = cmd["reflections"];
+                HybridReflMode rm = hc.reflections;
+                if (v.type == Json::Type::Bool) {
+                    rm = v.asBool(true) ? HybridReflMode::On : HybridReflMode::Off;
+                } else if (v.type == Json::Type::String) {
+                    if (!parseHybridReflMode(v.asStr(""), rm)) {
+                        Json err = Json::object(); err["ok"] = Json(false);
+                        err["error"] = Json("Unknown hybrid reflections mode (use off|on|full)");
+                        return err.dump();
+                    }
+                } else {
+                    rm = HybridReflMode(std::clamp(v.asInt(int(hc.reflections)), 0, 2));
+                }
+                hc.reflections = rm;
+            }
+            if (cmd.has("shadows")) {
+                const Json& v = cmd["shadows"];
+                if (v.type == Json::Type::String) {
+                    std::string s = toLowerAscii(v.asStr("on"));
+                    hc.shadows = (s != "off" && s != "false" && s != "0");
+                } else {
+                    hc.shadows = v.asBool(hc.shadows);
+                }
+            }
+            if (cmd.has("rtao")) {
+                const Json& v = cmd["rtao"];
+                if (v.type == Json::Type::String) {
+                    std::string s = toLowerAscii(v.asStr("on"));
+                    hc.rtao = (s != "off" && s != "false" && s != "0");
+                } else {
+                    hc.rtao = v.asBool(hc.rtao);
+                }
+            }
+            if (cmd.has("roughnessCutoff")) hc.roughnessCutoff = std::clamp(cmd["roughnessCutoff"].asFloat(hc.roughnessCutoff), 0.05f, 1.0f);
+            if (cmd.has("ddgiHysteresis"))  hc.ddgiHysteresis  = std::clamp(cmd["ddgiHysteresis"].asFloat(hc.ddgiHysteresis), 0.0f, 0.995f);
+            if (cmd.has("ddgiProbeSpacing")) hc.ddgiProbeSpacing = std::clamp(cmd["ddgiProbeSpacing"].asFloat(hc.ddgiProbeSpacing), 0.5f, 8.0f);
+            if (cmd.has("rtaoRadius"))      hc.rtaoRadius      = std::clamp(cmd["rtaoRadius"].asFloat(hc.rtaoRadius), 0.2f, 10.0f);
+            self->requestedHybridConfig = hc;
+            self->hybridConfigRequested = true;
+            ok["giPreset"] = Json(hybridGiPresetId(hc.giPreset));
+            ok["reflections"] = Json(hybridReflModeId(hc.reflections));
+            ok["shadows"] = Json(hc.shadows);
+            ok["rtao"] = Json(hc.rtao);
+            ok["roughnessCutoff"] = Json(hc.roughnessCutoff);
+            ok["ddgiHysteresis"] = Json(hc.ddgiHysteresis);
+            ok["ddgiProbeSpacing"] = Json(hc.ddgiProbeSpacing);
+            ok["rtaoRadius"] = Json(hc.rtaoRadius);
+            return ok.dump();
+        }
         if (act == "setDebug" && cmd.has("mode") && self->scene) {
             std::lock_guard<std::mutex> lk(self->scene->mtx);
-            self->scene->env.debugMode = std::clamp(cmd["mode"].asInt(0), 0, 7);
+            self->scene->env.debugMode = std::clamp(cmd["mode"].asInt(0), 0, 12);
             return ok.dump();
         }
         if (act == "setCamera" && self->scene) {
@@ -696,6 +788,20 @@ private:
             st["paused"] = Json(paused.load());
             st["ptSpp"] = Json(ptSpp.load());
             st["ptBounces"] = Json(ptBounces.load());
+            st["pipeline"] = Json(renderPipelineModeId(RenderPipelineMode(pipelineMode.load())));
+            {
+                std::lock_guard<std::mutex> lk(hybridCfgMtx);
+                Json hcfg = Json::object();
+                hcfg["giPreset"]         = Json(hybridGiPresetId(hybridConfig.giPreset));
+                hcfg["reflections"]      = Json(hybridReflModeId(hybridConfig.reflections));
+                hcfg["shadows"]          = Json(hybridConfig.shadows);
+                hcfg["rtao"]             = Json(hybridConfig.rtao);
+                hcfg["roughnessCutoff"]  = Json(hybridConfig.roughnessCutoff);
+                hcfg["ddgiHysteresis"]   = Json(hybridConfig.ddgiHysteresis);
+                hcfg["ddgiProbeSpacing"] = Json(hybridConfig.ddgiProbeSpacing);
+                hcfg["rtaoRadius"]       = Json(hybridConfig.rtaoRadius);
+                st["hybridConfig"]       = hcfg;
+            }
             Json timings = Json::object();
             timings["valid"]        = Json(gpuTimingsValid.load());
             timings["GBuffer"]      = Json(gpuMsGBuffer.load());
@@ -704,6 +810,15 @@ private:
             timings["AutoExposure"] = Json(gpuMsAutoExp.load());
             timings["PostProcess"]  = Json(gpuMsPost.load());
             timings["Total"]        = Json(gpuMsTotal.load());
+            timings["gbuffer"]      = Json(gpuMsGBuffer.load());
+            timings["ddgiUpdate"]   = Json(gpuMsDdgiUpdate.load());
+            timings["rtShadows"]    = Json(gpuMsRtShadows.load());
+            timings["rtLighting"]   = Json(gpuMsRtLighting.load());
+            timings["denoise"]      = Json(gpuMsHybridDenoise.load());
+            timings["composite"]    = Json(gpuMsHybridComposite.load());
+            timings["autoExposure"] = Json(gpuMsAutoExp.load());
+            timings["postprocess"]  = Json(gpuMsPost.load());
+            timings["total"]        = Json(gpuMsTotal.load());
             st["gpuPassTimingsMs"]  = timings;
             if (scene) {
                 std::lock_guard<std::mutex> lk(scene->mtx);
@@ -743,13 +858,18 @@ private:
                 else if (pv == "roughness") pass = 5;
                 else if (pv == "depth") pass = 6;
                 else if (pv == "motion" || pv == "motion_vectors") pass = 7;
+                else if (pv == "ddgi") pass = 8;
+                else if (pv == "rtao") pass = 9;
+                else if (pv == "rt_shadows" || pv == "shadows") pass = 10;
+                else if (pv == "hybrid_diffuse") pass = 11;
+                else if (pv == "hybrid_specular") pass = 12;
                 else pass = std::atoi(pv.c_str());
             }
             uint64_t reqId = screenshotRequestId.fetch_add(1) + 1;
             screenshotPassOverride = pass;
             screenshotRequested = true;
             bool gotIt = false;
-            for (int i = 0; i < 150 && running.load(); ++i) {
+            for (int i = 0; i < 1500 && running.load(); ++i) {
                 if (screenshotCompletedId.load() >= reqId) { gotIt = true; break; }
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }

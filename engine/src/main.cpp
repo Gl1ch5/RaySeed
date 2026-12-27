@@ -189,8 +189,31 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
         }
         ImGui::Separator();
 
-        if (ImGui::CollapsingHeader("Path Tracing & Denoiser", ImGuiTreeNodeFlags_DefaultOpen)) {
-            const char* recItems[] = {"Raw PT", "SVGF", "NRD REBLUR", "NRD RELAX", "DLSS RR"};
+        if (ImGui::CollapsingHeader("Pipeline & Denoiser", ImGuiTreeNodeFlags_DefaultOpen)) {
+            const char* pipeItems[] = {"Path Tracing", "Hybrid RTX"};
+            int pipeIdx = int(renderer.pipelineMode);
+            if (ImGui::Combo("Pipeline", &pipeIdx, pipeItems, 2)) {
+                renderer.setPipelineMode(RenderPipelineMode(pipeIdx));
+            }
+            if (renderer.pipelineMode == RenderPipelineMode::HybridRtx) {
+                HybridConfig hc = renderer.hybridConfig;
+                bool hChanged = false;
+                const char* giItems[] = {"Medium (DDGI+RTAO)", "Ultra (0.5 rpp)", "Psycho (1 rpp)"};
+                int giIdx = int(hc.giPreset);
+                if (ImGui::Combo("Hybrid GI", &giIdx, giItems, 3)) { hc.giPreset = HybridGiPreset(giIdx); hChanged = true; }
+                const char* reflItems[] = {"Off (DDGI)", "On (0.5 rpp)", "Full (1 rpp)"};
+                int reflIdx = int(hc.reflections);
+                if (ImGui::Combo("RT Reflections", &reflIdx, reflItems, 3)) { hc.reflections = HybridReflMode(reflIdx); hChanged = true; }
+                hChanged |= ImGui::Checkbox("RT Soft Shadows", &hc.shadows);
+                ImGui::SameLine();
+                hChanged |= ImGui::Checkbox("RTAO", &hc.rtao);
+                hChanged |= ImGui::SliderFloat("Refl Rough Cutoff", &hc.roughnessCutoff, 0.1f, 1.0f, "%.2f");
+                hChanged |= ImGui::SliderFloat("DDGI Hysteresis", &hc.ddgiHysteresis, 0.5f, 0.99f, "%.2f");
+                hChanged |= ImGui::SliderFloat("DDGI Spacing", &hc.ddgiProbeSpacing, 0.5f, 6.0f, "%.1f m");
+                if (hChanged) renderer.setHybridConfig(hc);
+                ImGui::Separator();
+            }
+            const char* recItems[] = {"Raw", "SVGF", "NRD REBLUR", "NRD RELAX", "DLSS RR"};
             int rec = int(renderer.reconstructMode);
             if (ImGui::Combo("Reconstruct", &rec, recItems, 5)) {
                 renderer.setReconstructMode(ReconstructMode(rec));
@@ -281,15 +304,28 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
             int bnc = renderer.ptBounces;
             if (ImGui::SliderInt("Bounces", &bnc, 1, 4)) renderer.setPtBounces(bnc);
 
-            const char* aovs[] = {"0: Beauty", "1: Indirect GI+Refl", "2: Spec Hit Dist", "3: Normals", "4: Albedo", "5: Roughness", "6: Depth", "7: Motion Vectors"};
+            const char* aovs[] = {
+                "0: Beauty", "1: Indirect GI+Refl", "2: Spec Hit Dist", "3: Normals",
+                "4: Albedo", "5: Roughness", "6: Depth", "7: Motion Vectors",
+                "8: DDGI Irradiance", "9: RTAO", "10: RT Shadows",
+                "11: Hybrid Diffuse", "12: Hybrid Specular"
+            };
             int dbg = 0;
             { std::lock_guard<std::mutex> lk(scene.mtx); dbg = scene.env.debugMode; }
-            if (ImGui::Combo("AOV", &dbg, aovs, 8)) { std::lock_guard<std::mutex> lk(scene.mtx); scene.env.debugMode = dbg; }
+            if (ImGui::Combo("AOV", &dbg, aovs, 13)) { std::lock_guard<std::mutex> lk(scene.mtx); scene.env.debugMode = dbg; }
         }
         if (renderer.gpuTimingsValid && ImGui::CollapsingHeader("GPU Pass Timings (ms)")) {
             ImGui::Text("GBuffer     : %5.2f ms", renderer.gpuMsGBuffer);
-            ImGui::Text("PathTrace   : %5.2f ms", renderer.gpuMsPathTrace);
-            ImGui::Text("Reconstruct : %5.2f ms", renderer.gpuMsReconstruct);
+            if (renderer.lastFrameWasHybrid) {
+                ImGui::Text("DDGI Update : %5.2f ms", renderer.gpuMsDdgiUpdate);
+                ImGui::Text("RT Shadows  : %5.2f ms", renderer.gpuMsRtShadows);
+                ImGui::Text("RT Lighting : %5.2f ms", renderer.gpuMsRtLighting);
+                ImGui::Text("Denoise     : %5.2f ms", renderer.gpuMsHybridDenoise);
+                ImGui::Text("Composite   : %5.2f ms", renderer.gpuMsHybridComposite);
+            } else {
+                ImGui::Text("PathTrace   : %5.2f ms", renderer.gpuMsPathTrace);
+                ImGui::Text("Reconstruct : %5.2f ms", renderer.gpuMsReconstruct);
+            }
             ImGui::Text("AutoExposure: %5.2f ms", renderer.gpuMsAutoExp);
             ImGui::Text("PostProcess : %5.2f ms", renderer.gpuMsPost);
             ImGui::Text("Total GPU   : %5.2f ms", renderer.gpuMsTotal);
@@ -445,6 +481,11 @@ struct CliOptions {
     std::string fgOverride;
     int fgMultOverride = 0;
     std::string latencyOverride;
+    std::string pipelineOverride;
+    std::string hybridGiOverride;
+    std::string hybridReflOverride;
+    std::string hybridShadowsOverride;
+    std::string hybridRtaoOverride;
     bool forceSw = false;
     bool validation = false;
     bool paused = false;
@@ -492,6 +533,16 @@ static CliOptions parseCli(int argc, char** argv) {
             if (const char* v = needNext("--fg-mult")) o.fgMultOverride = std::atoi(v);
         } else if (a == "--latency") {
             if (const char* v = needNext("--latency")) o.latencyOverride = v;
+        } else if (a == "--pipeline") {
+            if (const char* v = needNext("--pipeline")) o.pipelineOverride = v;
+        } else if (a == "--hybrid-gi") {
+            if (const char* v = needNext("--hybrid-gi")) o.hybridGiOverride = v;
+        } else if (a == "--hybrid-reflections") {
+            if (const char* v = needNext("--hybrid-reflections")) o.hybridReflOverride = v;
+        } else if (a == "--hybrid-shadows") {
+            if (const char* v = needNext("--hybrid-shadows")) o.hybridShadowsOverride = v;
+        } else if (a == "--hybrid-rtao") {
+            if (const char* v = needNext("--hybrid-rtao")) o.hybridRtaoOverride = v;
         } else if (!a.empty() && a[0] != '-' && o.scenePath.empty()) {
             o.scenePath = a;
         }
@@ -541,7 +592,12 @@ int main(int argc, char** argv) {
                   << "  --aa-preset <preset>  native_aa | quality | balanced | performance | ultra_perf\n"
                   << "  --fg <mode>           off | dlss_g | fsr_fg | xess_fg\n"
                   << "  --fg-mult <N>         2 | 3 | 4 | 6\n"
-                  << "  --latency <mode>      off | reflex | reflex_boost | antilag2 | latewarp\n";
+                  << "  --latency <mode>      off | reflex | reflex_boost | antilag2 | latewarp\n"
+                  << "  --pipeline <mode>     pt (default) | hybrid\n"
+                  << "  --hybrid-gi <preset>  medium | ultra | psycho\n"
+                  << "  --hybrid-reflections  on | off | full\n"
+                  << "  --hybrid-shadows      on | off\n"
+                  << "  --hybrid-rtao         on | off\n";
         return 0;
     }
 
@@ -647,6 +703,39 @@ int main(int argc, char** argv) {
             std::cerr << "[RaySeed] Unknown --latency mode: " << cli.latencyOverride << "\n";
         }
     }
+    if (!cli.pipelineOverride.empty()) {
+        RenderPipelineMode pm{};
+        if (parseRenderPipelineMode(cli.pipelineOverride, pm)) {
+            renderer.setPipelineMode(pm);
+        } else {
+            std::cerr << "[RaySeed] Unknown --pipeline mode: " << cli.pipelineOverride << "\n";
+        }
+    }
+    {
+        HybridConfig hc = renderer.hybridConfig;
+        bool hcSet = false;
+        if (!cli.hybridGiOverride.empty()) {
+            HybridGiPreset gp{};
+            if (parseHybridGiPreset(cli.hybridGiOverride, gp)) { hc.giPreset = gp; hcSet = true; }
+            else std::cerr << "[RaySeed] Unknown --hybrid-gi preset: " << cli.hybridGiOverride << "\n";
+        }
+        if (!cli.hybridReflOverride.empty()) {
+            HybridReflMode rm{};
+            if (parseHybridReflMode(cli.hybridReflOverride, rm)) { hc.reflections = rm; hcSet = true; }
+            else std::cerr << "[RaySeed] Unknown --hybrid-reflections mode: " << cli.hybridReflOverride << "\n";
+        }
+        if (!cli.hybridShadowsOverride.empty()) {
+            std::string s = toLowerAscii(cli.hybridShadowsOverride);
+            hc.shadows = (s != "off" && s != "false" && s != "0");
+            hcSet = true;
+        }
+        if (!cli.hybridRtaoOverride.empty()) {
+            std::string s = toLowerAscii(cli.hybridRtaoOverride);
+            hc.rtao = (s != "off" && s != "false" && s != "0");
+            hcSet = true;
+        }
+        if (hcSet) renderer.setHybridConfig(hc);
+    }
 
     AddonHost addonHost;
     addonHost.init(&scene, [&](const std::string& feat) -> bool {
@@ -680,6 +769,7 @@ int main(int argc, char** argv) {
     if (cli.headless && cli.frames > 0) {
         std::cout << "[RaySeed] Headless render: " << cli.width << "x" << cli.height
                   << " | frames=" << cli.frames
+                  << " | pipeline=" << renderPipelineModeId(renderer.pipelineMode)
                   << " | backend=" << (renderer.hwRtSupported ? "HW_RT" : "SW_BVH")
                   << " | reconstruct=" << reconstructModeId(renderer.effectiveReconstructMode())
                   << " | aa=" << upscalerModeId(renderer.effectiveUpscalerMode())
@@ -756,6 +846,11 @@ int main(int argc, char** argv) {
         server.frameGenMult = renderer.frameGenMult;
         server.effectiveFrameGenMult = renderer.effectiveFrameGenMult();
         server.latencyMode = int(renderer.latencyMode);
+        server.pipelineMode = int(renderer.pipelineMode);
+        {
+            std::lock_guard<std::mutex> hlk(server.hybridCfgMtx);
+            server.hybridConfig = renderer.hybridConfig;
+        }
         {
             std::lock_guard<std::mutex> lk(server.layerStateMtx);
             server.upscalerFallbackReason = renderer.upscalerFallbackReason();
@@ -777,6 +872,7 @@ int main(int argc, char** argv) {
     std::cout << "  Scene      : " << scenePath << "\n";
     std::cout << "  GPU        : " << renderer.gpuName << "\n";
     std::cout << "  Backend    : " << (renderer.hwRtSupported ? "HARDWARE RT (VK_KHR_ray_query)" : "SW LINEAR BVH") << "\n";
+    std::cout << "  Pipeline   : " << renderPipelineModeName(renderer.pipelineMode) << "\n";
     std::cout << "  Reconstruct: " << reconstructModeName(renderer.reconstructMode) << "\n";
     std::cout << "  Agent API  : http://127.0.0.1:" << port << "/api/state\n";
     if (!cli.headless) {
@@ -874,6 +970,20 @@ int main(int argc, char** argv) {
         if (reqSpp > 0) renderer.setPtSpp(reqSpp);
         int reqBnc = server.requestedPtBounces.exchange(-1);
         if (reqBnc > 0) renderer.setPtBounces(reqBnc);
+        int reqPipe = server.requestedPipelineMode.exchange(-1);
+        if (reqPipe >= 0) {
+            renderer.setPipelineMode(RenderPipelineMode(reqPipe));
+            syncReconstructToServer();
+        }
+        if (server.hybridConfigRequested.exchange(false)) {
+            HybridConfig hc;
+            {
+                std::lock_guard<std::mutex> hlk(server.hybridCfgMtx);
+                hc = server.requestedHybridConfig;
+            }
+            renderer.setHybridConfig(hc);
+            syncReconstructToServer();
+        }
 
         if (g_setDlssMode >= 0) { renderer.setDlssMode(DlssMode(g_setDlssMode)); g_setDlssMode = -1; }
         if (g_cycleReflex) { g_cycleReflex = false; renderer.setReflexMode(ReflexMode((int(renderer.sl.reflexMode) + 1) % 3)); }
@@ -1030,7 +1140,7 @@ int main(int argc, char** argv) {
             if (wantShot && passOverride >= 0) {
                 std::lock_guard<std::mutex> lk(scene.mtx);
                 dbgGuard.oldVal = scene.env.debugMode;
-                scene.env.debugMode = std::clamp(passOverride, 0, 7);
+                scene.env.debugMode = std::clamp(passOverride, 0, 12);
                 dbgGuard.active = true;
             }
             frameOk = renderer.renderFrame(scene, &hud, simTime, wantShot, drawImGui, advanceSim ? simDt : 0.0f, &addonHost);
@@ -1054,6 +1164,19 @@ int main(int argc, char** argv) {
             if (steppingActive) {
                 int rem = server.stepFramesRemaining.fetch_sub(1) - 1;
                 if (rem <= 0) {
+                    server.gpuTimingsValid       = renderer.gpuTimingsValid;
+                    server.gpuMsGBuffer          = renderer.gpuMsGBuffer;
+                    server.gpuMsPathTrace        = renderer.gpuMsPathTrace;
+                    server.gpuMsReconstruct      = renderer.gpuMsReconstruct;
+                    server.gpuMsAutoExp          = renderer.gpuMsAutoExp;
+                    server.gpuMsPost             = renderer.gpuMsPost;
+                    server.gpuMsTotal            = renderer.gpuMsTotal;
+                    server.gpuMsDdgiUpdate       = renderer.gpuMsDdgiUpdate;
+                    server.gpuMsRtShadows        = renderer.gpuMsRtShadows;
+                    server.gpuMsRtLighting       = renderer.gpuMsRtLighting;
+                    server.gpuMsHybridDenoise    = renderer.gpuMsHybridDenoise;
+                    server.gpuMsHybridComposite  = renderer.gpuMsHybridComposite;
+                    syncReconstructToServer();
                     server.stepFramesRemaining.store(0);
                     server.stepCompletedId.store(server.stepRequestId.load());
                 }
@@ -1088,9 +1211,14 @@ int main(int argc, char** argv) {
             server.gpuMsGBuffer     = renderer.gpuMsGBuffer;
             server.gpuMsPathTrace   = renderer.gpuMsPathTrace;
             server.gpuMsReconstruct = renderer.gpuMsReconstruct;
-            server.gpuMsAutoExp     = renderer.gpuMsAutoExp;
-            server.gpuMsPost        = renderer.gpuMsPost;
-            server.gpuMsTotal       = renderer.gpuMsTotal;
+            server.gpuMsAutoExp          = renderer.gpuMsAutoExp;
+            server.gpuMsPost             = renderer.gpuMsPost;
+            server.gpuMsTotal            = renderer.gpuMsTotal;
+            server.gpuMsDdgiUpdate       = renderer.gpuMsDdgiUpdate;
+            server.gpuMsRtShadows        = renderer.gpuMsRtShadows;
+            server.gpuMsRtLighting       = renderer.gpuMsRtLighting;
+            server.gpuMsHybridDenoise    = renderer.gpuMsHybridDenoise;
+            server.gpuMsHybridComposite  = renderer.gpuMsHybridComposite;
 #endif
         }
 
