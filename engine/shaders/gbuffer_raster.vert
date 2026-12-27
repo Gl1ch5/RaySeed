@@ -6,12 +6,13 @@
 // Eliminates primary SW-BVH ray traversal on weak GPUs (Intel HD/UHD, Vega iGPU, GT 710/1030).
 layout(location = 0) in vec4 inPosMat; // xyz = worldPos, w = matId (-2 = infinite ground)
 layout(location = 1) in vec4 inNrmObj; // xyz = worldNormal, w = objId
-layout(location = 2) in vec4 inUvFlags;
+layout(location = 2) in vec4 inUvFlags; // xy = baked lightmap UV2, z = hasLightmap (0/1)
 
 layout(location = 0) out vec3 vWorldPos;
 layout(location = 1) out vec3 vWorldNormal;
 layout(location = 2) flat out int vMatId;
 layout(location = 3) flat out int vObjId;
+layout(location = 4) out vec3 vLmUvFlag;
 
 void main() {
     vec3 wp = inPosMat.xyz;
@@ -28,4 +29,5 @@ void main() {
     vWorldNormal = inNrmObj.xyz;
     vMatId = int(round(inPosMat.w));
     vObjId = int(round(inNrmObj.w));
+    vLmUvFlag = inUvFlags.xyz;
 }

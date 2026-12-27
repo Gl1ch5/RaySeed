@@ -1,0 +1,171 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// RaySeed Low-Spec Hybrid — Per-Object & Local Anchor Path-Traced Reflection Atlas Baker
+// Bakes 360-degree multi-bounce Path-Traced reflections into a 4x4 grid of 128x128 octahedral tiles
+// (512x512 RGBA16F = 2 MB VRAM), storing (radiance.rgb, firstHitDistance) for real-time parallax
+// correction as the camera moves around reflective objects (0 reflection rays/frame at runtime!).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct GpuReflProbe {
+    vec4 pos_radius;   // xyz = probe/object world center, w = influence radius
+    vec4 boxMin_objId; // xyz = parallax AABB min, w = selfObjId (>=0 skips self-hit when baking)
+    vec4 boxMax_tile;  // xyz = parallax AABB max, w = tile index (0..15)
+};
+
+layout(std430, binding = 55) readonly buffer ReflProbeBuffer { GpuReflProbe reflProbes[]; };
+layout(rgba16f, binding = 56) uniform image2D imgReflAtlas;
+
+// Octahedral [0,1]^2 -> unit 3D direction
+vec3 octDecodeDir(vec2 uv) {
+    vec2 f = uv * 2.0 - 1.0;
+    vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+    float t = clamp(-n.z, 0.0, 1.0);
+    n.x += (n.x >= 0.0) ? -t : t;
+    n.y += (n.y >= 0.0) ? -t : t;
+    return normalize(n);
+}
+
+vec3 sampleCosineHemi(vec3 N, float u1, float u2) {
+    float r = sqrt(clamp(u1, 0.0, 1.0));
+    float phi = 2.0 * PI * u2;
+    vec3 T, B;
+    buildBasis(N, T, B);
+    return normalize(T * (r * cos(phi)) + B * (r * sin(phi)) + N * sqrt(max(0.0, 1.0 - u1)));
+}
+
+vec3 evalReflDirectNEE(vec3 p, vec3 N) {
+    vec3 sum = vec3(0.0);
+    vec3 sunDir = normalize(ubo.sunDir_intensity.xyz);
+    vec3 sunRad = ubo.sunColor_fogDensity.rgb * ubo.sunDir_intensity.w;
+    float ndl = max(dot(N, sunDir), 0.0);
+    float sunMaxT = max(ubo.worldParams.x, 250.0);
+    if (ndl > 0.001 && !traceShadow(p + N * 0.02, sunDir, sunMaxT)) {
+        sum += sunRad * ndl * INV_PI;
+    }
+
+    int lCount = int(ubo.renderParams.w);
+    for (int li = 0; li < lCount; ++li) {
+        GpuLight lt = lights[li];
+        vec3 toL = lt.pos_radius.xyz - p;
+        float dist = length(toL);
+        if (dist < lt.pos_radius.w && dist > 0.05) {
+            vec3 L = toL / dist;
+            float lndl = max(dot(N, L), 0.0);
+            if (lndl > 0.001) {
+                float spotFactor = 1.0;
+                if (lt.dir_type.w > 0.5) {
+                    spotFactor = smoothstep(lt.extra.y, lt.extra.x, dot(-L, normalize(lt.dir_type.xyz)));
+                }
+                if (spotFactor > 0.001 && !traceShadow(p + N * 0.02, L, dist - 0.05)) {
+                    float att = pow(clamp(1.0 - dist / lt.pos_radius.w, 0.0, 1.0), 2.0) / (1.0 + dist * dist * 0.35);
+                    sum += lt.color_intensity.rgb * lt.color_intensity.w * att * spotFactor * lndl * INV_PI;
+                }
+            }
+        }
+    }
+    return sum;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    const int kTileSize = 128;
+    const int kGridDim = 4;
+    const int kAtlasSize = kTileSize * kGridDim;
+    if (px.x >= kAtlasSize || px.y >= kAtlasSize) return;
+
+    int tx = px.x / kTileSize;
+    int ty = px.y / kTileSize;
+    int tileIdx = ty * kGridDim + tx;
+    int probeCount = int(ubo.lmReflParams.w + 0.5);
+    if (tileIdx >= probeCount) return;
+
+    GpuReflProbe pr = reflProbes[tileIdx];
+    int selfObjId = int(pr.boxMin_objId.w + (pr.boxMin_objId.w >= 0.0 ? 0.5 : -0.5));
+    int bakePass = int(ubo.lmReflParams.y + 0.5);
+    int maxBounces = clamp(int(ubo.postParams.y + 0.5), 2, 3);
+
+    uint seed = hashU32(uint(px.x) * 3571u + uint(px.y) * 8191u + uint(bakePass) * 19937u + 131u);
+
+    ivec2 localPx = px - ivec2(tx * kTileSize, ty * kTileSize);
+    // 2px border awareness: map [1 .. kTileSize-2] cleanly to [0..1]
+    vec2 jitter = vec2(rand01(seed) - 0.5, rand01(seed) - 0.5) * 0.75;
+    vec2 localUv = clamp((vec2(localPx) + 0.5 + jitter) / float(kTileSize), vec2(0.001), vec2(0.999));
+
+    vec3 rd = octDecodeDir(localUv);
+    vec3 ro = pr.pos_radius.xyz;
+
+    // Trace first hit, skipping selfObjId if this probe is centered inside a reflective object
+    HitInfo h;
+    float totalT = 0.0;
+    for (int skip = 0; skip < 3; ++skip) {
+        h = traceSceneEx(ro, rd, MAX_DIST, true);
+        if (h.matId == -1) break;
+        totalT += h.t;
+        if (selfObjId >= 0 && h.objId == selfObjId) {
+            ro = ro + rd * (h.t + 0.02);
+            continue;
+        }
+        break;
+    }
+
+    vec3 rad = vec3(0.0);
+    float hitDist = 50.0;
+
+    if (h.matId == -1) {
+        rad = min(sampleHdri(rd), vec3(10.0));
+        hitDist = 50.0;
+    } else {
+        hitDist = clamp(totalT, 0.25, 50.0);
+        vec3 throughput = vec3(1.0);
+        for (int b = 0; b < maxBounces; ++b) {
+            vec3 hp = ro + rd * h.t;
+            vec3 hn = h.normal;
+            if (dot(hn, rd) > 0.0) hn = -hn;
+
+            vec3 alb; float rgh = 0.75; float met = 0.0; vec3 em = vec3(0.0);
+            if (h.matId == -2) {
+                evalInfiniteGround(hp, hn, h.t, alb, rgh, met);
+            } else {
+                GpuMaterial m = materials[safeMatId(h.matId)];
+                alb = m.albedo_metallic.rgb;
+                met = clamp(m.albedo_metallic.w, 0.0, 1.0);
+                rgh = clamp(m.pbr_params.x, 0.05, 0.98);
+                int did = int(m.pbr_params.w + 0.5);
+                if (did > 0) evaluateMaterialDetailEx(did, hp, hn, h.t, alb, rgh, met);
+                em = m.emissive_strength.rgb * m.emissive_strength.w;
+            }
+
+            vec3 directDiff = evalReflDirectNEE(hp, hn);
+            vec3 diffAlb = alb * (1.0 - met * 0.85);
+            rad += throughput * (em + diffAlb * directDiff);
+
+            if (b == maxBounces - 1) break;
+
+            // Bounce ray (specular if smooth metallic, diffuse otherwise)
+            if (met > 0.5 && rgh < 0.35) {
+                rd = reflect(rd, hn);
+                throughput *= alb;
+            } else {
+                rd = sampleCosineHemi(hn, rand01(seed), rand01(seed));
+                throughput *= diffAlb;
+            }
+            ro = hp + hn * 0.02;
+            h = traceSceneEx(ro, rd, MAX_DIST, true);
+            if (h.matId == -1) {
+                rad += throughput * min(sampleHdri(rd), vec3(10.0));
+                break;
+            }
+        }
+    }
+
+    vec4 curVal = vec4(min(rad, vec3(12.0)), hitDist);
+    if (bakePass <= 0) {
+        imageStore(imgReflAtlas, px, curVal);
+    } else {
+        vec4 prev = imageLoad(imgReflAtlas, px);
+        float blend = 1.0 / float(bakePass + 1);
+        imageStore(imgReflAtlas, px, mix(prev, curVal, blend));
+    }
+}

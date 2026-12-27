@@ -54,7 +54,8 @@ layout(std140, binding = 0) uniform SceneUBO {
     mat4 latewarpReproj;      // delta reprojection matrix for Frame Warp / Latewarp
     vec4 giGridMin_bakePass;  // xyz = GI probe grid min, w = bake pass index
     vec4 giGridStep_raysPerProbe; // xyz = probe cell spacing, w = rays per probe per pass
-    vec4 giGridDims_flags;    // xyz = (dimX, dimY, dimZ), w = hybridFlags (bit0=hybrid, bit1=ssr, bit2=ssao, bit3=softSun, bit4=giValid, bit5=cas)
+    vec4 giGridDims_flags;    // xyz = (dimX, dimY, dimZ), w = hybridFlags (bit0=hybrid, bit1=ssr, bit2=ssao, bit3=softSun, bit4=giValid, bit5=cas, bit6=lmValid, bit7=reflValid)
+    vec4 lmReflParams;        // x = lmAtlasSize, y = lmBakePass, z = lmRaysPerTexel, w = reflProbeCount
 } ubo;
 
 layout(std430, binding = 1) readonly buffer ObjectBuffer   { GpuObject   objects[];   };

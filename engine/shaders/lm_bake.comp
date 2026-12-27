@@ -1,0 +1,194 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// RaySeed Low-Spec Hybrid — Per-Texel Multi-Bounce Path-Traced Lightmap Baker
+// Bakes true multi-bounce indirect diffuse GI (color bleeding, crevice AO, sky occlusion, emissive)
+// directly into a 512x512 RGBA16F UV2 Lightmap Atlas (2 MB VRAM / .rslm disk cache).
+// At runtime, hybrid_shade.comp reads this in O(1) (1 texture lookup, 0 GI rays/frame!).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct GpuLmChart {
+    vec4 origin_type;  // xyz = world origin/center, w = chartType (0=quad, 1=cylSide, 2=cylCap, 3=sphere)
+    vec4 axisU_objId;  // xyz = world U axis / basis X, w = objId
+    vec4 axisV_matId;  // xyz = world V axis / basis Z, w = matId
+    vec4 normal_param; // xyz = unit world normal / axis Y, w = radius or height
+    vec4 uvRect;       // x = pxX0, y = pxY0, z = pxW, w = pxH
+};
+
+layout(std430, binding = 52) readonly buffer LmChartBuffer { GpuLmChart lmCharts[]; };
+layout(rgba16f, binding = 53) uniform image2D imgLightmap;
+layout(r16ui,   binding = 58) readonly uniform uimage2D imgLmChartId;
+
+vec3 sampleCosineHemi(vec3 N, float u1, float u2) {
+    float r = sqrt(clamp(u1, 0.0, 1.0));
+    float phi = 2.0 * PI * u2;
+    vec3 T, B;
+    buildBasis(N, T, B);
+    return normalize(T * (r * cos(phi)) + B * (r * sin(phi)) + N * sqrt(max(0.0, 1.0 - u1)));
+}
+
+vec3 evalLmDirectNEE(vec3 p, vec3 N) {
+    vec3 sum = vec3(0.0);
+    vec3 sunDir = normalize(ubo.sunDir_intensity.xyz);
+    vec3 sunRad = ubo.sunColor_fogDensity.rgb * ubo.sunDir_intensity.w;
+    float ndl = max(dot(N, sunDir), 0.0);
+    float sunMaxT = max(ubo.worldParams.x, 250.0);
+    if (ndl > 0.001 && !traceShadow(p + N * 0.02, sunDir, sunMaxT)) {
+        sum += sunRad * ndl * INV_PI;
+    }
+
+    int lCount = int(ubo.renderParams.w);
+    for (int li = 0; li < lCount; ++li) {
+        GpuLight lt = lights[li];
+        vec3 toL = lt.pos_radius.xyz - p;
+        float dist = length(toL);
+        if (dist < lt.pos_radius.w && dist > 0.05) {
+            vec3 L = toL / dist;
+            float lndl = max(dot(N, L), 0.0);
+            if (lndl > 0.001) {
+                float spotFactor = 1.0;
+                if (lt.dir_type.w > 0.5) {
+                    spotFactor = smoothstep(lt.extra.y, lt.extra.x, dot(-L, normalize(lt.dir_type.xyz)));
+                }
+                if (spotFactor > 0.001 && !traceShadow(p + N * 0.02, L, dist - 0.05)) {
+                    float att = pow(clamp(1.0 - dist / lt.pos_radius.w, 0.0, 1.0), 2.0) / (1.0 + dist * dist * 0.35);
+                    sum += lt.color_intensity.rgb * lt.color_intensity.w * att * spotFactor * lndl * INV_PI;
+                }
+            }
+        }
+    }
+    return sum;
+}
+
+void evalChartSurface(GpuLmChart ch, vec2 uv, out vec3 outPos, out vec3 outN) {
+    int ctype = int(ch.origin_type.w + 0.5);
+    if (ctype == 0) {
+        // Quad (box face)
+        outPos = ch.origin_type.xyz + ch.axisU_objId.xyz * uv.x + ch.axisV_matId.xyz * uv.y;
+        outN = normalize(ch.normal_param.xyz);
+    } else if (ctype == 1) {
+        // Cylinder side wrap: origin=center, axisU=basisX, axisV=basisZ, normal=axisY, param=radius, halfH=length(axisU)?
+        // Packed as: axisU_objId.xyz = basisX * radius, axisV_matId.xyz = basisZ * radius, normal_param.xyz = axisY * (2*halfH)
+        float ang = uv.x * 2.0 * PI;
+        float ca = cos(ang), sa = sin(ang);
+        vec3 radial = ch.axisU_objId.xyz * ca + ch.axisV_matId.xyz * sa;
+        outPos = ch.origin_type.xyz + radial + ch.normal_param.xyz * (uv.y - 0.5);
+        outN = normalize(radial);
+    } else if (ctype == 2) {
+        // Cylinder cap disc: origin=capCenter, axisU=basisX*radius, axisV=basisZ*radius, normal=capNormal
+        vec2 d = uv * 2.0 - 1.0;
+        float r2 = dot(d, d);
+        if (r2 > 0.99) d /= sqrt(r2);
+        outPos = ch.origin_type.xyz + ch.axisU_objId.xyz * d.x + ch.axisV_matId.xyz * d.y;
+        outN = normalize(ch.normal_param.xyz);
+    } else {
+        // Sphere equirectangular: origin=center, axisU=basisX*rx, axisV=basisZ*rz, normal=basisY*ry
+        float lon = uv.x * 2.0 * PI;
+        float lat = (uv.y - 0.5) * PI;
+        float cl = cos(lat);
+        vec3 offset = ch.axisU_objId.xyz * (cl * cos(lon))
+                    + ch.normal_param.xyz * sin(lat)
+                    + ch.axisV_matId.xyz * (cl * sin(lon));
+        outPos = ch.origin_type.xyz + offset;
+        outN = normalize(offset);
+    }
+}
+
+// Trace one multi-bounce indirect diffuse path from (p, N)
+vec3 traceIndirectBounce(vec3 p, vec3 N, int maxBounces, inout uint seed, out float outSkyHit) {
+    vec3 rd = sampleCosineHemi(N, rand01(seed), rand01(seed));
+    vec3 ro = p + N * 0.018;
+    vec3 throughput = vec3(1.0);
+    vec3 rad = vec3(0.0);
+    outSkyHit = 0.0;
+
+    for (int b = 0; b < maxBounces; ++b) {
+        HitInfo h = traceSceneEx(ro, rd, MAX_DIST, true);
+        if (h.matId == -1) {
+            if (b == 0) outSkyHit = 1.0;
+            rad += throughput * min(sampleHdri(rd), vec3(10.0));
+            break;
+        }
+
+        vec3 hp = ro + rd * h.t;
+        vec3 hn = h.normal;
+        if (dot(hn, rd) > 0.0) hn = -hn;
+
+        vec3 alb; float rgh = 0.75; float met = 0.0; vec3 em = vec3(0.0);
+        if (h.matId == -2) {
+            evalInfiniteGround(hp, hn, h.t, alb, rgh, met);
+        } else {
+            GpuMaterial m = materials[safeMatId(h.matId)];
+            alb = m.albedo_metallic.rgb;
+            met = clamp(m.albedo_metallic.w, 0.0, 1.0);
+            rgh = clamp(m.pbr_params.x, 0.05, 0.98);
+            int did = int(m.pbr_params.w + 0.5);
+            if (did > 0) evaluateMaterialDetailEx(did, hp, hn, h.t, alb, rgh, met);
+            em = m.emissive_strength.rgb * m.emissive_strength.w;
+        }
+
+        vec3 directDiff = evalLmDirectNEE(hp, hn);
+        vec3 diffAlb = alb * (1.0 - met * 0.85);
+        rad += throughput * (em + diffAlb * directDiff);
+
+        if (b == maxBounces - 1) break;
+
+        rd = sampleCosineHemi(hn, rand01(seed), rand01(seed));
+        ro = hp + hn * 0.018;
+        throughput *= diffAlb;
+        float maxTp = max(throughput.r, max(throughput.g, throughput.b));
+        if (maxTp < 0.02) break;
+    }
+    return min(rad, vec3(14.0));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    int atlasSize = int(ubo.lmReflParams.x + 0.5);
+    if (px.x >= atlasSize || px.y >= atlasSize) return;
+
+    uint chartId = imageLoad(imgLmChartId, px).r;
+    if (chartId == 0xFFFFu) {
+        return;
+    }
+
+    GpuLmChart ch = lmCharts[chartId];
+    int bakePass = int(ubo.lmReflParams.y + 0.5);
+    int raysPerTexel = clamp(int(ubo.lmReflParams.z + 0.5), 4, 64);
+    int maxBounces = clamp(int(ubo.postParams.y + 0.5), 2, 4);
+
+    uint seed = hashU32(uint(px.x) * 1973u + uint(px.y) * 9277u + uint(bakePass) * 26699u + 7919u);
+
+    // Map pixel coordinate to [0, 1] inside chart's inner pixel rect.
+    // Border gutter texels clamp cleanly to [0, 1] -> automatic seamless edge dilation!
+    vec2 rectOrigin = ch.uvRect.xy;
+    vec2 rectSize = max(ch.uvRect.zw, vec2(1.0));
+
+    vec3 accIrr = vec3(0.0);
+    float accSky = 0.0;
+
+    for (int r = 0; r < raysPerTexel; ++r) {
+        // Stratified sub-texel jitter inside inner chart area for anti-aliased crevices
+        vec2 jitter = vec2(rand01(seed) - 0.5, rand01(seed) - 0.5) * 0.8;
+        vec2 uv = clamp((vec2(px) + 0.5 + jitter - rectOrigin) / rectSize, vec2(0.001), vec2(0.999));
+
+        vec3 wp, wn;
+        evalChartSurface(ch, uv, wp, wn);
+
+        float skyHit = 0.0;
+        accIrr += traceIndirectBounce(wp, wn, maxBounces, seed, skyHit);
+        accSky += skyHit;
+    }
+
+    float invN = 1.0 / float(raysPerTexel);
+    vec4 curVal = vec4(accIrr * invN, accSky * invN);
+
+    if (bakePass <= 0) {
+        imageStore(imgLightmap, px, curVal);
+    } else {
+        vec4 prev = imageLoad(imgLightmap, px);
+        float blend = 1.0 / float(bakePass + 1);
+        imageStore(imgLightmap, px, mix(prev, curVal, blend));
+    }
+}

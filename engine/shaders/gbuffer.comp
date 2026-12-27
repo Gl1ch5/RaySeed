@@ -14,6 +14,7 @@ layout(rgba16f, binding = 7)  writeonly uniform image2D gEmissiveCoat;
 layout(r32f,    binding = 11) writeonly uniform image2D gDepth;
 layout(rg16f,   binding = 12) writeonly uniform image2D gMotionVec;
 layout(r16f,    binding = 13) writeonly uniform image2D gReactiveMask;
+layout(rgba16f, binding = 59) writeonly uniform image2D gLightmapUv;
 
 layout(rgba16f, binding = 29) writeonly uniform image2D gRrAlbedo;
 layout(rgba16f, binding = 30) writeonly uniform image2D gRrSpecAlbedo;

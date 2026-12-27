@@ -27,18 +27,19 @@ Clone the low-spec-hybrid branch of https://github.com/Gl1ch5/RaySeed.git (git c
 ## What's New in `low-spec-hybrid` / Что нового в ветке `low-spec-hybrid`
 
 ### English Summary
-- **GPU Multi-Bounce Path-Traced GI Probe Baker (`engine/shaders/gi_bake.comp`, `gi_probe.glsl`):**
-  - Auto-fitted `16 × 8 × 16` (**5,760 probes**, **368 KB** total in `binding 19`) 3D L1 Spherical Harmonics + Chebyshev Visibility probe volume.
-  - Progressively traces 64 multi-bounce PT rays per probe per pass (up to 16 passes = 1,024 PT rays/probe) with Fibonacci sphere sampling, backface inside-wall rejection, and Chebyshev distance moments to prevent light leaking.
-  - **Instant `.rsgi` Disk Cache:** Save and auto-load baked probe volumes alongside any scene (`scene.rsgi`, 368 KB) with scene-hash validation — zero startup bake wait for players.
+- **Per-Texel Multi-Bounce Baked Path-Traced Lightmap (`engine/shaders/lm_bake.comp`):**
+  - Automatically UV2-unwraps and shelf-packs all static scene surfaces (`box` faces, `sphere`, `cylinder`, and active ground) into a **`512×512 RGBA16F` Lightmap Atlas (2 MB VRAM)** with 2 px seamless gutter dilation.
+  - Bakes true multi-bounce indirect diffuse GI (vivid color bleeding, deep crevice occlusion, sky visibility, emissive bounce) directly per surface texel — **0 GI rays/frame at runtime** (single hardware bilinear lookup).
+- **Per-Object & Anchor 360° Parallax-Corrected Baked Path-Traced Reflection Atlas (`engine/shaders/refl_bake.comp`):**
+  - Assigns dedicated `128×128` 360° octahedral multi-bounce PT reflection tiles inside a **`512×512 RGBA16F` Atlas (4×4 = 16 tiles, 2 MB VRAM)** to reflective/glossy objects (automatically skipping `selfObjId` during ray tracing) plus scene-wide local anchors.
+  - Stores `(radiance.rgb, firstHitDistance)` per texel so `hybrid_shade.comp` applies **2-step parallax correction** as the camera moves, blended seamlessly with **20-step SSR** — **0 reflection rays/frame at runtime**.
+- **3D L1 SH Probe Volume Fallback (`engine/shaders/gi_bake.comp`, `gi_probe.glsl`):**
+  - Auto-fitted `24 × 10 × 24` (**5,760 probes**, **368 KB**) 3D L1 Spherical Harmonics + Chebyshev Visibility volume for dynamic/moving objects and distant ground skirts.
+  - **Instant `.rsgi` + `.rslm` Disk Cache:** Save and auto-load baked probes, lightmap, and reflection atlas alongside any scene with scene-hash validation — zero startup bake wait for players.
 - **Hardware Rasterized G-Buffer (`gbuffer_raster.vert`, `gbuffer_raster.frag`):**
-  - Full 6-MRT Vulkan graphics pipeline (`gAlbedoMetal`, `gNormalRough`, `gWorldPosDepth`, `gEmissiveCoat`, `gDepth`, `gMotionVec`) + `D32_SFLOAT` hardware depth buffer with early-Z.
-  - Automatically tessellates `box`, `sphere`, `cylinder`, `glTF/GLB mesh`, and `infiniteGround` primitives — **zero primary SW-BVH rays per pixel** while staying pixel-for-pixel aligned with TAA jitter and motion vectors.
+  - Full 7-MRT Vulkan graphics pipeline (`gAlbedoMetal`, `gNormalRough`, `gWorldPosDepth`, `gEmissiveCoat`, `gDepth`, `gMotionVec`, `gLightmapUv`) + `D32_SFLOAT` hardware depth buffer with early-Z — **0 primary rays per pixel**.
 - **Ultra-Fast Hybrid Real-Time Shading (`engine/shaders/hybrid_shade.comp`):**
-  - **0 GI rays per frame:** O(1) trilinear L1 SH probe lookup with normal/view bias and Chebyshev visibility weighting.
-  - Direct Sun (with TAA-jittered soft penumbra shadows) + top-4 distance-culled local lights with GGX PBR specular.
-  - Fast **6-tap Screen-Space Contact AO (SSAO)** for crisp corner and contact shadows.
-  - Fast **16-step Screen-Space Reflections (SSR)** for smooth, metallic, and clearcoat surfaces with seamless fallback to baked directional SH probes and sky HDRI.
+  - Combines O(1) Baked PT Lightmap + Baked Parallax-Corrected PT Reflections + 20-step SSR + subtle micro-contact SSAO + TAA-jittered soft sun shadows + top-4 local lights with GGX PBR specular.
 - **Built-In Low-Spec Resolution Scaling + CAS Sharpening (`postprocess.comp`):**
   - Works with zero external DLLs/SDKs (`Native AA 100%`, `Quality 67%`, `Balanced 59%`, `Performance 50%`) using bilinear reconstruction and lightweight 5-tap AMD-CAS-style Contrast-Adaptive Sharpening.
   - Skips writing 6 unused DLSS-RR/NRD guide buffers in `gbuffer.comp` when running compute fallback in Hybrid mode.
@@ -46,17 +47,19 @@ Clone the low-spec-hybrid branch of https://github.com/Gl1ch5/RaySeed.git (git c
   - Switch live between **`Baked PT + Hybrid`** and **`Pure Path Tracing`** (`F9` or Studio Controls), re-bake GI (`B`), save `.rsgi` cache, and toggle Hardware Raster G-Buffer / SSAO / SSR / Soft Sun / CAS in real time.
 
 ### Кратко на русском
-- **GPU-запекание многоотскокового Path Tracing GI (`engine/shaders/gi_bake.comp`, `gi_probe.glsl`):**
-  - 3D-сетка `16 × 8 × 16` (**2048 зондов**, всего **368 КБ** в `binding 19`), автоматически подгоняемая под сцену (`fitGiGridToScene`).
-  - Прогрессивная трассировка путей (64 луча/зонд за проход × до 16 проходов = 1024 PT-луча/зонд) с проекцией в **L1 Spherical Harmonics**, отсечением зондов внутри стен и тестом **Chebyshev** против протечек света.
-  - **Мгновенный кэш `.rsgi` на диске:** сохранение и автозагрузка запечённого света рядом со сценой (`scene.rsgi`, 368 КБ) с проверкой хэша сцены.
+- **Попиксельный многоотскоковый Baked Path-Traced Lightmap (`engine/shaders/lm_bake.comp`):**
+  - Автоматическая UV2-развёртка и упаковка (shelf-packing) всех статических поверхностей сцены (`box`, `sphere`, `cylinder` и активная земля) в **`512×512 RGBA16F` атлас (2 МБ VRAM)** с 2 px бесшовным отступом (gutter dilation).
+  - Запекает честные многоотскоковые цветные переотражения (color bleeding), глубокие тени в щелях и видимость неба прямо в тексели — **0 GI-лучей в кадре** (1 аппаратная билинейная выборка).
+- **По-объектный 360° атлас запечённых PT-отражений с параллаксом (`engine/shaders/refl_bake.comp`):**
+  - Каждому отражающему/глянцевому объекту автоматически выделяется персональный `128×128` 360° октаэдральный тайл в **`512×512 RGBA16F` атласе (4×4 = 16 тайлов, 2 МБ VRAM)** — при запекании трассировщик пропускает `selfObjId` и честно просчитывает окружающий мир через Path Tracing, сохраняя `(radiance.rgb, firstHitDistance)`.
+  - При движении камеры `hybrid_shade.comp` применяет **2-ступенчатую параллакс-коррекцию** по глубине хита и смешивает результат с **20-step SSR** — **0 лучей отражений в кадре**.
+- **3D-сетка L1 SH-зондов (`engine/shaders/gi_bake.comp`, `gi_probe.glsl`):**
+  - Автоматически подгоняемый объём `24 × 10 × 24` (**5760 зондов**, **368 КБ**) как бесшовный фолбек для динамических/движущихся объектов и дальней земли.
+  - **Мгновенный кэш `.rsgi` + `.rslm` на диске:** сохранение и автозагрузка зондов, лайтмапа и атласа отражений с проверкой хэша сцены.
 - **Аппаратная растеризация G-буфера (`gbuffer_raster.vert`, `gbuffer_raster.frag`):**
-  - 6-MRT графический пайплайн Vulkan + аппаратный Z-буфер `D32_SFLOAT` (early-Z) с автоматической тесселяцией всех примитивов (`box`, `sphere`, `cylinder`, `glTF/GLB mesh`, `infiniteGround`).
-  - **0 первичных BVH-лучей на пиксель** при полном попиксельном совпадении с TAA-джиттером и векторами движения.
+  - 7-MRT графический пайплайн Vulkan (`gLightmapUv` 7-м таргетом) + аппаратный Z-буфер `D32_SFLOAT` — **0 первичных лучей на пиксель**.
 - **Быстрый гибридный рендер (`engine/shaders/hybrid_shade.comp`):**
-  - **0 лучей на GI в кадре** — трилинейная выборка запечённого PT GI из SH-зондов.
-  - Прямой свет (солнце с мягкой полутенью через TAA + до 4 ближайших локальных источников с GGX PBR).
-  - Быстрый **6-tap Screen-Space Contact AO (SSAO)** и **16-step Screen-Space Reflections (SSR)** с плавным фолбеком в направленные SH-зонды и HDRI-небо.
+  - Сочетает O(1) Baked PT Lightmap + Baked Parallax-Corrected PT Reflections + 20-step SSR + мягкие тени солнца (TAA) + до 4 локальных источников с GGX PBR.
 - **Встроенный апскейлинг + CAS-шарпенинг без внешних DLL:**
   - Пресеты разрешения (`Native AA 100%`, `Quality 67%`, `Balanced 59%`, `Performance 50%`) работают прямо со встроенным `TAA (Built-in)` и 5-tap CAS-шарпенингом в `postprocess.comp`.
 - **Управление в Studio Controls (ImGui) и горячие клавиши:**

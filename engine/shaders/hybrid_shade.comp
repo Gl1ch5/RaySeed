@@ -3,14 +3,20 @@
 #include "common.glsl"
 #include "gi_probe.glsl"
 
-// RaySeed Low-Spec Hybrid — Baked Path-Traced GI + Real-Time Hybrid Shading
-// Designed for very weak PCs (Intel HD/UHD, Vega iGPU, GT 1030 / GTX 750 Ti):
+// RaySeed Low-Spec Hybrid — Full-Res Baked Path-Traced Lightmap + Per-Object Baked PT Reflections
+// Designed for very weak PCs (Intel HD/UHD, Vega iGPU, GT 710/1030, GTX 750 Ti):
 //   - Direct Sun + Top-4 Local Lights (GGX PBR + TAA-jittered soft sun shadow)
-//   - Multi-Bounce Indirect Diffuse GI from Baked PT L1 SH Probe Grid (ZERO GI rays!)
-//   - Fast 12-tap Screen-Space Contact AO + Short-Range SSGI Color Bleeding (0 BVH rays!)
-//   - Fast 20-step Roughness-Aware Glossy SSR (roughness < 0.68) for metallic/glossy/semi-matte
-//     surfaces with smooth fallback to Baked Directional Probe SH + Sky HDRI
+//   - Per-Texel Baked Multi-Bounce Path-Traced Indirect GI Lightmap (uLightmap, O(1), 0 GI rays!)
+//     with automatic fallback to 24x10x24 3D SH Probe Volume for dynamic objects
+//   - Per-Object & Local Anchor 360-deg Parallax-Corrected Baked PT Reflections (uReflAtlas, O(1))
+//     blended with 20-step Glossy SSR for razor-sharp near-field reflections
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct GpuReflProbe {
+    vec4 pos_radius;   // xyz = probe/object world center, w = influence radius
+    vec4 boxMin_objId; // xyz = parallax AABB min, w = selfObjId (>=0 for dedicated object probe)
+    vec4 boxMax_tile;  // xyz = parallax AABB max, w = tile index (0..15)
+};
 
 layout(rgba16f, binding = 4)  readonly  uniform image2D gAlbedoMetal;
 layout(rgba16f, binding = 5)  readonly  uniform image2D gNormalRough;
@@ -21,6 +27,11 @@ layout(r32f,    binding = 11) readonly  uniform image2D gDepth;
 layout(rgba16f, binding = 21) writeonly uniform image2D imgHdrInput;
 layout(r16f,    binding = 33) writeonly uniform image2D gSpecHitDist;
 layout(rgba16f, binding = 49) readonly  uniform image2D imgTaaHistIn;
+
+layout(binding = 54) uniform sampler2D uLightmap;
+layout(std430, binding = 55) readonly buffer ReflProbeBuffer { GpuReflProbe reflProbes[]; };
+layout(binding = 57) uniform sampler2D uReflAtlas;
+layout(rgba16f, binding = 59) readonly  uniform image2D gLightmapUv;
 
 float ignNoise(vec2 p, uint frame) {
     vec2 pf = p + 5.588238 * float(frame & 255u);
@@ -35,48 +46,100 @@ vec2 projectWorldToUv(vec3 worldPos, out float outLinearZ) {
     return vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
 }
 
-// Fast 12-tap Screen-Space Contact AO + Short-Range SSGI Color Bleeding (0 BVH rays!)
-// Replaces the occluded near-field solid angle with actual bounced radiance from nearby surfaces.
-void computeFastSSAOAndSSGI(ivec2 px, ivec2 dims, vec3 p, vec3 N, float linearDist, uint frame,
-                            out float outAO, out vec3 outSSGI) {
-    float aoRadiusPx = clamp(26.0 / max(linearDist, 0.5), 4.0, 26.0);
-    float giRadiusPx = clamp(72.0 / max(linearDist, 0.5), 10.0, 72.0);
+// Unit 3D direction -> Octahedral [0, 1]^2
+vec2 octEncodeDir(vec3 n) {
+    n /= (abs(n.x) + abs(n.y) + abs(n.z) + 1e-6);
+    if (n.z < 0.0) {
+        vec2 sgn = vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * sgn;
+    }
+    return n.xy * 0.5 + 0.5;
+}
+
+vec4 sampleReflTile(int tileIdx, vec3 dir) {
+    const float kGridDim = 4.0;
+    const float kTilePx = 128.0;
+    int tx = tileIdx & 3;
+    int ty = tileIdx >> 2;
+    vec2 localUv = octEncodeDir(normalize(dir));
+    // Inset half-texel to avoid tile-edge bleeding in atlas
+    localUv = clamp(localUv, vec2(0.5 / kTilePx), vec2(1.0 - 0.5 / kTilePx));
+    vec2 atlasUv = (vec2(float(tx), float(ty)) + localUv) / kGridDim;
+    return texture(uReflAtlas, atlasUv);
+}
+
+// Sample Per-Object / Local Parallax-Corrected Baked Path-Traced Reflection Atlas
+bool sampleBakedPtReflection(vec3 p, vec3 R, float rough, int objId, out vec3 outRefl) {
+    outRefl = vec3(0.0);
+    int probeCount = int(ubo.lmReflParams.w + 0.5);
+    if (probeCount <= 0) return false;
+
+    int bestIdx = -1;
+    float bestDist2 = 1e20;
+
+    // 1. Prefer dedicated baked PT reflection map for this specific object (selfObjId == objId)
+    for (int i = 0; i < probeCount && i < 16; ++i) {
+        int sObj = int(reflProbes[i].boxMin_objId.w + (reflProbes[i].boxMin_objId.w >= 0.0 ? 0.5 : -0.5));
+        if (objId >= 0 && sObj == objId) {
+            bestIdx = i;
+            break;
+        }
+        vec3 d = p - reflProbes[i].pos_radius.xyz;
+        float d2 = dot(d, d);
+        if (d2 < bestDist2) {
+            bestDist2 = d2;
+            bestIdx = i;
+        }
+    }
+    if (bestIdx < 0) return false;
+
+    GpuReflProbe pr = reflProbes[bestIdx];
+    int tileIdx = int(pr.boxMax_tile.w + 0.5);
+    vec3 probePos = pr.pos_radius.xyz;
+
+    // 2-step distance parallax correction: warp reflection ray R from pixel p into probe's 360-deg map
+    vec4 firstSample = sampleReflTile(tileIdx, R);
+    float hitDist = clamp(firstSample.a, 0.35, 50.0);
+    vec3 virtualHit = p + R * hitDist;
+    vec3 correctedDir = normalize(virtualHit - probePos);
+
+    if (rough < 0.14) {
+        outRefl = sampleReflTile(tileIdx, correctedDir).rgb;
+    } else {
+        // 4-tap roughness-aware prefilter in baked PT reflection map (smooth glossy reflections!)
+        vec3 T, B;
+        buildBasis(correctedDir, T, B);
+        float spread = rough * rough * 0.32;
+        vec3 c0 = sampleReflTile(tileIdx, normalize(correctedDir + T * spread)).rgb;
+        vec3 c1 = sampleReflTile(tileIdx, normalize(correctedDir - T * spread)).rgb;
+        vec3 c2 = sampleReflTile(tileIdx, normalize(correctedDir + B * spread)).rgb;
+        vec3 c3 = sampleReflTile(tileIdx, normalize(correctedDir - B * spread)).rgb;
+        outRefl = 0.25 * (c0 + c1 + c2 + c3);
+    }
+    return true;
+}
+
+// Fast 8-tap Screen-Space Contact AO (used for dynamic objects on 3D probes + subtle micro-AO)
+float computeFastSSAO(ivec2 px, ivec2 dims, vec3 p, vec3 N, float linearDist, uint frame) {
+    float radiusPx = clamp(26.0 / max(linearDist, 0.5), 4.0, 26.0);
     float angleBase = ignNoise(vec2(px), frame) * 2.0 * PI;
     float occ = 0.0;
-    vec3 ssgiSum = vec3(0.0);
-    const int kTaps = 12;
+    const int kTaps = 8;
     for (int i = 0; i < kTaps; ++i) {
         float ang = angleBase + float(i) * (2.0 * PI / float(kTaps));
-        float u = fract(float(i) * 0.6180339 + 0.17);
-        // Inner 6 taps sample contact AO + tight bounce; outer 6 taps sample wider color bleeding
-        bool isOuter = (i >= 6);
-        float rad = isOuter ? (giRadiusPx * (0.35 + 0.65 * u))
-                            : (aoRadiusPx * (0.35 + 0.65 * u));
+        float rad = radiusPx * (0.35 + 0.65 * fract(float(i) * 0.6180339 + 0.17));
         ivec2 q = clamp(px + ivec2(round(vec2(cos(ang), sin(ang)) * rad)), ivec2(0), dims - 1);
         vec4 qPosD = imageLoad(gWorldPosDepth, q);
         if (qPosD.w < 0.0) continue;
         vec3 diff = qPosD.xyz - p;
         float dist = length(diff);
-        if (dist <= 0.02) continue;
-        vec3 dir = diff / dist;
-        float nd = dot(N, dir);
-        if (nd <= 0.04) continue;
-
-        if (!isOuter && dist < 2.2) {
+        if (dist > 0.02 && dist < 2.2) {
+            float nd = dot(N, diff / dist);
             float rangeFade = 1.0 - smoothstep(0.35, 2.2, dist);
             occ += clamp(nd - 0.12, 0.0, 1.0) * rangeFade;
         }
-        if (frame > 0u && dist < 4.5) {
-            vec3 qN = normalize(imageLoad(gNormalRough, q).xyz);
-            float qFacing = max(dot(qN, -dir), 0.12);
-            float giFade = (1.0 - smoothstep(0.25, 4.5, dist)) / (1.0 + dist * dist * 0.25);
-            vec3 qCol = min(imageLoad(imgTaaHistIn, q).rgb, vec3(8.0));
-            ssgiSum += qCol * nd * qFacing * giFade;
-        }
     }
-    outAO = 1.0 - clamp((occ / 6.0) * 1.65, 0.0, 0.78);
-    // Physically bounded near-field diffuse bounce (matches multi-bounce energy without feedback)
-    outSSGI = min((ssgiSum / float(kTaps)) * 1.65, vec3(3.5));
+    return 1.0 - clamp((occ / float(kTaps)) * 1.65, 0.0, 0.78);
 }
 
 // Fast 20-step Roughness-Aware Screen-Space Reflections (SSR) against gWorldPosDepth + previous frame HDR
@@ -85,7 +148,6 @@ bool traceFastSSR(vec3 p, vec3 N, vec3 R, float rough, ivec2 dims, float j1, flo
     outColor = vec3(0.0);
     outFade = 0.0;
 
-    // Roughness-scaled cone jitter so TAA resolves soft glossy reflections on semi-matte floors/walls
     vec3 rayR = R;
     if (rough > 0.08) {
         vec3 rT, rB;
@@ -114,7 +176,6 @@ bool traceFastSSR(vec3 p, vec3 N, vec3 R, float rough, ivec2 dims, float j1, flo
             float dz = rayZ - sceneZ;
             float thickness = max(0.20, stepLen * 0.85);
             if (dz > 0.02 && dz < thickness) {
-                // 3-step binary refinement for crisp reflections
                 vec3 lo = currPos - rayR * stepLen;
                 vec3 hi = currPos;
                 for (int b = 0; b < 3; ++b) {
@@ -140,7 +201,7 @@ bool traceFastSSR(vec3 p, vec3 N, vec3 R, float rough, ivec2 dims, float j1, flo
             }
         }
         currPos += rayR * stepLen;
-        stepLen *= 1.10; // gently grow step size with distance
+        stepLen *= 1.10;
     }
     return false;
 }
@@ -160,7 +221,6 @@ void evalHybridDirect(vec3 p, vec3 N, vec3 V, vec3 F0, float rough,
     if (ndl > 0.001) {
         vec3 shadowDir = sunDir;
         if (softSun) {
-            // Subtle solar-disc angular jitter (~0.5 deg) -> soft penumbra shadows via TAA!
             vec3 sT, sB;
             buildBasis(sunDir, sT, sB);
             float rad = 0.009 * sqrt(j1);
@@ -177,7 +237,6 @@ void evalHybridDirect(vec3 p, vec3 N, vec3 V, vec3 F0, float rough,
         }
     }
 
-    // Distance-culled local lights (cap active shadow traces at 4 closest visible lights for weak GPUs)
     int lCount = int(ubo.renderParams.w);
     int traced = 0;
     for (int li = 0; li < lCount && traced < 4; ++li) {
@@ -236,6 +295,7 @@ void main() {
     vec4 albMet = imageLoad(gAlbedoMetal, px);
     vec4 nrmRgh = imageLoad(gNormalRough, px);
     vec4 emCoat = imageLoad(gEmissiveCoat, px);
+    vec4 lmInfo = imageLoad(gLightmapUv, px);
 
     vec3 p = posDepth.xyz;
     vec3 N = normalize(nrmRgh.xyz);
@@ -246,11 +306,14 @@ void main() {
     vec3 V = normalize(ubo.camPos_fov.xyz - p);
     vec3 R = reflect(-V, N);
     uint frame = uint(ubo.camForward_frame.w);
+    int objId = int(lmInfo.w + (lmInfo.w >= 0.0 ? 0.5 : -0.5));
 
     int hFlags = int(ubo.giGridDims_flags.w + 0.5);
     bool ssrEnabled    = ((hFlags & 2) != 0);
     bool ssaoEnabled   = ((hFlags & 4) != 0);
     bool softSunShadow = ((hFlags & 8) != 0);
+    bool lmValid       = ((hFlags & 64) != 0);
+    bool reflValid     = ((hFlags & 128) != 0);
 
     float j1 = ignNoise(vec2(px), frame);
     float j2 = ignNoise(vec2(px) + vec2(17.0, 31.0), frame);
@@ -263,24 +326,43 @@ void main() {
     vec3 F = F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(1.0 - NdotV, 5.0);
     vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
 
-    // 1. Baked Multi-Bounce Path-Traced GI (O(1) probe grid lookup — ZERO GI rays!)
+    // 1. Per-Texel Baked Path-Traced Lightmap (exact multi-bounce GI & crevice AO!)
+    //    Falls back seamlessly to 24x10x24 3D SH Probe Volume for dynamic objects.
     vec3 bakedDiffGI, bakedGlossyGI;
     float skyVis;
-    sampleBakedGiVolume(p, N, V, bakedDiffGI, bakedGlossyGI, skyVis);
-
-    // 2. Fast Screen-Space Contact AO + Short-Range SSGI Color Bleeding (0 BVH rays!)
     float ao = 1.0;
-    vec3 ssgiBounce = vec3(0.0);
-    if (ssaoEnabled) {
-        computeFastSSAOAndSSGI(px, dims, p, N, linearDist, frame, ao, ssgiBounce);
+
+    if (lmValid && lmInfo.z > 0.5) {
+        vec4 lmSample = texture(uLightmap, lmInfo.xy);
+        bakedDiffGI = lmSample.rgb;
+        skyVis = clamp(lmSample.a, 0.0, 1.0);
+        bakedGlossyGI = bakedDiffGI;
+        // Lightmap already contains exact Path-Traced crevice occlusion; keep only subtle micro-contact AO
+        if (ssaoEnabled) {
+            ao = mix(1.0, computeFastSSAO(px, dims, p, N, linearDist, frame), 0.25);
+        }
+    } else {
+        sampleBakedGiVolume(p, N, V, bakedDiffGI, bakedGlossyGI, skyVis);
+        if (ssaoEnabled) {
+            ao = computeFastSSAO(px, dims, p, N, linearDist, frame);
+        }
     }
 
-    vec3 diffGI = (bakedDiffGI * ao + ssgiBounce) * ubo.skyTop_giStrength.w;
+    vec3 diffGI = bakedDiffGI * ao * ubo.skyTop_giStrength.w;
 
-    // 3. Hybrid Specular IBL + Roughness-Aware Glossy SSR (up to roughness 0.68)
+    // 2. Per-Object Parallax-Corrected Baked Path-Traced Reflections + Glossy SSR
     vec3 skyRefl = min(sampleHdri(R), vec3(8.0)) * skyVis;
     vec3 envSpec = mix(skyRefl, bakedGlossyGI, clamp(rough * 0.85 + (1.0 - skyVis) * 0.7, 0.0, 0.95));
-    // Specular occlusion from AO + roughness (Lagarde & de Rousiers)
+
+    if (reflValid) {
+        vec3 ptRefl;
+        if (sampleBakedPtReflection(p, R, rough, objId, ptRefl)) {
+            // Blend baked 360-deg PT reflection smoothly based on surface glossiness
+            float reflWeight = 1.0 - smoothstep(0.55, 0.92, rough);
+            envSpec = mix(envSpec, ptRefl, reflWeight);
+        }
+    }
+
     float specAO = clamp(pow(NdotV + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
     vec3 specRefl = envSpec * specAO;
 
@@ -295,11 +377,10 @@ void main() {
 
     vec3 hdr = albedo * kD * (directDiff + diffGI) + directSpec * ubo.worldParams.z + specRefl * F + emissive;
 
-    // Optional clearcoat using hybrid SSR + probe/sky reflection (zero extra BVH rays!)
     if (emCoat.a > 1.5) {
         float coatStr = clamp(emCoat.a - 2.0, 0.0, 1.0);
         float coatF = (0.04 + 0.96 * pow(1.0 - NdotV, 5.0)) * coatStr;
-        vec3 coatRefl = mix(bakedGlossyGI, skyRefl, skyVis);
+        vec3 coatRefl = envSpec;
         if (ssrEnabled && frame > 0u) {
             vec3 cSsr;
             float cFade;

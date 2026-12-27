@@ -57,7 +57,7 @@ mkdir -p "$SCRIPT_DIR/shaders/rt"
 SHADERS=(
     gbuffer.comp
     pathtrace.comp
-    gi_bake.comp
+    gi_bake.comp lm_bake.comp refl_bake.comp
     hybrid_shade.comp
     pt_denoise.comp
     nrd_composite.comp

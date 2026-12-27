@@ -206,6 +206,8 @@ public:
     VkPipeline pipeGBuffer = VK_NULL_HANDLE;
     VkPipeline pipePathTrace = VK_NULL_HANDLE;
     VkPipeline pipeGiBake = VK_NULL_HANDLE;
+    VkPipeline pipeLmBake = VK_NULL_HANDLE;
+    VkPipeline pipeReflBake = VK_NULL_HANDLE;
     VkPipeline pipeHybrid = VK_NULL_HANDLE;
 
     // Low-Spec Baked Path Tracing + Hybrid Real-Time State
@@ -222,6 +224,18 @@ public:
         Vec4 uv_flags;
     };
     GpuImage gRasterZ;
+    GpuImage gLightmapUv;
+    GpuImage imgLightmap;
+    GpuImage imgReflAtlas;
+    GpuImage imgLmChartId;
+    VkSampler atlasSampler = VK_NULL_HANDLE;
+    GpuBuffer lmChartBuf;
+    GpuBuffer reflProbeBuf;
+    uint32_t lmChartCount = 0;
+    uint32_t reflProbeCount = 0;
+    int lmBakeRaysPerTexel = 16;
+    bool lmBakedValid = false;
+    bool reflBakedValid = false;
     VkRenderPass rasterRenderPass = VK_NULL_HANDLE;
     VkFramebuffer rasterFramebuffer = VK_NULL_HANDLE;
     VkPipeline pipeGBufferRaster = VK_NULL_HANDLE;
@@ -770,17 +784,18 @@ public:
 
     void ensureRasterRenderPass() {
         if (rasterRenderPass != VK_NULL_HANDLE) return;
-        VkFormat colorFmts[6] = {
+        VkFormat colorFmts[7] = {
             VK_FORMAT_R16G16B16A16_SFLOAT, // 0: gAlbedoMetal
             VK_FORMAT_R16G16B16A16_SFLOAT, // 1: gNormalRough
             VK_FORMAT_R32G32B32A32_SFLOAT, // 2: gWorldPosDepth
             VK_FORMAT_R16G16B16A16_SFLOAT, // 3: gEmissiveCoat
             VK_FORMAT_R32_SFLOAT,          // 4: gDepth
-            VK_FORMAT_R16G16_SFLOAT        // 5: gMotionVec
+            VK_FORMAT_R16G16_SFLOAT,       // 5: gMotionVec
+            VK_FORMAT_R16G16B16A16_SFLOAT  // 6: gLightmapUv (xy=lmUV, z=hasLm, w=objId)
         };
-        VkAttachmentDescription atts[7]{};
-        VkAttachmentReference colorRefs[6]{};
-        for (int i = 0; i < 6; ++i) {
+        VkAttachmentDescription atts[8]{};
+        VkAttachmentReference colorRefs[7]{};
+        for (int i = 0; i < 7; ++i) {
             atts[i].format = colorFmts[i];
             atts[i].samples = VK_SAMPLE_COUNT_1_BIT;
             atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -791,19 +806,19 @@ public:
             atts[i].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
             colorRefs[i] = {uint32_t(i), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
         }
-        atts[6].format = VK_FORMAT_D32_SFLOAT;
-        atts[6].samples = VK_SAMPLE_COUNT_1_BIT;
-        atts[6].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        atts[6].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        atts[6].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        atts[6].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        atts[6].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        atts[6].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        VkAttachmentReference depthRef{6, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        atts[7].format = VK_FORMAT_D32_SFLOAT;
+        atts[7].samples = VK_SAMPLE_COUNT_1_BIT;
+        atts[7].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        atts[7].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        atts[7].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        atts[7].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        atts[7].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        atts[7].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference depthRef{7, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
 
         VkSubpassDescription sub{};
         sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-        sub.colorAttachmentCount = 6;
+        sub.colorAttachmentCount = 7;
         sub.pColorAttachments = colorRefs;
         sub.pDepthStencilAttachment = &depthRef;
 
@@ -816,7 +831,7 @@ public:
         dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 
         VkRenderPassCreateInfo rpci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
-        rpci.attachmentCount = 7;
+        rpci.attachmentCount = 8;
         rpci.pAttachments = atts;
         rpci.subpassCount = 1;
         rpci.pSubpasses = &sub;
@@ -831,14 +846,14 @@ public:
             rasterFramebuffer = VK_NULL_HANDLE;
         }
         ensureRasterRenderPass();
-        if (!rasterRenderPass || !gRasterZ.view) return;
-        VkImageView views[7] = {
+        if (!rasterRenderPass || !gRasterZ.view || !gLightmapUv.view) return;
+        VkImageView views[8] = {
             gAlbedoMetal.view, gNormalRough.view, gWorldPosDepth.view,
-            gEmissiveCoat.view, gDepth.view, gMotionVec.view, gRasterZ.view
+            gEmissiveCoat.view, gDepth.view, gMotionVec.view, gLightmapUv.view, gRasterZ.view
         };
         VkFramebufferCreateInfo fbci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
         fbci.renderPass = rasterRenderPass;
-        fbci.attachmentCount = 7;
+        fbci.attachmentCount = 8;
         fbci.pAttachments = views;
         fbci.width = renderW;
         fbci.height = renderH;
@@ -919,13 +934,13 @@ public:
         dss.depthWriteEnable = VK_TRUE;
         dss.depthCompareOp = VK_COMPARE_OP_LESS;
 
-        VkPipelineColorBlendAttachmentState cbAtts[6]{};
-        for (int i = 0; i < 6; ++i) {
+        VkPipelineColorBlendAttachmentState cbAtts[7]{};
+        for (int i = 0; i < 7; ++i) {
             cbAtts[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                                        VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
         }
         VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-        cb.attachmentCount = 6;
+        cb.attachmentCount = 7;
         cb.pAttachments = cbAtts;
 
         VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
@@ -953,6 +968,154 @@ public:
         return true;
     }
 
+    void uploadImageBufferRaw(GpuImage& dstImg, const void* data, VkDeviceSize byteSize, uint32_t w, uint32_t h) {
+        if (!dstImg.image || !data || byteSize == 0) return;
+        VkMemoryPropertyFlags hostProps = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        GpuBuffer stg;
+        if (!createBuffer(stg, byteSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hostProps)) return;
+        std::memcpy(stg.mapped, data, byteSize);
+
+        vk.vkDeviceWaitIdle(device);
+        VkCommandBuffer tmpCmd = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = cmdPool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        vk.vkAllocateCommandBuffers(device, &cai, &tmpCmd);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk.vkBeginCommandBuffer(tmpCmd, &bi);
+
+        transitionImage(tmpCmd, dstImg.image, dstImg.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferImageCopy reg{};
+        reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        reg.imageExtent = {w, h, 1};
+        vk.vkCmdCopyBufferToImage(tmpCmd, stg.buffer, dstImg.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+        transitionImage(tmpCmd, dstImg.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        dstImg.layout = VK_IMAGE_LAYOUT_GENERAL;
+
+        vk.vkEndCommandBuffer(tmpCmd);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &tmpCmd;
+        vk.vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+        vk.vkQueueWaitIdle(queue);
+        vk.vkFreeCommandBuffers(device, cmdPool, 1, &tmpCmd);
+        destroyBuffer(stg);
+    }
+
+    bool readbackImageBufferRaw(GpuImage& srcImg, std::vector<uint8_t>& outBytes, uint32_t w, uint32_t h, uint32_t bpp) {
+        if (!srcImg.image) return false;
+        VkDeviceSize byteSize = VkDeviceSize(w) * h * bpp;
+        VkMemoryPropertyFlags hostProps = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        GpuBuffer stg;
+        if (!createBuffer(stg, byteSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hostProps)) return false;
+
+        vk.vkDeviceWaitIdle(device);
+        VkCommandBuffer tmpCmd = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = cmdPool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        vk.vkAllocateCommandBuffers(device, &cai, &tmpCmd);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk.vkBeginCommandBuffer(tmpCmd, &bi);
+
+        transitionImage(tmpCmd, srcImg.image, srcImg.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferImageCopy reg{};
+        reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        reg.imageExtent = {w, h, 1};
+        vk.vkCmdCopyImageToBuffer(tmpCmd, srcImg.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stg.buffer, 1, &reg);
+        transitionImage(tmpCmd, srcImg.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        srcImg.layout = VK_IMAGE_LAYOUT_GENERAL;
+
+        vk.vkEndCommandBuffer(tmpCmd);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &tmpCmd;
+        vk.vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+        vk.vkQueueWaitIdle(queue);
+        vk.vkFreeCommandBuffers(device, cmdPool, 1, &tmpCmd);
+
+        outBytes.resize(size_t(byteSize));
+        std::memcpy(outBytes.data(), stg.mapped, size_t(byteSize));
+        destroyBuffer(stg);
+        return true;
+    }
+
+    void buildReflProbes(const std::vector<GpuObject>& objs, const std::vector<GpuMaterial>& mats) {
+        std::vector<GpuReflProbe> probes;
+        probes.reserve(REFL_MAX_PROBES);
+
+        // 1. Dedicated per-object 360° PT reflection probes for reflective / glossy objects
+        struct Cand { uint32_t oi; float score; Vec3 center; Vec3 halfE; };
+        std::vector<Cand> cands;
+        for (uint32_t oi = 0; oi < objs.size(); ++oi) {
+            const GpuObject& o = objs[oi];
+            int mid = int(o.rot_matId.w + 0.5f);
+            if (mid < 0 || mid >= int(mats.size())) continue;
+            float met = mats[mid].albedo_metallic.w;
+            float rgh = mats[mid].pbr_params.x;
+            if (met > 0.25f || rgh < 0.45f) {
+                Vec3 he(std::max(o.size_param.x, 0.25f), std::max(o.size_param.y, 0.25f), std::max(o.size_param.z, 0.25f));
+                float vol = he.x * he.y * he.z;
+                float glossScore = (1.0f - rgh) * 2.0f + met * 1.5f;
+                cands.push_back({oi, glossScore * (1.0f + std::cbrt(vol)),
+                                 Vec3(o.pos_type.x, o.pos_type.y, o.pos_type.z), he});
+            }
+        }
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.score > b.score; });
+
+        // Reserve up to 12 dedicated per-object reflection tiles, leaving >= 4 for scene anchors
+        size_t maxObjProbes = std::min<size_t>(cands.size(), REFL_MAX_PROBES - 4);
+        for (size_t i = 0; i < maxObjProbes; ++i) {
+            const auto& c = cands[i];
+            GpuReflProbe pr{};
+            float rad = std::max(std::max(c.halfE.x, c.halfE.y), c.halfE.z) + 6.0f;
+            pr.pos_radius = Vec4(c.center, rad);
+            pr.boxMin_objId = Vec4(c.center - Vec3(18.0f, 8.0f, 18.0f), float(c.oi));
+            pr.boxMax_tile  = Vec4(c.center + Vec3(18.0f, 14.0f, 18.0f), float(probes.size()));
+            probes.push_back(pr);
+        }
+
+        // 2. Scene-wide local reflection anchors (center + 4 quadrants) so every surface gets parallax-corrected PT reflections
+        Vec3 gMin = giGridMin;
+        Vec3 gMax = giGridMin + Vec3(giGridStep.x * float(GI_GRID_X - 1),
+                                     giGridStep.y * float(GI_GRID_Y - 1),
+                                     giGridStep.z * float(GI_GRID_Z - 1));
+        Vec3 gCtr = (gMin + gMax) * 0.5f;
+        Vec3 gExt = (gMax - gMin) * 0.5f;
+        float anchorY = std::max(gMin.y + 1.8f, 1.8f);
+        Vec3 anchors[5] = {
+            Vec3(gCtr.x, anchorY, gCtr.z),
+            Vec3(gCtr.x - gExt.x * 0.45f, anchorY, gCtr.z - gExt.z * 0.45f),
+            Vec3(gCtr.x + gExt.x * 0.45f, anchorY, gCtr.z - gExt.z * 0.45f),
+            Vec3(gCtr.x - gExt.x * 0.45f, anchorY, gCtr.z + gExt.z * 0.45f),
+            Vec3(gCtr.x + gExt.x * 0.45f, anchorY, gCtr.z + gExt.z * 0.45f)
+        };
+        for (int a = 0; a < 5 && probes.size() < REFL_MAX_PROBES; ++a) {
+            GpuReflProbe pr{};
+            pr.pos_radius = Vec4(anchors[a], std::max(gExt.x, gExt.z) + 12.0f);
+            pr.boxMin_objId = Vec4(gMin - Vec3(4.0f, 2.0f, 4.0f), -1.0f);
+            pr.boxMax_tile  = Vec4(gMax + Vec3(4.0f, 8.0f, 4.0f), float(probes.size()));
+            probes.push_back(pr);
+        }
+
+        reflProbeCount = uint32_t(probes.size());
+        if (reflProbeBuf.mapped && !probes.empty()) {
+            std::memcpy(reflProbeBuf.mapped, probes.data(), probes.size() * sizeof(GpuReflProbe));
+        }
+    }
+
     void rebuildRasterMesh(const Scene& scene, const std::vector<GpuObject>& objs, const EnvironmentDef& env) {
         std::vector<RasterVertex> verts;
         std::vector<uint32_t> indices;
@@ -971,15 +1134,30 @@ public:
                     r20 * v.x + r21 * v.y + r22 * v.z};
         };
 
-        auto emitTri = [&](const Vec3& p0, const Vec3& p1, const Vec3& p2,
-                           const Vec3& n0, const Vec3& n1, const Vec3& n2,
-                           float matId, float objId) {
-            uint32_t base = uint32_t(verts.size());
-            verts.push_back({Vec4(p0, matId), Vec4(n0, objId), Vec4(0, 0, 0, 0)});
-            verts.push_back({Vec4(p1, matId), Vec4(n1, objId), Vec4(1, 0, 0, 0)});
-            verts.push_back({Vec4(p2, matId), Vec4(n2, objId), Vec4(0, 1, 0, 0)});
-            indices.push_back(base); indices.push_back(base + 1); indices.push_back(base + 2);
+        // ---- Pass A: Collect UV2 Lightmap Charts for all parametric objects + central ground ----
+        struct ChartReq {
+            GpuLmChart chart;
+            float worldW;
+            float worldH;
+            int pxX = 0, pxY = 0, pxW = 4, pxH = 4;
+            bool packed = false;
         };
+        std::vector<ChartReq> reqs;
+        reqs.reserve(objs.size() * 6 + 4);
+
+        // Map (objId, subChart) -> index in reqs
+        std::vector<int> boxChartIdx(objs.size() * 6, -1);
+        std::vector<int> sphereChartIdx(objs.size(), -1);
+        std::vector<int> cylChartIdx(objs.size() * 3, -1); // 0=side, 1=top, 2=bot
+        int groundChartIdx = -1;
+
+        static const Vec3 faceN[6] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+        static const Vec3 faceU[6] = {{0,0,-1},{0,0,1},{1,0,0},{1,0,0},{1,0,0},{-1,0,0}};
+        static const Vec3 faceV[6] = {{0,1,0},{0,1,0},{0,0,-1},{0,0,1},{0,1,0},{0,1,0}};
+        const float PI_F = 3.14159265f;
+
+        Vec3 sceneMin{ 1e6f,  1e6f,  1e6f};
+        Vec3 sceneMax{-1e6f, -1e6f, -1e6f};
 
         for (size_t oi = 0; oi < objs.size(); ++oi) {
             const GpuObject& o = objs[oi];
@@ -990,11 +1168,234 @@ public:
             float matId = o.rot_matId.w;
             float objId = float(oi);
 
+            sceneMin.x = std::min(sceneMin.x, center.x - std::min(halfE.x, 25.0f));
+            sceneMin.z = std::min(sceneMin.z, center.z - std::min(halfE.z, 25.0f));
+            sceneMax.x = std::max(sceneMax.x, center.x + std::min(halfE.x, 25.0f));
+            sceneMax.z = std::max(sceneMax.z, center.z + std::min(halfE.z, 25.0f));
+
+            if (reqs.size() >= LM_MAX_CHARTS - 8) continue;
+
             if (ptype == 0) {
-                // Box (6 faces x 2 triangles)
-                static const Vec3 faceN[6] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
-                static const Vec3 faceU[6] = {{0,0,-1},{0,0,1},{1,0,0},{1,0,0},{1,0,0},{-1,0,0}};
-                static const Vec3 faceV[6] = {{0,1,0},{0,1,0},{0,0,-1},{0,0,1},{0,1,0},{0,1,0}};
+                for (int f = 0; f < 6; ++f) {
+                    Vec3 n = normalize(rotVec(faceN[f], rot));
+                    auto corner = [&](float su, float sv) {
+                        Vec3 l = faceN[f] + faceU[f] * su + faceV[f] * sv;
+                        Vec3 s(l.x * halfE.x, l.y * halfE.y, l.z * halfE.z);
+                        return center + rotVec(s, rot);
+                    };
+                    Vec3 c00 = corner(-1, -1);
+                    Vec3 c10 = corner( 1, -1);
+                    Vec3 c01 = corner(-1,  1);
+                    Vec3 axU = c10 - c00;
+                    Vec3 axV = c01 - c00;
+                    float wW = std::max(length(axU), 0.1f);
+                    float wH = std::max(length(axV), 0.1f);
+
+                    ChartReq cr{};
+                    cr.chart.origin_type = Vec4(c00, 0.0f);
+                    cr.chart.axisU_objId = Vec4(axU, objId);
+                    cr.chart.axisV_matId = Vec4(axV, matId);
+                    cr.chart.normal_param = Vec4(n, 0.0f);
+                    cr.worldW = wW;
+                    cr.worldH = wH;
+                    boxChartIdx[oi * 6 + f] = int(reqs.size());
+                    reqs.push_back(cr);
+                }
+            } else if (ptype == 1) {
+                float rad = std::max(halfE.x, 0.1f);
+                Vec3 bx = rotVec(Vec3(1, 0, 0), rot) * rad;
+                Vec3 by = rotVec(Vec3(0, 1, 0), rot) * rad;
+                Vec3 bz = rotVec(Vec3(0, 0, 1), rot) * rad;
+                ChartReq cr{};
+                cr.chart.origin_type = Vec4(center, 3.0f);
+                cr.chart.axisU_objId = Vec4(bx, objId);
+                cr.chart.axisV_matId = Vec4(bz, matId);
+                cr.chart.normal_param = Vec4(by, rad);
+                cr.worldW = 2.0f * PI_F * rad;
+                cr.worldH = PI_F * rad;
+                sphereChartIdx[oi] = int(reqs.size());
+                reqs.push_back(cr);
+            } else if (ptype == 2) {
+                float rad = std::max(halfE.x, 0.1f);
+                float hh  = std::max(halfE.y, 0.1f);
+                Vec3 bx = rotVec(Vec3(1, 0, 0), rot) * rad;
+                Vec3 bz = rotVec(Vec3(0, 0, 1), rot) * rad;
+                Vec3 by = rotVec(Vec3(0, 1, 0), rot);
+                // Side wrap
+                {
+                    ChartReq cr{};
+                    cr.chart.origin_type = Vec4(center, 1.0f);
+                    cr.chart.axisU_objId = Vec4(bx, objId);
+                    cr.chart.axisV_matId = Vec4(bz, matId);
+                    cr.chart.normal_param = Vec4(by * (2.0f * hh), rad);
+                    cr.worldW = 2.0f * PI_F * rad;
+                    cr.worldH = 2.0f * hh;
+                    cylChartIdx[oi * 3 + 0] = int(reqs.size());
+                    reqs.push_back(cr);
+                }
+                // Top cap
+                {
+                    ChartReq cr{};
+                    cr.chart.origin_type = Vec4(center + by * hh, 2.0f);
+                    cr.chart.axisU_objId = Vec4(bx, objId);
+                    cr.chart.axisV_matId = Vec4(bz, matId);
+                    cr.chart.normal_param = Vec4(normalize(by), rad);
+                    cr.worldW = 2.0f * rad;
+                    cr.worldH = 2.0f * rad;
+                    cylChartIdx[oi * 3 + 1] = int(reqs.size());
+                    reqs.push_back(cr);
+                }
+                // Bottom cap
+                {
+                    ChartReq cr{};
+                    cr.chart.origin_type = Vec4(center - by * hh, 2.0f);
+                    cr.chart.axisU_objId = Vec4(bx, objId);
+                    cr.chart.axisV_matId = Vec4(bz, matId);
+                    cr.chart.normal_param = Vec4(normalize(by * -1.0f), rad);
+                    cr.worldW = 2.0f * rad;
+                    cr.worldH = 2.0f * rad;
+                    cylChartIdx[oi * 3 + 2] = int(reqs.size());
+                    reqs.push_back(cr);
+                }
+            }
+        }
+
+        // Dedicated high-res ground lightmap chart around the active scene if infiniteGround is enabled
+        float gMinX = -20.0f, gMaxX = 20.0f, gMinZ = -20.0f, gMaxZ = 20.0f;
+        if (env.infiniteGround && reqs.size() < LM_MAX_CHARTS) {
+            if (sceneMin.x < sceneMax.x) {
+                gMinX = std::floor(sceneMin.x - 6.0f);
+                gMaxX = std::ceil(sceneMax.x + 6.0f);
+                gMinZ = std::floor(sceneMin.z - 6.0f);
+                gMaxZ = std::ceil(sceneMax.z + 6.0f);
+                float spanX = std::clamp(gMaxX - gMinX, 16.0f, 64.0f);
+                float spanZ = std::clamp(gMaxZ - gMinZ, 16.0f, 64.0f);
+                float cx = 0.5f * (gMinX + gMaxX);
+                float cz = 0.5f * (gMinZ + gMaxZ);
+                gMinX = cx - spanX * 0.5f; gMaxX = cx + spanX * 0.5f;
+                gMinZ = cz - spanZ * 0.5f; gMaxZ = cz + spanZ * 0.5f;
+            }
+            ChartReq cr{};
+            cr.chart.origin_type = Vec4(Vec3(gMinX, 0.0f, gMinZ), 0.0f);
+            cr.chart.axisU_objId = Vec4(Vec3(gMaxX - gMinX, 0.0f, 0.0f), -1.0f);
+            cr.chart.axisV_matId = Vec4(Vec3(0.0f, 0.0f, gMaxZ - gMinZ), -2.0f);
+            cr.chart.normal_param = Vec4(Vec3(0.0f, 1.0f, 0.0f), 0.0f);
+            cr.worldW = (gMaxX - gMinX);
+            cr.worldH = (gMaxZ - gMinZ);
+            groundChartIdx = int(reqs.size());
+            reqs.push_back(cr);
+        }
+
+        // ---- Pass B: Shelf-pack charts into 512x512 atlas with 2px gutter dilation ----
+        const int kAtlas = int(LM_ATLAS_SIZE);
+        const int kPad = 2; // 2px gutter on each side -> 4px total per chart
+        std::vector<int> order(reqs.size());
+        for (size_t i = 0; i < reqs.size(); ++i) order[i] = int(i);
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+            return std::max(reqs[a].worldW, reqs[a].worldH) > std::max(reqs[b].worldW, reqs[b].worldH);
+        });
+
+        auto tryPack = [&](float tpm, bool commit) -> bool {
+            int curX = 0, curY = 0, rowH = 0;
+            for (int idx : order) {
+                int w = std::clamp(int(std::round(reqs[idx].worldW * tpm)), 4, 224);
+                int h = std::clamp(int(std::round(reqs[idx].worldH * tpm)), 4, 224);
+                int cellW = w + 2 * kPad;
+                int cellH = h + 2 * kPad;
+                if (curX + cellW > kAtlas) {
+                    curX = 0;
+                    curY += rowH;
+                    rowH = 0;
+                }
+                if (curY + cellH > kAtlas) return false;
+                if (commit) {
+                    reqs[idx].pxX = curX + kPad;
+                    reqs[idx].pxY = curY + kPad;
+                    reqs[idx].pxW = w;
+                    reqs[idx].pxH = h;
+                    reqs[idx].packed = true;
+                }
+                curX += cellW;
+                rowH = std::max(rowH, cellH);
+            }
+            return true;
+        };
+
+        float lo = 0.5f, hi = 24.0f, bestTpm = 0.5f;
+        for (int it = 0; it < 12; ++it) {
+            float mid = 0.5f * (lo + hi);
+            if (tryPack(mid, false)) { bestTpm = mid; lo = mid; }
+            else { hi = mid; }
+        }
+        tryPack(bestTpm, true);
+
+        // Upload lmCharts SSBO + 512x512 R16_UINT chartId map (including 2px gutter dilation)
+        std::vector<GpuLmChart> gpuCharts;
+        gpuCharts.reserve(reqs.size());
+        std::vector<uint16_t> chartIdMap(size_t(kAtlas) * kAtlas, 0xFFFFu);
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            GpuLmChart ch = reqs[i].chart;
+            ch.uvRect = Vec4(float(reqs[i].pxX), float(reqs[i].pxY), float(reqs[i].pxW), float(reqs[i].pxH));
+            gpuCharts.push_back(ch);
+            if (!reqs[i].packed) continue;
+            int x0 = std::max(0, reqs[i].pxX - kPad);
+            int y0 = std::max(0, reqs[i].pxY - kPad);
+            int x1 = std::min(kAtlas, reqs[i].pxX + reqs[i].pxW + kPad);
+            int y1 = std::min(kAtlas, reqs[i].pxY + reqs[i].pxH + kPad);
+            for (int y = y0; y < y1; ++y) {
+                for (int x = x0; x < x1; ++x) {
+                    chartIdMap[size_t(y) * kAtlas + x] = uint16_t(i);
+                }
+            }
+        }
+        lmChartCount = uint32_t(gpuCharts.size());
+        if (lmChartBuf.mapped && !gpuCharts.empty()) {
+            std::memcpy(lmChartBuf.mapped, gpuCharts.data(), gpuCharts.size() * sizeof(GpuLmChart));
+        }
+        if (imgLmChartId.image) {
+            uploadImageBufferRaw(imgLmChartId, chartIdMap.data(), chartIdMap.size() * sizeof(uint16_t), LM_ATLAS_SIZE, LM_ATLAS_SIZE);
+        }
+
+        auto chartUv = [&](int cidx, float u, float v) -> Vec4 {
+            if (cidx < 0 || cidx >= int(reqs.size()) || !reqs[cidx].packed) {
+                return Vec4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+            const auto& r = reqs[cidx];
+            float invA = 1.0f / float(kAtlas);
+            float au = (float(r.pxX) + std::clamp(u, 0.0f, 1.0f) * float(r.pxW)) * invA;
+            float av = (float(r.pxY) + std::clamp(v, 0.0f, 1.0f) * float(r.pxH)) * invA;
+            return Vec4(au, av, 1.0f, 0.0f);
+        };
+
+        auto emitTriUv = [&](const Vec3& p0, const Vec3& p1, const Vec3& p2,
+                             const Vec3& n0, const Vec3& n1, const Vec3& n2,
+                             const Vec4& uv0, const Vec4& uv1, const Vec4& uv2,
+                             float matId, float objId) {
+            uint32_t base = uint32_t(verts.size());
+            verts.push_back({Vec4(p0, matId), Vec4(n0, objId), uv0});
+            verts.push_back({Vec4(p1, matId), Vec4(n1, objId), uv1});
+            verts.push_back({Vec4(p2, matId), Vec4(n2, objId), uv2});
+            indices.push_back(base); indices.push_back(base + 1); indices.push_back(base + 2);
+        };
+
+        auto emitTri = [&](const Vec3& p0, const Vec3& p1, const Vec3& p2,
+                           const Vec3& n0, const Vec3& n1, const Vec3& n2,
+                           float matId, float objId) {
+            Vec4 z(0.0f, 0.0f, 0.0f, 0.0f);
+            emitTriUv(p0, p1, p2, n0, n1, n2, z, z, z, matId, objId);
+        };
+
+        // ---- Pass C: Emit raster triangles with exact UV2 coordinates ----
+        for (size_t oi = 0; oi < objs.size(); ++oi) {
+            const GpuObject& o = objs[oi];
+            int ptype = int(o.pos_type.w + 0.5f);
+            Vec3 center(o.pos_type.x, o.pos_type.y, o.pos_type.z);
+            Vec3 halfE(o.size_param.x, o.size_param.y, o.size_param.z);
+            Vec3 rot(o.rot_matId.x, o.rot_matId.y, o.rot_matId.z);
+            float matId = o.rot_matId.w;
+            float objId = float(oi);
+
+            if (ptype == 0) {
                 for (int f = 0; f < 6; ++f) {
                     Vec3 n = normalize(rotVec(faceN[f], rot));
                     auto corner = [&](float su, float sv) {
@@ -1003,20 +1404,26 @@ public:
                         return center + rotVec(s, rot);
                     };
                     Vec3 c00 = corner(-1, -1), c10 = corner(1, -1), c11 = corner(1, 1), c01 = corner(-1, 1);
-                    emitTri(c00, c10, c11, n, n, n, matId, objId);
-                    emitTri(c00, c11, c01, n, n, n, matId, objId);
+                    int ci = boxChartIdx[oi * 6 + f];
+                    Vec4 u00 = chartUv(ci, 0.0f, 0.0f), u10 = chartUv(ci, 1.0f, 0.0f);
+                    Vec4 u11 = chartUv(ci, 1.0f, 1.0f), u01 = chartUv(ci, 0.0f, 1.0f);
+                    emitTriUv(c00, c10, c11, n, n, n, u00, u10, u11, matId, objId);
+                    emitTriUv(c00, c11, c01, n, n, n, u00, u11, u01, matId, objId);
                 }
             } else if (ptype == 1) {
-                // UV Sphere (16 x 10)
                 float rad = halfE.x;
                 const int segU = 16, segV = 10;
-                const float PI_F = 3.14159265f;
+                int ci = sphereChartIdx[oi];
                 for (int iv = 0; iv < segV; ++iv) {
+                    float v0 = 1.0f - float(iv) / float(segV);
+                    float v1 = 1.0f - float(iv + 1) / float(segV);
                     float th0 = PI_F * float(iv) / float(segV);
                     float th1 = PI_F * float(iv + 1) / float(segV);
                     for (int iu = 0; iu < segU; ++iu) {
-                        float ph0 = 2.0f * PI_F * float(iu) / float(segU);
-                        float ph1 = 2.0f * PI_F * float(iu + 1) / float(segU);
+                        float u0 = float(iu) / float(segU);
+                        float u1 = float(iu + 1) / float(segU);
+                        float ph0 = 2.0f * PI_F * u0;
+                        float ph1 = 2.0f * PI_F * u1;
                         auto sp = [&](float th, float ph) {
                             return Vec3(std::sin(th) * std::cos(ph), std::cos(th), std::sin(th) * std::sin(ph));
                         };
@@ -1025,22 +1432,27 @@ public:
                         Vec3 n11 = normalize(rotVec(d11, rot)), n01 = normalize(rotVec(d01, rot));
                         Vec3 p00 = center + n00 * rad, p10 = center + n10 * rad;
                         Vec3 p11 = center + n11 * rad, p01 = center + n01 * rad;
-                        if (iv > 0) emitTri(p00, p10, p11, n00, n10, n11, matId, objId);
-                        if (iv < segV - 1) emitTri(p00, p11, p01, n00, n11, n01, matId, objId);
+                        Vec4 uv00 = chartUv(ci, u0, v0), uv10 = chartUv(ci, u1, v0);
+                        Vec4 uv11 = chartUv(ci, u1, v1), uv01 = chartUv(ci, u0, v1);
+                        if (iv > 0) emitTriUv(p00, p10, p11, n00, n10, n11, uv00, uv10, uv11, matId, objId);
+                        if (iv < segV - 1) emitTriUv(p00, p11, p01, n00, n11, n01, uv00, uv11, uv01, matId, objId);
                     }
                 }
             } else if (ptype == 2) {
-                // Y-Cylinder (20 segments + top/bottom caps)
                 float rad = halfE.x, hh = halfE.y;
                 const int seg = 20;
-                const float PI_F = 3.14159265f;
+                int ciSide = cylChartIdx[oi * 3 + 0];
+                int ciTop  = cylChartIdx[oi * 3 + 1];
+                int ciBot  = cylChartIdx[oi * 3 + 2];
                 Vec3 nTop = normalize(rotVec(Vec3(0, 1, 0), rot));
                 Vec3 nBot = normalize(rotVec(Vec3(0, -1, 0), rot));
                 Vec3 cTop = center + rotVec(Vec3(0, hh, 0), rot);
                 Vec3 cBot = center + rotVec(Vec3(0, -hh, 0), rot);
                 for (int i = 0; i < seg; ++i) {
-                    float a0 = 2.0f * PI_F * float(i) / float(seg);
-                    float a1 = 2.0f * PI_F * float(i + 1) / float(seg);
+                    float u0 = float(i) / float(seg);
+                    float u1 = float(i + 1) / float(seg);
+                    float a0 = 2.0f * PI_F * u0;
+                    float a1 = 2.0f * PI_F * u1;
                     Vec3 d0(std::cos(a0), 0, std::sin(a0));
                     Vec3 d1(std::cos(a1), 0, std::sin(a1));
                     Vec3 n0 = normalize(rotVec(d0, rot));
@@ -1049,13 +1461,18 @@ public:
                     Vec3 t1 = center + rotVec(Vec3(d1.x * rad,  hh, d1.z * rad), rot);
                     Vec3 b0 = center + rotVec(Vec3(d0.x * rad, -hh, d0.z * rad), rot);
                     Vec3 b1 = center + rotVec(Vec3(d1.x * rad, -hh, d1.z * rad), rot);
-                    emitTri(b0, b1, t1, n0, n1, n1, matId, objId);
-                    emitTri(b0, t1, t0, n0, n1, n0, matId, objId);
-                    emitTri(cTop, t0, t1, nTop, nTop, nTop, matId, objId);
-                    emitTri(cBot, b1, b0, nBot, nBot, nBot, matId, objId);
+                    emitTriUv(b0, b1, t1, n0, n1, n1,
+                              chartUv(ciSide, u0, 0.0f), chartUv(ciSide, u1, 0.0f), chartUv(ciSide, u1, 1.0f), matId, objId);
+                    emitTriUv(b0, t1, t0, n0, n1, n0,
+                              chartUv(ciSide, u0, 0.0f), chartUv(ciSide, u1, 1.0f), chartUv(ciSide, u0, 1.0f), matId, objId);
+                    emitTriUv(cTop, t0, t1, nTop, nTop, nTop,
+                              chartUv(ciTop, 0.5f, 0.5f), chartUv(ciTop, 0.5f + 0.5f * d0.x, 0.5f + 0.5f * d0.z),
+                              chartUv(ciTop, 0.5f + 0.5f * d1.x, 0.5f + 0.5f * d1.z), matId, objId);
+                    emitTriUv(cBot, b1, b0, nBot, nBot, nBot,
+                              chartUv(ciBot, 0.5f, 0.5f), chartUv(ciBot, 0.5f + 0.5f * d1.x, 0.5f + 0.5f * d1.z),
+                              chartUv(ciBot, 0.5f + 0.5f * d0.x, 0.5f + 0.5f * d0.z), matId, objId);
                 }
             } else if (ptype == 3) {
-                // glTF Mesh
                 uint32_t triOff = uint32_t(o.anim_flags.x + 0.5f);
                 uint32_t triCnt = uint32_t(o.anim_flags.y + 0.5f);
                 for (uint32_t t = 0; t < triCnt; ++t) {
@@ -1084,8 +1501,22 @@ public:
         if (env.infiniteGround) {
             const float G = 400.0f;
             Vec3 n(0, 1, 0);
-            emitTri({-G, 0, -G}, {-G, 0, G}, {G, 0, G}, n, n, n, -2.0f, -1.0f);
-            emitTri({-G, 0, -G}, {G, 0, G}, {G, 0, -G}, n, n, n, -2.0f, -1.0f);
+            // Central lightmapped ground patch
+            Vec4 u00 = chartUv(groundChartIdx, 0.0f, 0.0f);
+            Vec4 u10 = chartUv(groundChartIdx, 1.0f, 0.0f);
+            Vec4 u11 = chartUv(groundChartIdx, 1.0f, 1.0f);
+            Vec4 u01 = chartUv(groundChartIdx, 0.0f, 1.0f);
+            emitTriUv({gMinX, 0, gMinZ}, {gMinX, 0, gMaxZ}, {gMaxX, 0, gMaxZ}, n, n, n, u00, u01, u11, -2.0f, -1.0f);
+            emitTriUv({gMinX, 0, gMinZ}, {gMaxX, 0, gMaxZ}, {gMaxX, 0, gMinZ}, n, n, n, u00, u11, u10, -2.0f, -1.0f);
+            // 4 outer skirt quads (no UV2 -> smooth probe/sky fallback)
+            auto emitQuadNoLm = [&](float x0, float z0, float x1, float z1) {
+                emitTri({x0, 0, z0}, {x0, 0, z1}, {x1, 0, z1}, n, n, n, -2.0f, -1.0f);
+                emitTri({x0, 0, z0}, {x1, 0, z1}, {x1, 0, z0}, n, n, n, -2.0f, -1.0f);
+            };
+            emitQuadNoLm(-G, -G, G, gMinZ);
+            emitQuadNoLm(-G, gMaxZ, G, G);
+            emitQuadNoLm(-G, gMinZ, gMinX, gMaxZ);
+            emitQuadNoLm(gMaxX, gMinZ, G, gMaxZ);
         }
 
         rasterIndexCount = uint32_t(indices.size());
@@ -1114,6 +1545,8 @@ public:
         ok &= loadSpvPipeline(sdir + "/gbuffer.comp.spv",          pipeGBuffer);
         ok &= loadSpvPipeline(sdir + "/pathtrace.comp.spv",        pipePathTrace);
         ok &= loadSpvPipeline(sdir + "/gi_bake.comp.spv",          pipeGiBake);
+        ok &= loadSpvPipeline(sdir + "/lm_bake.comp.spv",          pipeLmBake);
+        ok &= loadSpvPipeline(sdir + "/refl_bake.comp.spv",        pipeReflBake);
         ok &= loadSpvPipeline(sdir + "/hybrid_shade.comp.spv",     pipeHybrid);
         loadRasterGBufferPipeline(sdir + "/gbuffer_raster.vert.spv", sdir + "/gbuffer_raster.frag.spv");
         ok &= loadSpvPipeline(sdir + "/pt_denoise.comp.spv",       pipePtDenoise);
@@ -1374,6 +1807,8 @@ public:
         giBakeTargetPasses = std::clamp(passes, 1, 64);
         giBakePassesDone = 0;
         giBakedValid = false;
+        lmBakedValid = false;
+        reflBakedValid = false;
         giAutoBakePending = true;
         giSaveAfterBake = saveWhenDone;
     }
@@ -1468,6 +1903,25 @@ public:
         if (f.good()) {
             std::cout << "[RaySeed GI] Saved baked PT probe volume (" << GI_PROBE_COUNT
                       << " probes, " << giBakePassesDone << " passes) -> " << path << "\n";
+            // Companion .rslm cache for Baked PT Lightmap (512x512 RGBA16F) + Reflection Atlas (512x512 RGBA16F)
+            std::filesystem::path lmp(path);
+            lmp.replace_extension(".rslm");
+            std::vector<uint8_t> lmBytes, reflBytes;
+            if (lmBakedValid && reflBakedValid &&
+                readbackImageBufferRaw(imgLightmap, lmBytes, LM_ATLAS_SIZE, LM_ATLAS_SIZE, 8) &&
+                readbackImageBufferRaw(imgReflAtlas, reflBytes, REFL_ATLAS_SIZE, REFL_ATLAS_SIZE, 8)) {
+                std::ofstream lf(lmp, std::ios::binary);
+                if (lf.is_open()) {
+                    const char lmMagic[4] = {'R','S','L','M'};
+                    uint32_t lmHdr[4] = {1u, LM_ATLAS_SIZE, REFL_ATLAS_SIZE, uint32_t(giBakePassesDone)};
+                    lf.write(lmMagic, 4);
+                    lf.write(reinterpret_cast<const char*>(lmHdr), sizeof(lmHdr));
+                    lf.write(reinterpret_cast<const char*>(&giBakedSceneHash), sizeof(uint64_t));
+                    lf.write(reinterpret_cast<const char*>(lmBytes.data()), std::streamsize(lmBytes.size()));
+                    lf.write(reinterpret_cast<const char*>(reflBytes.data()), std::streamsize(reflBytes.size()));
+                    std::cout << "[RaySeed GI] Saved baked PT Lightmap + Reflection Atlas -> " << lmp.string() << "\n";
+                }
+            }
             return true;
         }
         return false;
@@ -1495,7 +1949,39 @@ public:
         giBakedSceneHash = hdr.sceneHash;
         giBakedValid = true;
         giAutoBakePending = false;
-        std::cout << "[RaySeed GI] Loaded baked PT probe cache (" << GI_PROBE_COUNT
+        // Try loading companion .rslm (Lightmap + Reflection Atlas)
+        std::filesystem::path lmp(path);
+        lmp.replace_extension(".rslm");
+        std::ifstream lf(lmp, std::ios::binary);
+        if (lf.is_open()) {
+            char lmMagic[4]{}; uint32_t lmHdr[4]{}; uint64_t lmHash = 0;
+            lf.read(lmMagic, 4);
+            lf.read(reinterpret_cast<char*>(lmHdr), sizeof(lmHdr));
+            lf.read(reinterpret_cast<char*>(&lmHash), sizeof(uint64_t));
+            if (lf.good() && lmMagic[0]=='R' && lmMagic[1]=='S' && lmMagic[2]=='L' && lmMagic[3]=='M' &&
+                lmHdr[0] == 1u && lmHdr[1] == LM_ATLAS_SIZE && lmHdr[2] == REFL_ATLAS_SIZE &&
+                (expectedHash == 0 || lmHash == expectedHash)) {
+                size_t lmSz = size_t(LM_ATLAS_SIZE) * LM_ATLAS_SIZE * 8;
+                size_t rfSz = size_t(REFL_ATLAS_SIZE) * REFL_ATLAS_SIZE * 8;
+                std::vector<uint8_t> lmBytes(lmSz), rfBytes(rfSz);
+                lf.read(reinterpret_cast<char*>(lmBytes.data()), std::streamsize(lmSz));
+                lf.read(reinterpret_cast<char*>(rfBytes.data()), std::streamsize(rfSz));
+                if (lf.good()) {
+                    uploadImageBufferRaw(imgLightmap, lmBytes.data(), lmSz, LM_ATLAS_SIZE, LM_ATLAS_SIZE);
+                    uploadImageBufferRaw(imgReflAtlas, rfBytes.data(), rfSz, REFL_ATLAS_SIZE, REFL_ATLAS_SIZE);
+                    lmBakedValid = true;
+                    reflBakedValid = true;
+                }
+            }
+        }
+        if (!lmBakedValid || !reflBakedValid) {
+            // .rsgi exists without matching .rslm -> trigger fresh bake for all atlases
+            giBakePassesDone = 0;
+            giBakedValid = false;
+            giAutoBakePending = true;
+            return false;
+        }
+        std::cout << "[RaySeed GI] Loaded baked PT probe + Lightmap + Reflection cache (" << GI_PROBE_COUNT
                   << " probes, " << giBakePassesDone << " passes) <- " << path << "\n";
         return true;
     }
@@ -1877,6 +2363,26 @@ public:
         std::memset(bvhBuf.mapped, 0, sizeof(GpuBvhNode) * MAX_BVH_NODES);
         createBuffer(giProbeBuf, sizeof(GpuGiProbe) * GI_PROBE_COUNT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hostProps);
         std::memset(giProbeBuf.mapped, 0, sizeof(GpuGiProbe) * GI_PROBE_COUNT);
+        createBuffer(lmChartBuf, sizeof(GpuLmChart) * LM_MAX_CHARTS, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hostProps);
+        std::memset(lmChartBuf.mapped, 0, sizeof(GpuLmChart) * LM_MAX_CHARTS);
+        createBuffer(reflProbeBuf, sizeof(GpuReflProbe) * REFL_MAX_PROBES, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hostProps);
+        std::memset(reflProbeBuf.mapped, 0, sizeof(GpuReflProbe) * REFL_MAX_PROBES);
+        {
+            VkSamplerCreateInfo asInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+            asInfo.magFilter = VK_FILTER_LINEAR;
+            asInfo.minFilter = VK_FILTER_LINEAR;
+            asInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            asInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            asInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            asInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            vk.vkCreateSampler(device, &asInfo, nullptr, &atlasSampler);
+        }
+        createStorageImage(imgLightmap, LM_ATLAS_SIZE, LM_ATLAS_SIZE, VK_FORMAT_R16G16B16A16_SFLOAT,
+                           VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        createStorageImage(imgReflAtlas, REFL_ATLAS_SIZE, REFL_ATLAS_SIZE, VK_FORMAT_R16G16B16A16_SFLOAT,
+                           VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        createStorageImage(imgLmChartId, LM_ATLAS_SIZE, LM_ATLAS_SIZE, VK_FORMAT_R16_UINT,
+                           VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         createBuffer(autoExpBuf, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hostProps);
         {
             float initAE[4] = {1.0f, 0.18f, 0.0f, 0.0f};
@@ -2264,6 +2770,7 @@ public:
         createStorageImage(imgDummy,       1, 1, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(gDepth,         renderW, renderH, VK_FORMAT_R32_SFLOAT,          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
         createStorageImage(gMotionVec,     renderW, renderH, VK_FORMAT_R16G16_SFLOAT,       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+        createStorageImage(gLightmapUv,    renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
         createStorageImage(gReactiveMask,  renderW, renderH, VK_FORMAT_R16_SFLOAT);
         createStorageImage(imgHistRefl[0], renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(imgHistRefl[1], renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
@@ -2295,6 +2802,7 @@ public:
         destroyImage(imgDummy);
         destroyImage(gDepth);
         destroyImage(gMotionVec);
+        destroyImage(gLightmapUv);
         destroyImage(gReactiveMask);
         destroyImage(imgHistRefl[0]);
         destroyImage(imgHistRefl[1]);
@@ -2367,6 +2875,14 @@ public:
         for (uint32_t i = 43; i <= 51; ++i) {
             bindings.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         }
+        bindings.push_back({52, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        bindings.push_back({53, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        bindings.push_back({54, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        bindings.push_back({55, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        bindings.push_back({56, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        bindings.push_back({57, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        bindings.push_back({58, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        bindings.push_back({59, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
 
         VkDescriptorSetLayoutCreateInfo dlci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         dlci.bindingCount = uint32_t(bindings.size());
@@ -2380,9 +2896,9 @@ public:
 
         std::vector<VkDescriptorPoolSize> sizes = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 84},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 96},
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 28}
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 96},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 112},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 36}
         };
         if (hwRtSupported) {
             sizes.push_back({VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 4});
@@ -2438,7 +2954,7 @@ public:
                 {pbrSampler, imgPbrRough.view,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
             };
 
-            std::vector<VkWriteDescriptorSet> writes(hwRtSupported ? 52 : 50);
+            std::vector<VkWriteDescriptorSet> writes(hwRtSupported ? 60 : 58);
             uint32_t wi = 0;
             uint32_t bufBindings[6] = {0, 1, 2, 3, 28, 19};
             for (int i = 0; i < 6; ++i) {
@@ -2531,6 +3047,43 @@ public:
                 writes[wi].pBufferInfo = &meshBufInfos[k];
                 wi++;
             }
+            // Bindings 52..59: Baked PT Lightmap & Per-Object Reflection Atlas
+            VkDescriptorBufferInfo lmChartInfo{lmChartBuf.buffer, 0, lmChartBuf.size};
+            VkDescriptorBufferInfo reflProbeInfo{reflProbeBuf.buffer, 0, reflProbeBuf.size};
+            VkDescriptorImageInfo lmStorageInfo{VK_NULL_HANDLE, imgLightmap.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo lmSampleInfo{atlasSampler, imgLightmap.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo reflStorageInfo{VK_NULL_HANDLE, imgReflAtlas.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo reflSampleInfo{atlasSampler, imgReflAtlas.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo lmChartIdInfo{VK_NULL_HANDLE, imgLmChartId.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo gLmUvInfo{VK_NULL_HANDLE, gLightmapUv.view, VK_IMAGE_LAYOUT_GENERAL};
+
+            auto addBufW = [&](uint32_t b, const VkDescriptorBufferInfo* bi) {
+                writes[wi].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[wi].dstSet = descSets[p];
+                writes[wi].dstBinding = b;
+                writes[wi].descriptorCount = 1;
+                writes[wi].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                writes[wi].pBufferInfo = bi;
+                wi++;
+            };
+            auto addImgW = [&](uint32_t b, VkDescriptorType dt, const VkDescriptorImageInfo* ii) {
+                writes[wi].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[wi].dstSet = descSets[p];
+                writes[wi].dstBinding = b;
+                writes[wi].descriptorCount = 1;
+                writes[wi].descriptorType = dt;
+                writes[wi].pImageInfo = ii;
+                wi++;
+            };
+            addBufW(52, &lmChartInfo);
+            addImgW(53, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &lmStorageInfo);
+            addImgW(54, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &lmSampleInfo);
+            addBufW(55, &reflProbeInfo);
+            addImgW(56, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &reflStorageInfo);
+            addImgW(57, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &reflSampleInfo);
+            addImgW(58, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &lmChartIdInfo);
+            addImgW(59, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &gLmUvInfo);
+
             vk.vkUpdateDescriptorSets(device, wi, writes.data(), 0, nullptr);
         }
     }
@@ -2681,14 +3234,17 @@ public:
             lastObjCount = uint32_t(oc);
             lastLightCount = uint32_t(lc);
             hasUploadedGeometryOnce = true;
-            rebuildRasterMesh(scene, objs, _tmpE);
             fitGiGridToScene(objs);
+            rebuildRasterMesh(scene, objs, _tmpE);
+            buildReflProbes(objs, mats);
             uint64_t newHash = computeGiSceneHash(objs, lts, _tmpE);
             if (!giBakedValid || newHash != giBakedSceneHash) {
                 giBakedSceneHash = newHash;
                 if (!loadGiCache(giCachePath, newHash)) {
                     giBakePassesDone = 0;
                     giBakedValid = false;
+                    lmBakedValid = false;
+                    reflBakedValid = false;
                     giAutoBakePending = true;
                 }
             }
@@ -2789,10 +3345,13 @@ public:
                            | (hybridSsao ? 4 : 0)
                            | (hybridSoftSun ? 8 : 0)
                            | (giBakedValid ? 16 : 0)
-                           | (hybridCasSharpen ? 32 : 0);
+                           | (hybridCasSharpen ? 32 : 0)
+                           | ((lmBakedValid && lmChartCount > 0) ? 64 : 0)
+                           | ((reflBakedValid && reflProbeCount > 0) ? 128 : 0);
         ubo.giGridMin_bakePass = Vec4(giGridMin, float(giBakePassesDone));
         ubo.giGridStep_raysPerProbe = Vec4(giGridStep, float(giBakeRaysPerProbe));
         ubo.giGridDims_flags = Vec4(Vec3(float(GI_GRID_X), float(GI_GRID_Y), float(GI_GRID_Z)), float(hybridFlagsInt));
+        ubo.lmReflParams = Vec4(float(LM_ATLAS_SIZE), float(giBakePassesDone), float(lmBakeRaysPerTexel), float(reflProbeCount));
         std::memcpy(uboBuf.mapped, &ubo, sizeof(SceneUBO));
 
         prevViewProj = outCurrVP;
@@ -2889,7 +3448,9 @@ public:
         ensureGeneral(gAlbedoMetal);   ensureGeneral(gNormalRough);
         ensureGeneral(gWorldPosDepth); ensureGeneral(gEmissiveCoat);
         ensureGeneral(imgDummy);       ensureGeneral(gDepth);
-        ensureGeneral(gMotionVec);     ensureGeneral(gReactiveMask);
+        ensureGeneral(gMotionVec);     ensureGeneral(gLightmapUv);
+        ensureGeneral(imgLightmap);    ensureGeneral(imgReflAtlas);
+        ensureGeneral(imgLmChartId);   ensureGeneral(gReactiveMask);
         ensureGeneral(imgHistRefl[0]); ensureGeneral(imgHistRefl[1]);
         ensureGeneral(imgHdrInput);    ensureGeneral(imgHdrOutput);
         ensureGeneral(imgHud);         ensureGeneral(imgFinal);
@@ -2970,20 +3531,21 @@ public:
 
         // Pass 1: Hardware Rasterized G-Buffer (Zero primary rays!) OR Compute Ray-Traced G-Buffer
         if (isHybridPass && hybridRasterGBuffer && pipeGBufferRaster && rasterFramebuffer && rasterIndexCount > 0) {
-            VkClearValue clears[7]{};
+            VkClearValue clears[8]{};
             clears[0].color = {{0.0f, 0.0f, 0.0f, 0.0f}};   // gAlbedoMetal
             clears[1].color = {{0.0f, 1.0f, 0.0f, 1.0f}};   // gNormalRough
             clears[2].color = {{0.0f, 0.0f, 0.0f, -1.0f}};  // gWorldPosDepth (w=-1 sky sentinel)
             clears[3].color = {{0.0f, 0.0f, 0.0f, 0.0f}};   // gEmissiveCoat
             clears[4].color = {{1.0f, 0.0f, 0.0f, 0.0f}};   // gDepth
             clears[5].color = {{0.0f, 0.0f, 0.0f, 0.0f}};   // gMotionVec
-            clears[6].depthStencil = {1.0f, 0};              // gRasterZ
+            clears[6].color = {{0.0f, 0.0f, 0.0f, -1.0f}};  // gLightmapUv (z=0 no lm, w=-1 sky)
+            clears[7].depthStencil = {1.0f, 0};              // gRasterZ
 
             VkRenderPassBeginInfo rpbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
             rpbi.renderPass = rasterRenderPass;
             rpbi.framebuffer = rasterFramebuffer;
             rpbi.renderArea = {{0, 0}, {renderW, renderH}};
-            rpbi.clearValueCount = 7;
+            rpbi.clearValueCount = 8;
             rpbi.pClearValues = clears;
             vk.vkCmdBeginRenderPass(cmdBuf, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
 
@@ -3012,11 +3574,21 @@ public:
         }
         writeTs(1);
 
-        // Pass 1.5 (Hybrid Mode): Progressive GPU Multi-Bounce Path-Traced GI Probe Baking
+        // Pass 1.5 (Hybrid Mode): Progressive GPU Multi-Bounce PT Baking (SH Probes + Per-Texel Lightmap + Per-Object Reflections)
         if (isHybridPass && giAutoBakePending && pipeGiBake && giBakePassesDone < giBakeTargetPasses) {
             uint32_t probeGroups = (GI_PROBE_COUNT + 63u) / 64u;
             vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeGiBake);
             vk.vkCmdDispatch(cmdBuf, probeGroups, 1, 1);
+            if (pipeLmBake && lmChartCount > 0) {
+                vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLmBake);
+                vk.vkCmdDispatch(cmdBuf, (LM_ATLAS_SIZE + 7u) / 8u, (LM_ATLAS_SIZE + 7u) / 8u, 1);
+                lmBakedValid = true;
+            }
+            if (pipeReflBake && reflProbeCount > 0) {
+                vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeReflBake);
+                vk.vkCmdDispatch(cmdBuf, (REFL_ATLAS_SIZE + 7u) / 8u, (REFL_ATLAS_SIZE + 7u) / 8u, 1);
+                reflBakedValid = true;
+            }
             computeBarrier();
             giBakePassesDone++;
             giBakedValid = true;
@@ -3494,6 +4066,8 @@ public:
         if (pipeGBuffer) vk.vkDestroyPipeline(device, pipeGBuffer, nullptr);
         if (pipePathTrace) vk.vkDestroyPipeline(device, pipePathTrace, nullptr);
         if (pipeGiBake) vk.vkDestroyPipeline(device, pipeGiBake, nullptr);
+        if (pipeLmBake) vk.vkDestroyPipeline(device, pipeLmBake, nullptr);
+        if (pipeReflBake) vk.vkDestroyPipeline(device, pipeReflBake, nullptr);
         if (pipeHybrid) vk.vkDestroyPipeline(device, pipeHybrid, nullptr);
         if (pipeGBufferRaster) vk.vkDestroyPipeline(device, pipeGBufferRaster, nullptr);
         if (rasterRenderPass) vk.vkDestroyRenderPass(device, rasterRenderPass, nullptr);
@@ -3512,7 +4086,11 @@ public:
         if (hdriSampler) vk.vkDestroySampler(device, hdriSampler, nullptr);
         if (pbrSampler) vk.vkDestroySampler(device, pbrSampler, nullptr);
         if (lutSampler) vk.vkDestroySampler(device, lutSampler, nullptr);
+        if (atlasSampler) vk.vkDestroySampler(device, atlasSampler, nullptr);
 
+        destroyImage(imgLightmap);
+        destroyImage(imgReflAtlas);
+        destroyImage(imgLmChartId);
         destroyImage(imgLut3D);
         destroyImage(imgHdri);
         destroyImage(imgPbrAlbedo);
@@ -3530,6 +4108,8 @@ public:
         destroyBuffer(lightBuf);
         destroyBuffer(bvhBuf);
         destroyBuffer(giProbeBuf);
+        destroyBuffer(lmChartBuf);
+        destroyBuffer(reflProbeBuf);
         destroyBuffer(rasterVertBuf);
         destroyBuffer(rasterIdxBuf);
         if (hwRtSupported) rtAccel.shutdown();

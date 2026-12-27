@@ -491,6 +491,32 @@ struct ColorGradingSettings {
     int selectedLutIndex    = 0;
 };
 
+
+// Baked Path-Traced Lightmap Atlas & Per-Object Reflection Atlas constants
+inline constexpr uint32_t LM_ATLAS_SIZE   = 512;
+inline constexpr uint32_t LM_MAX_CHARTS   = 2048;
+inline constexpr uint32_t REFL_TILE_SIZE  = 128;
+inline constexpr uint32_t REFL_GRID_DIM   = 4;
+inline constexpr uint32_t REFL_MAX_PROBES = REFL_GRID_DIM * REFL_GRID_DIM; // 16
+inline constexpr uint32_t REFL_ATLAS_SIZE = REFL_TILE_SIZE * REFL_GRID_DIM; // 512
+
+struct alignas(16) GpuLmChart {
+    Vec4 origin_type;  // xyz = world origin (u=0,v=0) or center, w = chartType (0=quad, 1=cylSide, 2=cylCap, 3=sphere)
+    Vec4 axisU_objId;  // xyz = world U axis (full extent) or basis X, w = objId
+    Vec4 axisV_matId;  // xyz = world V axis (full extent) or basis Z/Y, w = matId
+    Vec4 normal_param; // xyz = unit world normal (or axisY for cyl/sphere), w = extra param (radius / height)
+    Vec4 uvRect;       // x = pxX0, y = pxY0, z = pxW, w = pxH (inner chart pixel rect inside LM_ATLAS_SIZE)
+};
+
+struct alignas(16) GpuReflProbe {
+    Vec4 pos_radius;   // xyz = probe world origin, w = influence radius
+    Vec4 boxMin_objId; // xyz = parallax AABB min, w = selfObjId (>=0 skips self-hit during PT bake)
+    Vec4 boxMax_tile;  // xyz = parallax AABB max, w = tile index (0..15)
+};
+
+static_assert(sizeof(GpuLmChart) == 80, "GpuLmChart must be 80 bytes");
+static_assert(sizeof(GpuReflProbe) == 48, "GpuReflProbe must be 48 bytes");
+
 // Lean SceneUBO — matches engine/shaders/common.glsl byte-for-byte!
 struct alignas(16) SceneUBO {
     Vec4 camPos_fov;          // 0
@@ -516,12 +542,13 @@ struct alignas(16) SceneUBO {
     Vec4 giGridMin_bakePass;  // 464  (xyz = probe grid min, w = bakePassIndex)
     Vec4 giGridStep_raysPerProbe; // 480 (xyz = cellStep, w = raysPerProbe)
     Vec4 giGridDims_flags;    // 496  (xyz = dimX/Y/Z, w = hybridFlags)
+    Vec4 lmReflParams;        // 512  (x = lmAtlasSize, y = lmBakePass, z = lmRaysPerTexel, w = reflProbeCount)
 };
 
 static_assert(sizeof(GpuObject) == 64, "GpuObject must be 64 bytes");
 static_assert(sizeof(GpuMaterial) == 48, "GpuMaterial must be 48 bytes");
 static_assert(sizeof(GpuLight) == 64, "GpuLight must be 64 bytes");
-static_assert(sizeof(SceneUBO) == 512, "SceneUBO must be 512 bytes");
+static_assert(sizeof(SceneUBO) == 528, "SceneUBO must be 528 bytes");
 static_assert((sizeof(SceneUBO) % 16) == 0, "SceneUBO must be 16-byte aligned for std140");
 
 } // namespace aether

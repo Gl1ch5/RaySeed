@@ -2,13 +2,14 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-// RaySeed Low-Spec Hybrid — Hardware Rasterized G-Buffer Fragment Shader (6 MRTs)
-// Outputs identical G-Buffer layout to gbuffer.comp so hybrid_shade.comp, taa.comp,
-// and postprocess.comp work seamlessly with zero primary rays!
+// RaySeed Low-Spec Hybrid — Hardware Rasterized G-Buffer Fragment Shader (7 MRTs)
+// Outputs identical G-Buffer layout to gbuffer.comp + baked Lightmap UV2 & object ID
+// so hybrid_shade.comp reads per-texel Path-Traced GI & per-object PT Reflections in O(1)!
 layout(location = 0) in vec3 vWorldPos;
 layout(location = 1) in vec3 vWorldNormal;
 layout(location = 2) flat in int vMatId;
 layout(location = 3) flat in int vObjId;
+layout(location = 4) in vec3 vLmUvFlag;
 
 layout(location = 0) out vec4 outAlbedoMetal;   // gAlbedoMetal   (R16G16B16A16_SFLOAT)
 layout(location = 1) out vec4 outNormalRough;   // gNormalRough   (R16G16B16A16_SFLOAT)
@@ -16,6 +17,7 @@ layout(location = 2) out vec4 outWorldPosDepth; // gWorldPosDepth (R32G32B32A32_
 layout(location = 3) out vec4 outEmissiveCoat;  // gEmissiveCoat  (R16G16B16A16_SFLOAT)
 layout(location = 4) out float outDepth;        // gDepth         (R32_SFLOAT)
 layout(location = 5) out vec2 outMotionVec;     // gMotionVec     (R16G16_SFLOAT)
+layout(location = 6) out vec4 outLightmapUv;    // gLightmapUv    (R16G16B16A16_SFLOAT: xy=lmUV, z=hasLm, w=objId)
 
 vec2 computeUnjitteredMotionVec(vec3 worldPos, int objId) {
     vec4 currClip = ubo.currViewProj * vec4(worldPos, 1.0);
@@ -77,4 +79,5 @@ void main() {
     outEmissiveCoat  = vec4(emissive, coatEnc);
     outDepth         = nonLinearDepth(viewZ);
     outMotionVec     = computeUnjitteredMotionVec(p, vObjId);
+    outLightmapUv    = vec4(vLmUvFlag.x, vLmUvFlag.y, vLmUvFlag.z, float(vObjId));
 }
