@@ -108,7 +108,7 @@ void main() {
         imageStore(gWorldPosDepth,  px, vec4(0.0, 0.0, 0.0, -1.0));
         imageStore(gEmissiveCoat,   px, vec4(0.0));
         imageStore(gDepth,          px, vec4(1.0, 0.0, 0.0, 0.0));
-        imageStore(gMotionVec,      px, vec4(0.0));
+        imageStore(gMotionVec,      px, vec4(computeUnjitteredMotionVec(ro + rd * 500.0, -1), 0.0, 0.0));
         imageStore(gReactiveMask,   px, vec4(0.0));
         imageStore(gRrAlbedo,       px, vec4(0.0));
         imageStore(gRrSpecAlbedo,   px, vec4(0.0));

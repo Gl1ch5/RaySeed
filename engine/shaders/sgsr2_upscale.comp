@@ -131,7 +131,7 @@ void main() {
     // 2. Temporal History Reprojection + YCoCg Variance Clipping
     vec2 mv = imageLoad(gMotionVec, bestMvPx).xy;
     mediump float reactive = imageLoad(gReactiveMask, renCenter).r;
-    vec2 prevDispUv = dispUv - mv;
+    vec2 prevDispUv = dispUv + mv;
     bool validHist = (ubo.camForward_frame.w > 1.5)
                   && (prevDispUv.x >= 0.0 && prevDispUv.x <= 1.0 && prevDispUv.y >= 0.0 && prevDispUv.y <= 1.0);
 

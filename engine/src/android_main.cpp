@@ -24,7 +24,7 @@
 
 namespace {
 
-static const char* ASSET_VERSION_TAG = "rayseed_android_ddgi_v3";
+static const char* ASSET_VERSION_TAG = "rayseed_android_ddgi_v4";
 
 static bool copyAssetFile(AAssetManager* mgr, const char* assetRelPath, const std::string& dstRoot) {
     AAsset* asset = AAssetManager_open(mgr, assetRelPath, AASSET_MODE_STREAMING);
@@ -327,9 +327,9 @@ struct TouchControls {
 };
 
 struct MobileSettings {
-    int resIdx = 0;       // 0=AUTO 120 (DRS), 1=720p, 2=960p, 3=1280p, 4=NATIVE
+    int resIdx = 2;       // 0=AUTO 120 (DRS), 1=720p, 2=960p, 3=1280p, 4=NATIVE
     int drsStep = 2;      // Dynamic Resolution tier: 0=640, 1=768, 2=960, 3=1120, 4=1280
-    float drsCooldown = 1.5f;
+    float drsCooldown = 3.5f;
     float drsMsAvg = 8.0f;
     int tonemapIdx = 0;   // 0=AgX, 1=ACES, 2=Khronos, 3=Reinhard
     int lutIdx = 0;       // 0=OFF, 1..N = bundled .cube LUTs
@@ -659,11 +659,11 @@ extern "C" void android_main(struct android_app* app) {
             rt.settings.drsCooldown -= dt;
             if (rt.settings.drsCooldown <= 0.0f) {
                 int nextStep = rt.settings.drsStep;
-                if (rt.settings.drsMsAvg > 9.2f && nextStep > 0) nextStep--;
-                else if (rt.settings.drsMsAvg < 6.4f && nextStep < 4) nextStep++;
+                if (rt.settings.drsMsAvg > 10.5f && nextStep > 0) nextStep--;
+                else if (rt.settings.drsMsAvg < 5.5f && nextStep < 4) nextStep++;
                 if (nextStep != rt.settings.drsStep) {
                     rt.settings.drsStep = nextStep;
-                    rt.settings.drsCooldown = 1.5f;
+                    rt.settings.drsCooldown = 4.0f;
                     rt.renderer.setMobileRenderMaxDim(rt.settings.drsTierCap(), &rt.hud);
                     if (app->window) {
                         rt.touch.updateLayout(float(ANativeWindow_getWidth(app->window)),

@@ -167,7 +167,7 @@ void main() {
             ubo.camUp_time.xyz * (ndc.y * ubo.camPos_fov.w)
         );
         vec3 sky = sampleHdri(rd);
-        float volU = stbn1D(px, frame, 25u);
+        float volU = stbn1D(px, 0u, 25u);
         vec3 vol = evalVolumetricFog(ubo.camPos_fov.xyz, rd, 32.0, sunDir, sunRad * 0.45, fogDensity, volU);
         imageStore(gNrdDiffIn,  px, vec4(0.0));
         imageStore(gNrdSpecIn,  px, vec4(0.0));
@@ -268,7 +268,7 @@ void main() {
     float aoCos = sqrt(1.0 - uAo.y);
     float aoSin = sqrt(uAo.y);
     vec3 aoDir = normalize(T * (cos(aoPhi) * aoSin) + B * (sin(aoPhi) * aoSin) + N * aoCos);
-    float rtao = traceShadow(p + N * 0.015, aoDir, 0.95) ? 0.32 : 1.0;
+    float rtao = traceShadow(p + N * 0.015, aoDir, 0.95) ? 0.62 : 1.0;
 
     // 5. Ray-Traced DDGI v2 Diffuse GI (with Relocation + Classification + Chebyshev Visibility)
     mediump vec3 ddgiIrr = sampleDdgiIrradiance(p, N, V);
@@ -323,7 +323,7 @@ void main() {
     }
 
     // 7. Volumetric Fog / God Rays along primary ray
-    float volU = stbn1D(px, frame, 25u);
+    float volU = stbn1D(px, 0u, 25u);
     vec3 rdCam = normalize(p - ubo.camPos_fov.xyz);
     mediump vec3 volFog = evalVolumetricFog(ubo.camPos_fov.xyz, rdCam, linearDist, sunDir, sunRad * 0.45, fogDensity, volU);
 

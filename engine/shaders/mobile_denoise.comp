@@ -144,7 +144,7 @@ void main() {
     // 2. Temporal Reprojection with YCoCg Variance Clamping
     vec2 uv = (vec2(px) + 0.5) / vec2(dims);
     vec2 mv = imageLoad(gMotionVec, px).xy;
-    vec2 prevUv = uv - mv;
+    vec2 prevUv = uv + mv + (ubo.jitterParams.zw - ubo.jitterParams.xy) / vec2(dims);
     bool validHist = (ubo.camForward_frame.w > 1.5)
                   && (prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0);
 
@@ -160,7 +160,7 @@ void main() {
         mediump vec3 prevDiffY = rgbToYCoCg(fetchHistDiff(prevUv, dims));
         mediump vec3 prevSpecY = rgbToYCoCg(fetchHistSpec(prevUv, dims));
 
-        float clampGamma = mix(1.35, 0.75, reactive);
+        float clampGamma = mix(1.85, 0.95, reactive);
         prevDiffY = clamp(prevDiffY, dMean - dStd * clampGamma, dMean + dStd * clampGamma);
         prevSpecY = clamp(prevSpecY, sMean - sStd * clampGamma, sMean + sStd * clampGamma);
 
@@ -168,8 +168,8 @@ void main() {
         mediump vec3 prevSpec = yCoCgToRgb(prevSpecY);
 
         float mvSpeed = length(mv * vec2(dims));
-        float alphaDiff = clamp(mix(0.14, 0.45, clamp(mvSpeed * 0.12 + reactive * 0.5, 0.0, 1.0)), 0.12, 0.65);
-        float alphaSpec = clamp(mix(0.18, 0.65, clamp(mvSpeed * 0.18 + reactive * 0.6 + (1.0 - rough) * 0.25, 0.0, 1.0)), 0.16, 0.75);
+        float alphaDiff = clamp(mix(0.09, 0.38, clamp(mvSpeed * 0.10 + reactive * 0.45, 0.0, 1.0)), 0.08, 0.55);
+        float alphaSpec = clamp(mix(0.14, 0.55, clamp(mvSpeed * 0.15 + reactive * 0.55 + (1.0 - rough) * 0.20, 0.0, 1.0)), 0.12, 0.68);
 
         diffFinal = mix(prevDiff, diffSpatial, alphaDiff);
         specFinal = mix(prevSpec, specSpatial, alphaSpec);

@@ -94,7 +94,7 @@ void main() {
     barrier();
 
     // Thread 0 performs Probe Relocation + Probe Classification using all 32 ray results
-    if (rayIdx == 0) {
+    if (rayIdx == 0 && frame < 24u) {
         int backfaceCount = 0;
         float closestBack = 1e6;
         vec3 closestBackDir = vec3(0.0);
