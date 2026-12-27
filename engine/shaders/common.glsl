@@ -52,6 +52,11 @@ layout(std140, binding = 0) uniform SceneUBO {
     vec4 skyProcParams;       // x = skyMode (0=hdri,1=procedural), y = turbidity, z = sunElevRad, w = sunAzimRad
     vec4 jitterParams;        // xy = jitterCurr (px), zw = jitterPrev (px)
     mat4 latewarpReproj;      // delta reprojection matrix for Frame Warp / Latewarp
+    vec4 hybridParams0;       // x = pipeline (0=pt,1=hybrid), y = giPreset, z = reflMode, w = shadows
+    vec4 hybridParams1;       // x = rtao, y = roughnessCutoff, z = ddgiHysteresis, w = ddgiReset
+    vec4 ddgiOrigin_spacing;  // xyz = DDGI grid world origin, w = spacing
+    vec4 ddgiGrid_scroll;     // xyz = toroidal scroll offset, w = raysPerProbe
+    vec4 ddgiPrevOrigin;      // xyz = prev DDGI origin, w = rtaoRadius
 } ubo;
 
 layout(std430, binding = 1) readonly buffer ObjectBuffer   { GpuObject   objects[];   };

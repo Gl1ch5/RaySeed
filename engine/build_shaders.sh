@@ -63,6 +63,18 @@ SHADERS=(
     auto_exposure.comp
     postprocess.comp
     latewarp.comp
+    hybrid_gbuf_resolve.comp
+    hybrid_ddgi_trace.comp
+    hybrid_ddgi_update.comp
+    hybrid_ddgi_border.comp
+    hybrid_shadows.comp
+    hybrid_rt_lighting.comp
+    hybrid_denoise.comp
+    hybrid_composite.comp
+)
+RASTER_SHADERS=(
+    hybrid_gbuffer.vert
+    hybrid_gbuffer.frag
 )
 
 echo "[RaySeed] Compiling SW-BVH + HW-RT Vulkan 1.2 SPIR-V shaders ($GLSL)..."
@@ -72,6 +84,12 @@ for s in "${SHADERS[@]}"; do
     if [ -n "$SPIRV_VAL" ]; then
         "$SPIRV_VAL" --target-env vulkan1.2 "shaders/$s.spv"
         "$SPIRV_VAL" --target-env vulkan1.2 "shaders/rt/$s.spv"
+    fi
+done
+for rs in "${RASTER_SHADERS[@]}"; do
+    "$GLSL" -V --target-env vulkan1.2 -Ishaders -Ibuild/hooks "shaders/$rs" -o "shaders/$rs.spv"
+    if [ -n "$SPIRV_VAL" ]; then
+        "$SPIRV_VAL" --target-env vulkan1.2 "shaders/$rs.spv"
     fi
 done
 

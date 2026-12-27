@@ -1,0 +1,62 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "hybrid_ddgi_common.glsl"
+
+// RaySeed Hybrid RTX — DDGI Pass 3: 1-Pixel Octahedral Border Wrapping
+// Copies mirrored edge and diagonal corner texels for both Irradiance (10x10) and Distance (18x18) tiles
+// so hardware bilinear filtering across octahedral boundaries is 100% seamless with zero black squares.
+layout(local_size_x = 18, local_size_y = 18, local_size_z = 1) in;
+
+layout(rgba16f, binding = 56) uniform image2D imgDdgiIrradiance;
+layout(rg16f,   binding = 57) uniform image2D imgDdgiDistance;
+
+ivec2 octahedralBorderSrc(int lx, int ly, int res) {
+    // lx, ly in [0, res+1]; interior is [1, res]
+    int last = res + 1;
+    // Four corners -> opposite diagonal interior corner
+    if (lx == 0 && ly == 0)       return ivec2(res, res);
+    if (lx == last && ly == 0)    return ivec2(1, res);
+    if (lx == 0 && ly == last)    return ivec2(res, 1);
+    if (lx == last && ly == last) return ivec2(1, 1);
+    // Top / bottom edges -> mirror horizontally
+    if (ly == 0)    return ivec2(last - lx, 1);
+    if (ly == last) return ivec2(last - lx, res);
+    // Left / right edges -> mirror vertically
+    if (lx == 0)    return ivec2(1, last - ly);
+    if (lx == last) return ivec2(res, last - ly);
+    return ivec2(lx, ly);
+}
+
+void main() {
+    int probeLinear = int(gl_WorkGroupID.x);
+    if (probeLinear >= DDGI_PROBE_COUNT) return;
+
+    int gx = probeLinear % DDGI_GRID.x;
+    int gz = (probeLinear / DDGI_GRID.x) % DDGI_GRID.z;
+    int gy = probeLinear / (DDGI_GRID.x * DDGI_GRID.z);
+    ivec3 sc = ddgiStorageCoord(ivec3(gx, gy, gz));
+    int col = sc.x + sc.z * DDGI_GRID.x;
+    int row = sc.y;
+
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+
+    // 1. Distance tile (18x18, interior 1..16)
+    if (lx == 0 || lx == DDGI_DIST_TILE - 1 || ly == 0 || ly == DDGI_DIST_TILE - 1) {
+        ivec2 tileOrigin = ivec2(col * DDGI_DIST_TILE, row * DDGI_DIST_TILE);
+        ivec2 src = octahedralBorderSrc(lx, ly, DDGI_DIST_RES);
+        vec4 val = imageLoad(imgDdgiDistance, tileOrigin + src);
+        imageStore(imgDdgiDistance, tileOrigin + ivec2(lx, ly), val);
+    }
+
+    // 2. Irradiance tile (10x10, interior 1..8)
+    if (lx < DDGI_IRR_TILE && ly < DDGI_IRR_TILE) {
+        if (lx == 0 || lx == DDGI_IRR_TILE - 1 || ly == 0 || ly == DDGI_IRR_TILE - 1) {
+            ivec2 tileOrigin = ivec2(col * DDGI_IRR_TILE, row * DDGI_IRR_TILE);
+            ivec2 src = octahedralBorderSrc(lx, ly, DDGI_IRR_RES);
+            vec4 val = imageLoad(imgDdgiIrradiance, tileOrigin + src);
+            imageStore(imgDdgiIrradiance, tileOrigin + ivec2(lx, ly), val);
+        }
+    }
+}

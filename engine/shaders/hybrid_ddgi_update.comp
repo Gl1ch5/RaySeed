@@ -1,0 +1,146 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "hybrid_ddgi_common.glsl"
+
+// RaySeed Hybrid RTX — DDGI Pass 2: Octahedral Irradiance (8x8) & Distance (16x16) Blend + Probe Relocation
+// Dispatched as (DDGI_PROBE_COUNT, 1, 1) with local_size = (16, 16, 1) (1 workgroup per probe).
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(rgba16f, binding = 56) uniform image2D imgDdgiIrradiance;
+layout(rg16f,   binding = 57) uniform image2D imgDdgiDistance;
+layout(std430,  binding = 60) readonly buffer DdgiRayBufRO { vec4 ddgiRays[]; };
+
+shared vec4 sRays[DDGI_RAYS_PER_PROBE];
+shared vec3 sDirs[DDGI_RAYS_PER_PROBE];
+
+void main() {
+    int probeLinear = int(gl_WorkGroupID.x);
+    if (probeLinear >= DDGI_PROBE_COUNT) return;
+
+    int gx = probeLinear % DDGI_GRID.x;
+    int gz = (probeLinear / DDGI_GRID.x) % DDGI_GRID.z;
+    int gy = probeLinear / (DDGI_GRID.x * DDGI_GRID.z);
+    ivec3 gc = ivec3(gx, gy, gz);
+    ivec3 sc = ddgiStorageCoord(gc);
+    int flatIdx = ddgiProbeFlatIndex(sc);
+
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    int tid = ly * 16 + lx;
+
+    uint frame = uint(ubo.camForward_frame.w);
+    if (tid < DDGI_RAYS_PER_PROBE) {
+        mat3 rot = ddgiRandomRotation(frame);
+        sDirs[tid] = normalize(rot * ddgiSphericalFibonacci(tid, DDGI_RAYS_PER_PROBE));
+        sRays[tid] = ddgiRays[flatIdx * DDGI_RAYS_PER_PROBE + tid];
+    }
+    barrier();
+
+    float spacing = max(ubo.ddgiOrigin_spacing.w, 0.25);
+    float maxRayDist = max(spacing * 1.5, 3.0);
+
+    // Detect if this probe just scrolled into a newly entered boundary slab -> fast reset
+    vec3 deltaOrigin = (ubo.ddgiOrigin_spacing.xyz - ubo.ddgiPrevOrigin.xyz) / spacing;
+    ivec3 shift = ivec3(round(deltaOrigin));
+    bool newlyScrolled =
+        (shift.x > 0 && gx >= DDGI_GRID.x - shift.x) || (shift.x < 0 && gx < -shift.x) ||
+        (shift.y > 0 && gy >= DDGI_GRID.y - shift.y) || (shift.y < 0 && gy < -shift.y) ||
+        (shift.z > 0 && gz >= DDGI_GRID.z - shift.z) || (shift.z < 0 && gz < -shift.z);
+
+    bool forceReset = (ubo.hybridParams1.w > 0.5) || (frame == 0u) || newlyScrolled;
+    float hyst = forceReset ? 0.0 : clamp(ubo.hybridParams1.z, 0.0, 0.985);
+
+    int col = sc.x + sc.z * DDGI_GRID.x;
+    int row = sc.y;
+
+    // 1. Update 16x16 Distance / Visibility Moments (E[r], E[r^2])
+    {
+        vec2 octUv = ((vec2(lx, ly) + 0.5) / float(DDGI_DIST_RES)) * 2.0 - 1.0;
+        vec3 texDir = ddgiOctDecode(octUv);
+
+        vec2 sumDist = vec2(0.0);
+        float sumW = 0.0;
+        for (int i = 0; i < DDGI_RAYS_PER_PROBE; ++i) {
+            float d = sRays[i].w;
+            if (d < 0.0) continue; // ignore backface hits in distance moments
+            float w = pow(max(dot(texDir, sDirs[i]), 0.0), 32.0);
+            if (w > 1e-5) {
+                float cd = min(d, maxRayDist);
+                sumDist += vec2(cd, cd * cd) * w;
+                sumW += w;
+            }
+        }
+        vec2 newDist = (sumW > 1e-5) ? (sumDist / sumW) : vec2(maxRayDist, maxRayDist * maxRayDist);
+        ivec2 px = ivec2(col * DDGI_DIST_TILE + 1 + lx, row * DDGI_DIST_TILE + 1 + ly);
+        vec2 prevDist = imageLoad(imgDdgiDistance, px).rg;
+        vec2 blendedDist = mix(newDist, prevDist, hyst);
+        imageStore(imgDdgiDistance, px, vec4(blendedDist, 0.0, 1.0));
+    }
+
+    // 2. Update 8x8 Irradiance (perceptual sqrt encoding for smooth temporal blending)
+    if (lx < DDGI_IRR_RES && ly < DDGI_IRR_RES) {
+        vec2 octUv = ((vec2(lx, ly) + 0.5) / float(DDGI_IRR_RES)) * 2.0 - 1.0;
+        vec3 texDir = ddgiOctDecode(octUv);
+
+        vec3 sumIrr = vec3(0.0);
+        float sumW = 0.0;
+        for (int i = 0; i < DDGI_RAYS_PER_PROBE; ++i) {
+            if (sRays[i].w < 0.0) continue; // skip backface rays
+            float w = max(dot(texDir, sDirs[i]), 0.0);
+            if (w > 1e-5) {
+                sumIrr += sRays[i].rgb * w;
+                sumW += w;
+            }
+        }
+        vec3 newIrr = (sumW > 1e-5) ? (sumIrr / sumW) : vec3(0.0);
+        vec3 encNew = sqrt(max(newIrr, vec3(0.0)));
+
+        ivec2 px = ivec2(col * DDGI_IRR_TILE + 1 + lx, row * DDGI_IRR_TILE + 1 + ly);
+        vec3 prevEnc = imageLoad(imgDdgiIrradiance, px).rgb;
+
+        // Reduce hysteresis automatically on sharp luminance spikes (fast lighting adaptation)
+        float diff = length(encNew - prevEnc);
+        float effHyst = hyst;
+        if (!forceReset && diff > 0.35) {
+            effHyst = max(hyst - 0.18, 0.5);
+        }
+        vec3 blended = mix(encNew, prevEnc, effHyst);
+        imageStore(imgDdgiIrradiance, px, vec4(blended, 1.0));
+    }
+
+    // 3. Thread 0 updates backface fraction & gentle probe relocation out of geometry
+    if (tid == 0) {
+        int backCount = 0;
+        float closestBack = 1e6;
+        vec3 closestBackDir = vec3(0.0);
+        float closestFront = 1e6;
+        vec3 closestFrontDir = vec3(0.0);
+        for (int i = 0; i < DDGI_RAYS_PER_PROBE; ++i) {
+            float d = sRays[i].w;
+            if (d < 0.0) {
+                backCount++;
+                float bd = -d * 5.0;
+                if (bd < closestBack) {
+                    closestBack = bd;
+                    closestBackDir = sDirs[i];
+                }
+            } else if (d < closestFront) {
+                closestFront = d;
+                closestFrontDir = sDirs[i];
+            }
+        }
+        float backFrac = float(backCount) / float(DDGI_RAYS_PER_PROBE);
+        vec4 curState = forceReset ? vec4(0.0) : ddgiProbeStateRO[flatIdx];
+        vec3 offset = curState.xyz;
+        float maxOff = spacing * 0.42;
+        if (backFrac > 0.25 && closestBack < spacing) {
+            offset += closestBackDir * min(closestBack + 0.15, spacing * 0.25);
+        } else if (closestFront < 0.15) {
+            offset -= closestFrontDir * (0.18 - closestFront);
+        }
+        float offLen = length(offset);
+        if (offLen > maxOff) offset *= (maxOff / offLen);
+        ddgiProbeStateRO[flatIdx] = vec4(offset, backFrac);
+    }
+}

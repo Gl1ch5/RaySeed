@@ -1,0 +1,73 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "nrd_pack.glsl"
+
+// RaySeed Hybrid RTX — G-Buffer Resolve / Guide Packing Pass
+// Populates gDepth, gReactiveMask, DLSS-RR guides, and NRD guides with 100% parity to gbuffer.comp.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba16f, binding = 4)  readonly  uniform image2D gAlbedoMetal;
+layout(rgba16f, binding = 5)  readonly  uniform image2D gNormalRough;
+layout(rgba32f, binding = 6)  readonly  uniform image2D gWorldPosDepth;
+layout(rgba16f, binding = 7)  readonly  uniform image2D gEmissiveCoat;
+
+layout(r32f,    binding = 11) writeonly uniform image2D gDepth;
+layout(r16f,    binding = 13) writeonly uniform image2D gReactiveMask;
+
+layout(rgba16f, binding = 29) writeonly uniform image2D gRrAlbedo;
+layout(rgba16f, binding = 30) writeonly uniform image2D gRrSpecAlbedo;
+layout(rgba16f, binding = 31) writeonly uniform image2D gRrNormals;
+layout(r16f,    binding = 32) writeonly uniform image2D gRrRoughness;
+
+layout(r32f,    binding = 43) writeonly uniform image2D gNrdViewZ;
+layout(rgba16f, binding = 44) writeonly uniform image2D gNrdNormalRough;
+
+float planarDepth(vec3 worldPos) {
+    return max(dot(worldPos - ubo.camPos_fov.xyz, ubo.camForward_frame.xyz), 0.1);
+}
+
+float nonLinearDepth(float linearZ) {
+    const float zN = 0.1;
+    const float zF = 600.0;
+    return clamp((zF * (linearZ - zN)) / max(linearZ * (zF - zN), 1e-4), 0.0, 1.0);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = ivec2(ubo.renderParams.xy);
+    if (px.x >= dims.x || px.y >= dims.y) return;
+
+    vec4 posDepth = imageLoad(gWorldPosDepth, px);
+    if (posDepth.w < 0.0) {
+        imageStore(gDepth,          px, vec4(1.0, 0.0, 0.0, 0.0));
+        imageStore(gReactiveMask,   px, vec4(0.0));
+        imageStore(gRrAlbedo,       px, vec4(0.0));
+        imageStore(gRrSpecAlbedo,   px, vec4(0.0));
+        imageStore(gRrNormals,      px, vec4(0.0, 1.0, 0.0, 0.0));
+        imageStore(gRrRoughness,    px, vec4(1.0, 0.0, 0.0, 0.0));
+        imageStore(gNrdViewZ,       px, vec4(1e6, 0.0, 0.0, 0.0));
+        imageStore(gNrdNormalRough, px, rsNrdPackNormalRough(vec3(0.0, 1.0, 0.0), 1.0));
+        return;
+    }
+
+    vec4 albMet = imageLoad(gAlbedoMetal, px);
+    vec4 nrmRgh = imageLoad(gNormalRough, px);
+    vec3 p = posDepth.xyz;
+    vec3 n = normalize(nrmRgh.xyz);
+    float rough = clamp(nrmRgh.w, 0.02, 0.98);
+    vec3 albedo = albMet.rgb;
+    float metallic = clamp(albMet.w, 0.0, 1.0);
+
+    float viewZ = planarDepth(p);
+    float reactive = (rough < 0.06) ? 0.65 : 0.0;
+
+    imageStore(gDepth,          px, vec4(nonLinearDepth(viewZ), 0.0, 0.0, 0.0));
+    imageStore(gReactiveMask,   px, vec4(reactive, 0.0, 0.0, 0.0));
+    imageStore(gRrAlbedo,       px, vec4(albedo * (1.0 - metallic), 1.0));
+    imageStore(gRrSpecAlbedo,   px, vec4(mix(vec3(0.04), albedo, metallic), 1.0));
+    imageStore(gRrNormals,      px, vec4(n, 0.0));
+    imageStore(gRrRoughness,    px, vec4(rough, 0.0, 0.0, 0.0));
+    imageStore(gNrdViewZ,       px, vec4(viewZ, 0.0, 0.0, 0.0));
+    imageStore(gNrdNormalRough, px, rsNrdPackNormalRough(n, rough));
+}

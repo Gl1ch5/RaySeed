@@ -1,0 +1,280 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "nrd_pack.glsl"
+#include "hybrid_ddgi_common.glsl"
+
+// RaySeed Hybrid RTX — Modular Secondary RT Pass (Cyberpunk 2077 Stack)
+// Rule: NO screen ray ever performs more than 1 geometric bounce; 2nd+ bounces come from DDGI!
+// - RT Reflections: 0.5 rpp checkerboard (on) / 1 rpp (full) / DDGI fallback (off or roughness >= roughnessCutoff)
+// - RT Diffuse GI + Emissive + RTAO:
+//     medium (0): 0 long diffuse rays -> DDGI * RTAO (1 short cosine ray)
+//     ultra  (1): 0.5 rpp checkerboard medium-range ray (emissive meshes + sky + RTAO) + DDGI
+//     psycho (2): 1 rpp full 1-bounce diffuse GI (direct + emissive + DDGI at hit) + RTAO
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba16f, binding = 4)  readonly  uniform image2D gAlbedoMetal;
+layout(rgba16f, binding = 5)  readonly  uniform image2D gNormalRough;
+layout(rgba32f, binding = 6)  readonly  uniform image2D gWorldPosDepth;
+layout(rgba16f, binding = 7)  readonly  uniform image2D gEmissiveCoat;
+
+layout(r16f,    binding = 33) writeonly uniform image2D gSpecHitDist;
+layout(r32f,    binding = 43) readonly  uniform image2D gNrdViewZ;
+layout(rgba16f, binding = 45) writeonly uniform image2D gNrdDiffIn;
+layout(rgba16f, binding = 46) writeonly uniform image2D gNrdSpecIn;
+
+layout(r16f,    binding = 54) writeonly uniform image2D gHybridRtao;
+layout(rgba16f, binding = 55) writeonly uniform image2D gHybridDdgiVis;
+
+float ignNoise(vec2 p, uint frame) {
+    vec2 pf = p + 5.588238 * float(frame & 255u);
+    return fract(52.9829189 * fract(0.06711056 * pf.x + 0.00583715 * pf.y));
+}
+
+vec3 sampleCosineHemisphere(vec3 N, float u1, float u2) {
+    float r = sqrt(clamp(u1, 0.0, 1.0));
+    float phi = 2.0 * PI * u2;
+    vec3 T, B;
+    buildBasis(N, T, B);
+    return normalize(T * (r * cos(phi)) + B * (r * sin(phi)) + N * sqrt(max(0.0, 1.0 - u1)));
+}
+
+// GGX VNDF importance sampling (Heitz 2018)
+vec3 sampleGGXVNDF(vec3 N, vec3 V, float rough, float u1, float u2) {
+    float a = max(rough * rough, 0.002);
+    vec3 T, B;
+    buildBasis(N, T, B);
+    vec3 Ve = vec3(dot(V, T), dot(V, B), max(dot(V, N), 0.001));
+    vec3 Vh = normalize(vec3(a * Ve.x, a * Ve.y, Ve.z));
+    float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+    vec3 T1 = lensq > 0.0 ? vec3(-Vh.y, Vh.x, 0.0) * inversesqrt(lensq) : vec3(1.0, 0.0, 0.0);
+    vec3 T2 = cross(Vh, T1);
+    float r = sqrt(clamp(u1, 0.0, 0.9999));
+    float phi = 2.0 * PI * u2;
+    float t1 = r * cos(phi);
+    float t2 = r * sin(phi);
+    float s = 0.5 * (1.0 + Vh.z);
+    t2 = (1.0 - s) * sqrt(max(0.0, 1.0 - t1 * t1)) + s * t2;
+    vec3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
+    vec3 Ne = normalize(vec3(a * Nh.x, a * Nh.y, max(0.0, Nh.z)));
+    return normalize(T * Ne.x + B * Ne.y + N * Ne.z);
+}
+
+// Evaluate 1-bounce shading at hit point: Direct Sun (1 shadow ray) + Local Lights + Emissive + DDGI
+vec3 shadeSingleBounceHit(vec3 ro, vec3 rd, HitInfo hit) {
+    vec3 hp = ro + rd * hit.t;
+    vec3 hn = hit.normal;
+    if (dot(hn, rd) > 0.0) hn = -hn;
+
+    vec3 alb; float rgh = 0.7; float met = 0.0; vec3 em = vec3(0.0);
+    if (hit.matId == -2) {
+        evalInfiniteGround(hp, hn, hit.t, alb, rgh, met);
+    } else {
+        GpuMaterial mat = materials[safeMatId(hit.matId)];
+        alb = mat.albedo_metallic.rgb;
+        met = clamp(mat.albedo_metallic.w, 0.0, 1.0);
+        rgh = clamp(mat.pbr_params.x, 0.03, 0.98);
+        int did = int(mat.pbr_params.w + 0.5);
+        if (did > 0) evaluateMaterialDetailEx(did, hp, hn, hit.t, alb, rgh, met);
+        em = mat.emissive_strength.rgb * mat.emissive_strength.w;
+    }
+
+    vec3 directDiff = vec3(0.0);
+    vec3 sunDir = normalize(ubo.sunDir_intensity.xyz);
+    vec3 sunRad = ubo.sunColor_fogDensity.rgb * ubo.sunDir_intensity.w;
+    float ndl = max(dot(hn, sunDir), 0.0);
+    if (ndl > 0.001 && !traceShadow(hp + hn * 0.015, sunDir, MAX_DIST)) {
+        directDiff += sunRad * ndl * INV_PI;
+    }
+
+    int lCount = int(ubo.renderParams.w);
+    for (int li = 0; li < lCount; ++li) {
+        GpuLight lt = lights[li];
+        vec3 toL = lt.pos_radius.xyz - hp;
+        float dist = length(toL);
+        if (dist < lt.pos_radius.w && dist > 0.05) {
+            vec3 L = toL / dist;
+            float lndl = max(dot(hn, L), 0.0);
+            if (lndl > 0.001) {
+                float spotFactor = 1.0;
+                if (lt.dir_type.w > 0.5) {
+                    spotFactor = smoothstep(lt.extra.y, lt.extra.x, dot(-L, normalize(lt.dir_type.xyz)));
+                }
+                if (spotFactor > 0.001 && !traceShadow(hp + hn * 0.015, L, dist - 0.05)) {
+                    float att = pow(clamp(1.0 - dist / lt.pos_radius.w, 0.0, 1.0), 2.0) / (1.0 + dist * dist * 0.35);
+                    directDiff += lt.color_intensity.rgb * lt.color_intensity.w * att * spotFactor * lndl * INV_PI;
+                }
+            }
+        }
+    }
+
+    // 2nd+ bounce indirect light strictly from DDGI probe grid
+    vec3 ddgi = sampleDdgiIrradiance(hp, hn, -rd);
+    return min(em + alb * (1.0 - met) * (directDiff + ddgi), vec3(16.0));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = ivec2(ubo.renderParams.xy);
+    if (px.x >= dims.x || px.y >= dims.y) return;
+
+    vec4 posDepth = imageLoad(gWorldPosDepth, px);
+    if (posDepth.w < 0.0) {
+        imageStore(gNrdDiffIn,    px, vec4(0.0));
+        imageStore(gNrdSpecIn,    px, vec4(0.0));
+        imageStore(gSpecHitDist,  px, vec4(MAX_DIST, 0.0, 0.0, 0.0));
+        imageStore(gHybridRtao,   px, vec4(1.0, 0.0, 0.0, 0.0));
+        imageStore(gHybridDdgiVis,px, vec4(0.0));
+        return;
+    }
+
+    vec4 nrmRgh = imageLoad(gNormalRough, px);
+    vec3 p = posDepth.xyz;
+    vec3 N = normalize(nrmRgh.xyz);
+    float rough = clamp(nrmRgh.w, 0.02, 0.98);
+    vec3 V = normalize(ubo.camPos_fov.xyz - p);
+
+    uint frame = uint(ubo.camForward_frame.w);
+    int giPreset = int(ubo.hybridParams0.y + 0.5);   // 0=medium, 1=ultra, 2=psycho
+    int reflMode = int(ubo.hybridParams0.z + 0.5);   // 0=off, 1=on(0.5rpp), 2=full(1rpp)
+    bool rtaoOn  = (ubo.hybridParams1.x > 0.5);
+    float roughCutoff = clamp(ubo.hybridParams1.y, 0.05, 1.0);
+    float aoRadius = max(ubo.ddgiPrevOrigin.w, 0.5);
+
+    int modeFlags = int(ubo.skyHorizon_reflStr.z + 0.5);
+    bool useRelax = ((modeFlags & 16) != 0);
+    float viewZ = imageLoad(gNrdViewZ, px).r;
+
+    // Pure DDGI sample at primary surface (used for medium preset, ?pass=ddgi, and rough specular fallback)
+    vec3 ddgiSurf = sampleDdgiIrradiance(p, N, V);
+    imageStore(gHybridDdgiVis, px, vec4(ddgiSurf, 1.0));
+
+    float u1 = ignNoise(vec2(px), frame);
+    float u2 = ignNoise(vec2(px) + vec2(17.0, 31.0), frame);
+    bool checkerHit = (((px.x + px.y + int(frame)) & 1) == 0);
+
+    // =========================================================================
+    // 1. RT DIFFUSE GI + EMISSIVE MESH LIGHTING + RTAO
+    // =========================================================================
+    vec3 diffGI = ddgiSurf;
+    float diffHitT = 2.0;
+    float rtao = 1.0;
+
+    if (giPreset == 0) {
+        // MEDIUM: 0 long diffuse rays -> DDGI + optional 1 short RTAO ray
+        if (rtaoOn) {
+            vec3 aoDir = sampleCosineHemisphere(N, u1, u2);
+            HitInfo aoHit = traceSceneEx(p + N * 0.015, aoDir, aoRadius, true);
+            if (aoHit.matId != -1) {
+                rtao = clamp(aoHit.t / aoRadius, 0.15, 1.0);
+                diffHitT = aoHit.t;
+            } else {
+                rtao = 1.0;
+                diffHitT = aoRadius;
+            }
+            diffGI = ddgiSurf * mix(1.0, rtao, 0.65);
+        }
+    } else if (giPreset == 1) {
+        // ULTRA: 0.5 rpp checkerboard medium-range ray (emissive meshes + sky + RTAO) + DDGI
+        if (checkerHit) {
+            vec3 dDir = sampleCosineHemisphere(N, u1, u2);
+            const float midRange = 12.0;
+            HitInfo dh = traceSceneEx(p + N * 0.015, dDir, midRange, true);
+            if (dh.matId == -1) {
+                // Unoccluded within mid-range: blend sky + DDGI
+                vec3 sky = min(sampleHdri(dDir), vec3(10.0));
+                diffGI = mix(ddgiSurf, sky, 0.65);
+                diffHitT = midRange;
+                rtao = 1.0;
+            } else {
+                diffHitT = dh.t;
+                if (rtaoOn && dh.t < aoRadius) {
+                    rtao = clamp(dh.t / aoRadius, 0.15, 1.0);
+                }
+                // Catch Emissive meshes + 1-bounce hit + DDGI
+                diffGI = shadeSingleBounceHit(p + N * 0.015, dDir, dh);
+            }
+        } else {
+            // Off-checkerboard pixel: mark hitT = 0 for denoiser checkerboard fill, fallback to DDGI in raw
+            diffGI = ddgiSurf;
+            diffHitT = 0.0;
+            rtao = 1.0;
+        }
+    } else {
+        // PSYCHO: 1 rpp full 1-bounce screen-space diffuse GI + Emissive + DDGI at hit + exact RTAO
+        vec3 dDir = sampleCosineHemisphere(N, u1, u2);
+        HitInfo dh = traceSceneEx(p + N * 0.015, dDir, MAX_DIST, true);
+        if (dh.matId == -1) {
+            diffGI = min(sampleHdri(dDir), vec3(10.0));
+            diffHitT = MAX_DIST;
+            rtao = 1.0;
+        } else {
+            diffHitT = dh.t;
+            if (rtaoOn && dh.t < aoRadius) {
+                rtao = clamp(dh.t / aoRadius, 0.15, 1.0);
+            }
+            diffGI = shadeSingleBounceHit(p + N * 0.015, dDir, dh);
+        }
+    }
+    diffGI *= ubo.skyTop_giStrength.w;
+
+    // =========================================================================
+    // 2. RT REFLECTIONS (0.5 rpp checkerboard / 1 rpp full + Roughness Cutoff)
+    // =========================================================================
+    vec3 specRefl = vec3(0.0);
+    float specHitT = 0.0;
+    vec3 Rdom = normalize(mix(reflect(-V, N), N, rough * rough));
+
+    bool traceRefl = (reflMode > 0) && (rough < roughCutoff);
+    if (!traceRefl) {
+        // Roughness >= cutoff or reflections off -> zero RT rays, approximate from DDGI dominant direction
+        specRefl = sampleDdgiIrradiance(p, Rdom, V) * ubo.skyHorizon_reflStr.w;
+        specHitT = 2.0;
+    } else {
+        bool doTrace = (reflMode == 2) || checkerHit;
+        if (doTrace) {
+            float su1 = ignNoise(vec2(px) + vec2(53.0, 11.0), frame);
+            float su2 = ignNoise(vec2(px) + vec2(71.0, 29.0), frame);
+            vec3 specDir;
+            float specWeight = 1.0;
+            if (rough < 0.04) {
+                specDir = reflect(-V, N);
+            } else {
+                vec3 H = sampleGGXVNDF(N, V, rough, su1, su2);
+                specDir = reflect(-V, H);
+                if (dot(specDir, N) > 0.001) {
+                    float G = geometrySmith(N, V, specDir, rough);
+                    float NdotV = max(dot(N, V), 0.001);
+                    float NdotH = max(dot(N, H), 0.001);
+                    float VdotH = max(dot(V, H), 0.001);
+                    specWeight = clamp((G * VdotH) / max(NdotV * NdotH, 0.001), 0.0, 2.0);
+                } else {
+                    specWeight = 0.0;
+                }
+            }
+            if (specWeight > 0.0) {
+                HitInfo sh = traceSceneEx(p + N * 0.015, specDir, MAX_DIST, true);
+                if (sh.matId == -1) {
+                    specRefl = min(sampleHdri(specDir), vec3(12.0)) * specWeight;
+                    specHitT = MAX_DIST;
+                } else {
+                    specRefl = shadeSingleBounceHit(p + N * 0.015, specDir, sh) * specWeight;
+                    specHitT = sh.t;
+                }
+                specRefl *= ubo.skyHorizon_reflStr.w;
+            } else {
+                specRefl = sampleDdgiIrradiance(p, Rdom, V) * ubo.skyHorizon_reflStr.w;
+                specHitT = 0.0;
+            }
+        } else {
+            // Off-checkerboard pixel in 0.5 rpp mode: hitT = 0 signals denoiser to reconstruct from neighbors/history
+            specRefl = sampleDdgiIrradiance(p, Rdom, V) * ubo.skyHorizon_reflStr.w;
+            specHitT = 0.0;
+        }
+    }
+
+    imageStore(gHybridRtao,  px, vec4(rtao, 0.0, 0.0, 0.0));
+    imageStore(gSpecHitDist, px, vec4(clamp(specHitT, 0.0, 65000.0), 0.0, 0.0, 0.0));
+    imageStore(gNrdDiffIn,   px, rsNrdPackRadiance(max(diffGI, vec3(0.0)), diffHitT, viewZ, 1.0, useRelax));
+    imageStore(gNrdSpecIn,   px, rsNrdPackRadiance(max(specRefl, vec3(0.0)), specHitT, viewZ, rough, useRelax));
+}

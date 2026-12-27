@@ -42,7 +42,7 @@ if defined NRD_HLSLI_DIR if defined NRD_CFG_DIR (
 )
 if not exist "shaders\rt" mkdir "shaders\rt"
 echo [RaySeed] Compiling SW-BVH + HW-RT shaders (%GLSL%)...
-for %%s in (gbuffer.comp pathtrace.comp pt_denoise.comp nrd_composite.comp taa.comp auto_exposure.comp postprocess.comp latewarp.comp) do (
+for %%s in (gbuffer.comp pathtrace.comp pt_denoise.comp nrd_composite.comp taa.comp auto_exposure.comp postprocess.comp latewarp.comp hybrid_gbuf_resolve.comp hybrid_ddgi_trace.comp hybrid_ddgi_update.comp hybrid_ddgi_border.comp hybrid_shadows.comp hybrid_rt_lighting.comp hybrid_denoise.comp hybrid_composite.comp) do (
     "%GLSL%" -V --target-env vulkan1.2 -Ishaders -Ibuild/hooks %NRD_GLSL_FLAGS% "shaders\%%s" -o "shaders\%%s.spv" || exit /b 1
     "%GLSL%" -V --target-env vulkan1.2 -DAETHER_USE_HW_RT -Ishaders -Ibuild/hooks %NRD_GLSL_FLAGS% "shaders\%%s" -o "shaders\rt\%%s.spv" || exit /b 1
 )

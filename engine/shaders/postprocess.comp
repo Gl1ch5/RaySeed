@@ -1,6 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
+#include "nrd_pack.glsl"
 
 // RaySeed Pass 5: Mini-ReShade (AgX / ACES Filmic / Khronos PBR Neutral / Reinhard + EV/Auto-Exp + 3D LUT) + Minimal HUD
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -15,6 +16,14 @@ layout(rgba16f, binding = 22) readonly  uniform image2D imgHdrOutput;
 layout(rgba16f, binding = 50) readonly  uniform image2D imgTaaHistOut;
 layout(rgba8,   binding = 23) readonly  uniform image2D imgHud;
 layout(rgba8,   binding = 15) writeonly uniform image2D imgFinal;
+layout(rgba16f, binding = 45) readonly  uniform image2D gNrdDiffIn;
+layout(rgba16f, binding = 46) readonly  uniform image2D gNrdSpecIn;
+layout(rgba16f, binding = 47) readonly  uniform image2D gNrdDiffOut;
+layout(rgba16f, binding = 48) readonly  uniform image2D gNrdSpecOut;
+layout(r16f,    binding = 52) readonly  uniform image2D gHybridShadowIn;
+layout(r16f,    binding = 53) readonly  uniform image2D gHybridShadowOut;
+layout(r16f,    binding = 54) readonly  uniform image2D gHybridRtao;
+layout(rgba16f, binding = 55) readonly  uniform image2D gHybridDdgiVis;
 
 vec3 agxDefaultContrastApprox(vec3 x) {
     vec3 x2 = x * x;
@@ -149,6 +158,37 @@ void main() {
     } else if (debugMode == 7) {
         vec2 mv = imageLoad(gMotionVec, renPx).xy;
         outSrgb = vec3(clamp(abs(mv.x) * 20.0, 0.0, 1.0), clamp(abs(mv.y) * 20.0, 0.0, 1.0), 0.0);
+    } else if (debugMode == 8) {
+        // DDGI pure probe irradiance AOV
+        vec4 pd = imageLoad(gWorldPosDepth, renPx);
+        vec3 ddgi = (pd.w < 0.0) ? vec3(0.0) : imageLoad(gHybridDdgiVis, renPx).rgb;
+        outSrgb = pow(clamp(applyToneMap(ddgi * expMul, tmMode), 0.0, 1.0), vec3(1.0 / 2.2));
+    } else if (debugMode == 9) {
+        // RTAO visibility AOV
+        vec4 pd = imageLoad(gWorldPosDepth, renPx);
+        float ao = (pd.w < 0.0) ? 1.0 : clamp(imageLoad(gHybridRtao, renPx).r, 0.0, 1.0);
+        outSrgb = vec3(ao);
+    } else if (debugMode == 10) {
+        // RT Sun Shadows AOV (denoised when available, raw otherwise)
+        vec4 pd = imageLoad(gWorldPosDepth, renPx);
+        float sh = 1.0;
+        if (pd.w >= 0.0) {
+            if (useDlss) sh = rsNrdUnpackShadow(imageLoad(gHybridShadowOut, renPx));
+            else sh = (imageLoad(gHybridShadowIn, renPx).r >= 65000.0) ? 1.0 : 0.0;
+        }
+        outSrgb = vec3(clamp(sh, 0.0, 1.0));
+    } else if (debugMode == 11) {
+        // Hybrid Diffuse GI (demodulated)
+        vec4 pd = imageLoad(gWorldPosDepth, renPx);
+        bool useRelax = ((modeFlags & 16) != 0);
+        vec3 d = (pd.w < 0.0) ? vec3(0.0) : rsNrdUnpackRadiance(useDlss ? imageLoad(gNrdDiffOut, renPx) : imageLoad(gNrdDiffIn, renPx), useRelax);
+        outSrgb = pow(clamp(applyToneMap(d * expMul, tmMode), 0.0, 1.0), vec3(1.0 / 2.2));
+    } else if (debugMode == 12) {
+        // Hybrid Specular Reflections (demodulated)
+        vec4 pd = imageLoad(gWorldPosDepth, renPx);
+        bool useRelax = ((modeFlags & 16) != 0);
+        vec3 sp = (pd.w < 0.0) ? vec3(0.0) : rsNrdUnpackRadiance(useDlss ? imageLoad(gNrdSpecOut, renPx) : imageLoad(gNrdSpecIn, renPx), useRelax);
+        outSrgb = pow(clamp(applyToneMap(sp * expMul, tmMode), 0.0, 1.0), vec3(1.0 / 2.2));
     } else {
         vec3 hdr = useTaaOut ? imageLoad(imgTaaHistOut, renPx).rgb : (useDlss ? imageLoad(imgHdrOutput, hdrOutPx).rgb : imageLoad(imgHdrInput, renPx).rgb);
         float bloomStr = ubo.postParams.x;

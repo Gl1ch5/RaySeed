@@ -1,0 +1,213 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "nrd_pack.glsl"
+
+// RaySeed Hybrid RTX — Built-in Demodulated Spatiotemporal Denoiser (SVGF / NRD fallback)
+// Denoises Diffuse GI, Specular Reflections (with 0.5 rpp checkerboard fill), and RT Sun Shadows
+// completely in DEMODULATED irradiance space so albedo textures stay 100% razor-sharp!
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba16f, binding = 5)  readonly  uniform image2D gNormalRough;
+layout(rgba32f, binding = 6)  readonly  uniform image2D gWorldPosDepth;
+layout(rg16f,   binding = 12) readonly  uniform image2D gMotionVec;
+
+layout(rgba16f, binding = 45) readonly  uniform image2D gNrdDiffIn;
+layout(rgba16f, binding = 46) readonly  uniform image2D gNrdSpecIn;
+layout(rgba16f, binding = 47) writeonly uniform image2D gNrdDiffOut;
+layout(rgba16f, binding = 48) writeonly uniform image2D gNrdSpecOut;
+
+layout(r16f,    binding = 52) readonly  uniform image2D gHybridShadowIn;
+layout(r16f,    binding = 53) writeonly uniform image2D gHybridShadowOut;
+
+layout(rgba16f, binding = 62) readonly  uniform image2D imgHybridDiffHistIn;
+layout(rgba16f, binding = 63) writeonly uniform image2D imgHybridDiffHistOut;
+layout(rgba16f, binding = 64) readonly  uniform image2D imgHybridSpecHistIn;
+layout(rgba16f, binding = 65) writeonly uniform image2D imgHybridSpecHistOut;
+layout(rg16f,   binding = 66) readonly  uniform image2D imgHybridShadowHistIn;
+layout(rg16f,   binding = 67) writeonly uniform image2D imgHybridShadowHistOut;
+
+vec3 rgbToYCoCg(vec3 c) {
+    return vec3(
+        0.25 * c.r + 0.5 * c.g + 0.25 * c.b,
+        0.5  * c.r - 0.5 * c.b,
+       -0.25 * c.r + 0.5 * c.g - 0.25 * c.b
+    );
+}
+vec3 yCoCgToRgb(vec3 y) {
+    return vec3(y.x + y.y - y.z, y.x + y.z, y.x - y.y - y.z);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = ivec2(ubo.renderParams.xy);
+    if (px.x >= dims.x || px.y >= dims.y) return;
+
+    vec4 cPosD = imageLoad(gWorldPosDepth, px);
+    if (cPosD.w < 0.0) {
+        imageStore(gNrdDiffOut, px, vec4(0.0));
+        imageStore(gNrdSpecOut, px, vec4(0.0));
+        imageStore(gHybridShadowOut, px, vec4(1.0, 0.0, 0.0, 0.0));
+        imageStore(imgHybridDiffHistOut, px, vec4(0.0));
+        imageStore(imgHybridSpecHistOut, px, vec4(0.0));
+        imageStore(imgHybridShadowHistOut, px, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    int modeFlags = int(ubo.skyHorizon_reflStr.z + 0.5);
+    bool useRelax = ((modeFlags & 16) != 0);
+
+    vec4 cNR = imageLoad(gNormalRough, px);
+    vec3 cN = normalize(cNR.xyz);
+    float cD = cPosD.w;
+    float cR = clamp(cNR.w, 0.02, 0.98);
+
+    vec4 cDiffRaw = imageLoad(gNrdDiffIn, px);
+    vec4 cSpecRaw = imageLoad(gNrdSpecIn, px);
+    vec3 cDiff = rsNrdUnpackRadiance(cDiffRaw, useRelax);
+    vec3 cSpec = rsNrdUnpackRadiance(cSpecRaw, useRelax);
+    float cPen = imageLoad(gHybridShadowIn, px).r;
+    float cShad = (cPen >= 65000.0) ? 1.0 : 0.0;
+
+    // 5x5 edge-aware A-Trous spatial filter in demodulated space (handles 0.5 rpp checkerboard cleanly)
+    const float kW[3] = float[3](1.0, 0.72, 0.38);
+    int diffStep = 2;
+    int specStep = (cR > 0.25) ? 2 : 1;
+
+    vec3 diffSum = cDiff * (cDiffRaw.a > 0.0 ? 1.0 : 0.25);
+    float diffWSum = (cDiffRaw.a > 0.0 ? 1.0 : 0.25);
+
+    vec3 specSum = cSpec * (cSpecRaw.a > 0.0 ? 1.0 : 0.2);
+    float specWSum = (cSpecRaw.a > 0.0 ? 1.0 : 0.2);
+
+    float shadSum = cShad;
+    float shadWSum = 1.0;
+
+    vec3 diffM1 = rgbToYCoCg(cDiff), diffM2 = diffM1 * diffM1;
+    vec3 specM1 = rgbToYCoCg(cSpec), specM2 = specM1 * specM1;
+    float mCount = 1.0;
+
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            float wK = kW[abs(dx)] * kW[abs(dy)];
+
+            ivec2 qd = clamp(px + ivec2(dx, dy) * diffStep, ivec2(0), dims - 1);
+            vec4 qPosD = imageLoad(gWorldPosDepth, qd);
+            if (qPosD.w > 0.0) {
+                vec4 qNR = imageLoad(gNormalRough, qd);
+                float nDot = max(dot(cN, normalize(qNR.xyz)), 0.0);
+                float wN = pow(nDot, 20.0);
+                float relD = abs(qPosD.w - cD) / max(cD * 0.07, 0.05);
+                float wD = exp(-relD * relD);
+                float wGeo = wK * wN * wD;
+
+                vec4 qDiffRaw = imageLoad(gNrdDiffIn, qd);
+                vec3 qDiff = rsNrdUnpackRadiance(qDiffRaw, useRelax);
+                float qValid = (qDiffRaw.a > 0.0) ? 1.0 : 0.25;
+                diffSum += qDiff * (wGeo * qValid);
+                diffWSum += wGeo * qValid;
+
+                float qPen = imageLoad(gHybridShadowIn, qd).r;
+                float qShad = (qPen >= 65000.0) ? 1.0 : 0.0;
+                shadSum += qShad * wGeo;
+                shadWSum += wGeo;
+
+                if (abs(dx) <= 1 && abs(dy) <= 1) {
+                    vec3 yc = rgbToYCoCg(qDiff);
+                    diffM1 += yc; diffM2 += yc * yc;
+                    mCount += 1.0;
+                }
+            }
+
+            ivec2 qs = clamp(px + ivec2(dx, dy) * specStep, ivec2(0), dims - 1);
+            vec4 qsPosD = imageLoad(gWorldPosDepth, qs);
+            if (qsPosD.w > 0.0) {
+                vec4 qsNR = imageLoad(gNormalRough, qs);
+                float nDot = max(dot(cN, normalize(qsNR.xyz)), 0.0);
+                float wN = pow(nDot, 32.0);
+                float relD = abs(qsPosD.w - cD) / max(cD * 0.05, 0.04);
+                float wD = exp(-relD * relD);
+                float wR = exp(-abs(qsNR.w - cR) * 10.0);
+                vec4 qSpecRaw = imageLoad(gNrdSpecIn, qs);
+                vec3 qSpec = rsNrdUnpackRadiance(qSpecRaw, useRelax);
+                float qValid = (qSpecRaw.a > 0.0) ? 1.0 : 0.2;
+                float wS = wK * wN * wD * wR * qValid;
+                specSum += qSpec * wS;
+                specWSum += wS;
+
+                if (abs(dx) <= 1 && abs(dy) <= 1) {
+                    vec3 syc = rgbToYCoCg(qSpec);
+                    specM1 += syc; specM2 += syc * syc;
+                }
+            }
+        }
+    }
+
+    vec3 diffSpatial = diffSum / max(diffWSum, 1e-4);
+    vec3 specSpatial = specSum / max(specWSum, 1e-4);
+    float shadSpatial = clamp(shadSum / max(shadWSum, 1e-4), 0.0, 1.0);
+
+    // Temporal accumulation with YCoCg variance clipping
+    uint frame = uint(ubo.camForward_frame.w);
+    vec3 diffOut = diffSpatial;
+    vec3 specOut = specSpatial;
+    float shadOut = shadSpatial;
+    float histCount = 1.0;
+
+    if (frame > 0u && ubo.hybridParams1.w < 0.5) {
+        vec2 mvec = imageLoad(gMotionVec, px).xy;
+        vec2 uv = (vec2(px) + 0.5) / vec2(dims);
+        vec2 prevUv = uv + mvec;
+        if (prevUv.x >= 0.001 && prevUv.x <= 0.999 && prevUv.y >= 0.001 && prevUv.y <= 0.999) {
+            vec2 fPos = prevUv * vec2(dims) - 0.5;
+            ivec2 p0 = clamp(ivec2(floor(fPos)), ivec2(0), dims - 1);
+            ivec2 p1 = clamp(p0 + ivec2(1, 1), ivec2(0), dims - 1);
+            vec2 f = clamp(fract(fPos), vec2(0.0), vec2(1.0));
+
+            vec4 dh00 = imageLoad(imgHybridDiffHistIn, ivec2(p0.x, p0.y));
+            vec4 dh10 = imageLoad(imgHybridDiffHistIn, ivec2(p1.x, p0.y));
+            vec4 dh01 = imageLoad(imgHybridDiffHistIn, ivec2(p0.x, p1.y));
+            vec4 dh11 = imageLoad(imgHybridDiffHistIn, ivec2(p1.x, p1.y));
+            vec4 prevDiff = mix(mix(dh00, dh10, f.x), mix(dh01, dh11, f.x), f.y);
+
+            vec4 sh00 = imageLoad(imgHybridSpecHistIn, ivec2(p0.x, p0.y));
+            vec4 sh10 = imageLoad(imgHybridSpecHistIn, ivec2(p1.x, p0.y));
+            vec4 sh01 = imageLoad(imgHybridSpecHistIn, ivec2(p0.x, p1.y));
+            vec4 sh11 = imageLoad(imgHybridSpecHistIn, ivec2(p1.x, p1.y));
+            vec4 prevSpec = mix(mix(sh00, sh10, f.x), mix(sh01, sh11, f.x), f.y);
+
+            vec2 xh00 = imageLoad(imgHybridShadowHistIn, ivec2(p0.x, p0.y)).rg;
+            vec2 xh10 = imageLoad(imgHybridShadowHistIn, ivec2(p1.x, p0.y)).rg;
+            vec2 xh01 = imageLoad(imgHybridShadowHistIn, ivec2(p0.x, p1.y)).rg;
+            vec2 xh11 = imageLoad(imgHybridShadowHistIn, ivec2(p1.x, p1.y)).rg;
+            vec2 prevShad = mix(mix(xh00, xh10, f.x), mix(xh01, xh11, f.x), f.y);
+
+            if (prevDiff.a > 0.5) {
+                float mvLen = length(mvec * vec2(dims));
+                histCount = min(prevDiff.a + 1.0, 24.0);
+                float alpha = clamp(max(1.0 / histCount, 0.06) + mvLen * 0.05, 0.06, 0.55);
+
+                vec3 dMean = diffM1 / max(mCount, 1.0);
+                vec3 dSig  = sqrt(max(diffM2 / max(mCount, 1.0) - dMean * dMean, vec3(0.0)));
+                vec3 dClamp = max(yCoCgToRgb(clamp(rgbToYCoCg(prevDiff.rgb), dMean - dSig * 2.2, dMean + dSig * 2.2)), vec3(0.0));
+                diffOut = mix(dClamp, diffSpatial, alpha);
+
+                vec3 sMean = specM1 / max(mCount, 1.0);
+                vec3 sSig  = sqrt(max(specM2 / max(mCount, 1.0) - sMean * sMean, vec3(0.0)));
+                vec3 sClamp = max(yCoCgToRgb(clamp(rgbToYCoCg(prevSpec.rgb), sMean - sSig * 2.0, sMean + sSig * 2.0)), vec3(0.0));
+                specOut = mix(sClamp, specSpatial, clamp(alpha * 1.15, 0.08, 0.65));
+
+                shadOut = mix(clamp(prevShad.r, 0.0, 1.0), shadSpatial, alpha);
+            }
+        }
+    }
+
+    imageStore(imgHybridDiffHistOut,   px, vec4(diffOut, histCount));
+    imageStore(imgHybridSpecHistOut,   px, vec4(specOut, histCount));
+    imageStore(imgHybridShadowHistOut, px, vec4(shadOut, histCount, 0.0, 0.0));
+
+    imageStore(gNrdDiffOut,      px, vec4(diffOut, cDiffRaw.a));
+    imageStore(gNrdSpecOut,      px, vec4(specOut, cSpecRaw.a));
+    imageStore(gHybridShadowOut, px, vec4(shadOut, 0.0, 0.0, 0.0));
+}

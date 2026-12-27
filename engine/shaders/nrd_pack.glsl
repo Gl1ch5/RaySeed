@@ -36,6 +36,13 @@
       vec3 rf0 = mix(vec3(0.04), baseColor, metallic);
       NRD_MaterialFactors(N, V, diffAlb, rf0, roughness, outDiffFactor, outSpecFactor);
   }
+  float rsNrdPackPenumbra(float hitDist, float tanLightAngle) {
+      return SIGMA_FrontEnd_PackPenumbra(hitDist, tanLightAngle);
+  }
+
+  float rsNrdUnpackShadow(vec4 packed) {
+      return SIGMA_BackEnd_UnpackShadow(packed).x;
+  }
 #else
   vec4 rsNrdPackNormalRough(vec3 N, float roughness) {
       return vec4(normalize(N) * 0.5 + 0.5, clamp(roughness, 0.02, 0.99));
@@ -56,6 +63,13 @@
       vec3 F = F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(1.0 - NdotV, 5.0);
       outDiffFactor = albedo * (vec3(1.0) - F) * (1.0 - metallic);
       outSpecFactor = F;
+  }
+  float rsNrdPackPenumbra(float hitDist, float tanLightAngle) {
+      return (hitDist >= 600.0) ? 65504.0 : max(hitDist * max(tanLightAngle, 1e-4), 0.0);
+  }
+
+  float rsNrdUnpackShadow(vec4 packed) {
+      return clamp(packed.x, 0.0, 1.0);
   }
 #endif
 

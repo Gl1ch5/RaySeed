@@ -1,0 +1,66 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "nrd_pack.glsl"
+
+// RaySeed Hybrid RTX — RT Soft Sun Shadows Pass (1 cone-sampled ray -> NRD SIGMA_SHADOW penumbra / hitT)
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba16f, binding = 5)  readonly  uniform image2D gNormalRough;
+layout(rgba32f, binding = 6)  readonly  uniform image2D gWorldPosDepth;
+layout(r16f,    binding = 52) writeonly uniform image2D gHybridShadowIn;
+
+float ignNoise(vec2 p, uint frame) {
+    vec2 pf = p + 5.588238 * float(frame & 255u);
+    return fract(52.9829189 * fract(0.06711056 * pf.x + 0.00583715 * pf.y));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = ivec2(ubo.renderParams.xy);
+    if (px.x >= dims.x || px.y >= dims.y) return;
+
+    vec4 posDepth = imageLoad(gWorldPosDepth, px);
+    if (posDepth.w < 0.0) {
+        imageStore(gHybridShadowIn, px, vec4(65504.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    bool shadowsOn = (ubo.hybridParams0.w > 0.5);
+    if (!shadowsOn) {
+        imageStore(gHybridShadowIn, px, vec4(65504.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    vec3 p = posDepth.xyz;
+    vec3 N = normalize(imageLoad(gNormalRough, px).xyz);
+    vec3 sunDir = normalize(ubo.sunDir_intensity.xyz);
+    float ndl = dot(N, sunDir);
+    if (ndl <= 0.001) {
+        imageStore(gHybridShadowIn, px, vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    // Cone-sampled soft sun shadow ray (angular radius ~0.015 rad, ~0.86 deg for soft penumbra)
+    const float tanSunAngle = 0.015;
+    uint frame = uint(ubo.camForward_frame.w);
+    float u1 = ignNoise(vec2(px), frame);
+    float u2 = ignNoise(vec2(px) + vec2(37.0, 17.0), frame);
+    float r = sqrt(u1) * tanSunAngle;
+    float phi = 2.0 * PI * u2;
+    vec3 T, B;
+    buildBasis(sunDir, T, B);
+    vec3 rayDir = normalize(sunDir + T * (r * cos(phi)) + B * (r * sin(phi)));
+
+    float sunMaxT = max(ubo.worldParams.x, 250.0);
+    HitInfo hit = traceSceneEx(p + N * 0.018, rayDir, sunMaxT, true);
+
+    float penumbra;
+    if (hit.matId == -1) {
+        penumbra = 65504.0; // unoccluded (NRD SIGMA convention: >= 65504 means lit)
+    } else {
+        penumbra = rsNrdPackPenumbra(hit.t, tanSunAngle);
+    }
+
+    imageStore(gHybridShadowIn, px, vec4(penumbra, 0.0, 0.0, 0.0));
+}
