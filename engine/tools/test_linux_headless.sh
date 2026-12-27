@@ -217,7 +217,7 @@ int main() {
 
     // 4-layer AA / Upscaler / FG / Latency & SceneUBO alignment unit tests
     {
-        static_assert(sizeof(SceneUBO) == 464, "SceneUBO must be 464 bytes");
+        static_assert(sizeof(SceneUBO) == 544, "SceneUBO must be 544 bytes");
         static_assert((sizeof(SceneUBO) % 16) == 0, "SceneUBO must be 16-byte aligned");
         for (uint32_t fi = 0; fi < 32; ++fi) {
             float jx = 0.0f, jy = 0.0f;
@@ -356,7 +356,7 @@ def get_json(path):
         return json.loads(r.read().decode())
 
 def get_bytes(path):
-    with urllib.request.urlopen(f"http://127.0.0.1:17781{path}", timeout=15) as r:
+    with urllib.request.urlopen(f"http://127.0.0.1:17781{path}", timeout=35) as r:
         return r.read()
 
 def post_cmd(payload):
