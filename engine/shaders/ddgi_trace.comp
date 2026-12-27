@@ -1,0 +1,91 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "ddgi_common.glsl"
+
+// Pass DDGI-1: Hardware/SW Ray-Traced Probe Ray Generation (32 rays per probe, 256 probes)
+// Uses VK_KHR_ray_query on Adreno 840 (and SW-BVH fallback on non-RT GPUs).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    int probeIdx = int(gl_WorkGroupID.x);
+    int rayIdx   = int(gl_LocalInvocationID.x);
+    if (probeIdx >= DDGI_NUM_PROBES || rayIdx >= DDGI_RAYS_PER_PROBE) return;
+
+    ivec3 g = ddgiProbeIdxToGrid(probeIdx);
+    vec3 probePos = ddgiProbeWorldPos(g);
+
+    uint frame = uint(ubo.camForward_frame.w);
+    mat3 rot = ddgiFrameRotation(frame);
+    vec3 rayDir = normalize(rot * ddgiSphericalFibonacci(rayIdx, DDGI_RAYS_PER_PROBE));
+
+    HitInfo h = traceSceneEx(probePos, rayDir, DDGI_MAX_RAY_DIST, false);
+    vec3 radiance = vec3(0.0);
+    float hitDist = DDGI_MAX_RAY_DIST;
+
+    if (h.matId == -1) {
+        radiance = min(sampleHdri(rayDir), vec3(10.0));
+        hitDist = DDGI_MAX_RAY_DIST;
+    } else {
+        vec3 hp = probePos + rayDir * h.t;
+        vec3 hn = h.normal;
+        bool backface = (dot(hn, rayDir) > 0.0);
+        if (backface) {
+            hitDist = -h.t * 0.2;
+            radiance = vec3(0.0);
+        } else {
+            hitDist = min(h.t, DDGI_MAX_RAY_DIST);
+            vec3 alb; float met; float rgh; vec3 em = vec3(0.0);
+            if (h.matId == -2) {
+                evalInfiniteGround(hp, hn, h.t, alb, rgh, met);
+            } else {
+                GpuMaterial m = materials[safeMatId(h.matId)];
+                alb = m.albedo_metallic.rgb;
+                met = clamp(m.albedo_metallic.w, 0.0, 1.0);
+                rgh = clamp(m.pbr_params.x, 0.04, 0.98);
+                int did = int(m.pbr_params.w + 0.5);
+                if (did > 0) evaluateMaterialDetailEx(did, hp, hn, h.t, alb, rgh, met);
+                em = m.emissive_strength.rgb * m.emissive_strength.w;
+            }
+
+            // Direct Sun lighting with 1 hardware shadow ray
+            vec3 sunDir = normalize(ubo.sunDir_intensity.xyz);
+            vec3 sunRad = ubo.sunColor_fogDensity.rgb * ubo.sunDir_intensity.w;
+            float ndl = max(dot(hn, sunDir), 0.0);
+            vec3 direct = vec3(0.0);
+            if (ndl > 0.001 && !traceShadow(hp + hn * 0.02, sunDir, DDGI_MAX_RAY_DIST)) {
+                direct += sunRad * ndl * INV_PI;
+            }
+
+            // Point / Spot lights
+            int lCount = int(ubo.renderParams.w);
+            for (int li = 0; li < lCount; ++li) {
+                GpuLight lt = lights[li];
+                vec3 toL = lt.pos_radius.xyz - hp;
+                float dist = length(toL);
+                if (dist < lt.pos_radius.w && dist > 0.05) {
+                    vec3 L = toL / dist;
+                    float lndl = max(dot(hn, L), 0.0);
+                    if (lndl > 0.001) {
+                        float spotFactor = 1.0;
+                        if (lt.dir_type.w > 0.5) {
+                            spotFactor = smoothstep(lt.extra.y, lt.extra.x, dot(-L, normalize(lt.dir_type.xyz)));
+                        }
+                        if (spotFactor > 0.001 && !traceShadow(hp + hn * 0.02, L, dist - 0.05)) {
+                            float att = pow(clamp(1.0 - dist / lt.pos_radius.w, 0.0, 1.0), 2.0) / (1.0 + dist * dist * 0.35);
+                            direct += lt.color_intensity.rgb * lt.color_intensity.w * att * spotFactor * lndl * INV_PI;
+                        }
+                    }
+                }
+            }
+
+            // Infinite-bounce GI feedback from previous frame's DDGI irradiance atlas
+            vec3 prevIrr = (frame > 0u) ? sampleDdgiIrradiance(hp, hn, -rayDir) : vec3(0.0);
+            float giStr = clamp(ubo.skyTop_giStrength.w, 0.0, 2.0);
+            radiance = em + alb * (1.0 - met) * (direct + prevIrr * INV_PI * 0.85 * giStr);
+            radiance = min(radiance, vec3(12.0));
+        }
+    }
+
+    ddgiRays[probeIdx * DDGI_RAYS_PER_PROBE + rayIdx] = vec4(radiance, hitDist);
+}

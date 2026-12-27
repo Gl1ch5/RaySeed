@@ -1,0 +1,136 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "ddgi_common.glsl"
+
+// Pass DDGI-3: Screen-space PBR Shading with Direct RT Shadows + Ray-Traced DDGI Diffuse GI + Crisp Specular
+// Replaces heavy per-pixel multi-bounce Path Tracing + SVGF for high-FPS mobile rendering (Adreno 840).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba16f, binding = 4)  readonly  uniform image2D gAlbedoMetal;
+layout(rgba16f, binding = 5)  readonly  uniform image2D gNormalRough;
+layout(rgba32f, binding = 6)  readonly  uniform image2D gWorldPosDepth;
+layout(rgba16f, binding = 7)  readonly  uniform image2D gEmissiveCoat;
+
+layout(rgba16f, binding = 21) writeonly uniform image2D imgHdrInput;
+layout(rgba16f, binding = 22) writeonly uniform image2D imgHdrOutput;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = ivec2(ubo.renderParams.xy);
+    if (px.x >= dims.x || px.y >= dims.y) return;
+
+    vec4 posDepth = imageLoad(gWorldPosDepth, px);
+    float linearDist = posDepth.w;
+
+    if (linearDist < 0.0) {
+        vec2 uv = (vec2(px) + 0.5) / vec2(dims);
+        vec2 ndc = uv * 2.0 - 1.0;
+        ndc.y = -ndc.y;
+        vec3 rd = normalize(
+            ubo.camForward_frame.xyz +
+            ubo.camRight_aspect.xyz * (ndc.x * ubo.camRight_aspect.w * ubo.camPos_fov.w) +
+            ubo.camUp_time.xyz * (ndc.y * ubo.camPos_fov.w)
+        );
+        vec3 sky = sampleHdri(rd);
+        imageStore(imgHdrInput,  px, vec4(sky, 1.0));
+        imageStore(imgHdrOutput, px, vec4(sky, 1.0));
+        return;
+    }
+
+    vec4 albMet = imageLoad(gAlbedoMetal, px);
+    vec4 nrmRgh = imageLoad(gNormalRough, px);
+    vec4 emCoat = imageLoad(gEmissiveCoat, px);
+
+    vec3 p = posDepth.xyz;
+    vec3 N = normalize(nrmRgh.xyz);
+    float rough = clamp(nrmRgh.w, 0.04, 0.98);
+    vec3 albedo = albMet.rgb;
+    float metallic = clamp(albMet.w, 0.0, 1.0);
+    vec3 emissive = emCoat.rgb;
+    vec3 V = normalize(ubo.camPos_fov.xyz - p);
+
+    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    float NdotV = max(dot(N, V), 0.001);
+
+    // 1. Direct Sun + Dynamic Lights (1 hardware shadow ray via VK_KHR_ray_query)
+    vec3 directDiff = vec3(0.0);
+    vec3 directSpec = vec3(0.0);
+    vec3 sunDir = normalize(ubo.sunDir_intensity.xyz);
+    vec3 sunRad = ubo.sunColor_fogDensity.rgb * ubo.sunDir_intensity.w;
+    float ndl = max(dot(N, sunDir), 0.0);
+    float sunMaxT = max(ubo.worldParams.x, 250.0);
+    if (ndl > 0.001 && !traceShadow(p + N * 0.018, sunDir, sunMaxT)) {
+        directDiff += sunRad * ndl * INV_PI;
+        vec3 H = normalize(V + sunDir);
+        float D = distributionGGX(N, H, rough);
+        float G = geometrySmith(N, V, sunDir, rough);
+        vec3  F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+        directSpec += sunRad * ((D * G * F) / max(4.0 * NdotV * ndl, 0.001)) * ndl * ubo.worldParams.z;
+    }
+
+    int lCount = int(ubo.renderParams.w);
+    for (int li = 0; li < lCount; ++li) {
+        GpuLight lt = lights[li];
+        vec3 toL = lt.pos_radius.xyz - p;
+        float dist = length(toL);
+        if (dist < lt.pos_radius.w && dist > 0.05) {
+            vec3 L = toL / dist;
+            float lndl = max(dot(N, L), 0.0);
+            if (lndl > 0.001) {
+                float spotFactor = 1.0;
+                if (lt.dir_type.w > 0.5) {
+                    spotFactor = smoothstep(lt.extra.y, lt.extra.x, dot(-L, normalize(lt.dir_type.xyz)));
+                }
+                if (spotFactor > 0.001 && !traceShadow(p + N * 0.018, L, dist - 0.05)) {
+                    float att = pow(clamp(1.0 - dist / lt.pos_radius.w, 0.0, 1.0), 2.0) / (1.0 + dist * dist * 0.35);
+                    vec3 rad = lt.color_intensity.rgb * lt.color_intensity.w * att * spotFactor;
+                    directDiff += rad * lndl * INV_PI;
+                    vec3 H = normalize(V + L);
+                    float D = distributionGGX(N, H, rough);
+                    float G = geometrySmith(N, V, L, rough);
+                    vec3  F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+                    directSpec += rad * ((D * G * F) / max(4.0 * NdotV * lndl, 0.001)) * lndl;
+                }
+            }
+        }
+    }
+
+    // 2. Ray-Traced DDGI Diffuse Global Illumination (zero per-pixel denoising needed!)
+    vec3 F_env = F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(1.0 - NdotV, 5.0);
+    vec3 kD = (vec3(1.0) - F_env) * (1.0 - metallic);
+    vec3 ddgiIrr = sampleDdgiIrradiance(p, N, V);
+    float giStr = clamp(ubo.skyTop_giStrength.w, 0.0, 2.5);
+    vec3 indirectDiff = kD * albedo * ddgiIrr * INV_PI * giStr;
+
+    // 3. Specular IBL + single-ray RT reflection for glossy/metallic surfaces
+    vec3 R = reflect(-V, N);
+    vec3 specEnv = sampleHdri(R) * mix(1.0, 0.35, rough);
+    if (rough < 0.35 && ubo.skyHorizon_reflStr.w > 0.05) {
+        HitInfo rh = traceSceneEx(p + N * 0.02, R, 80.0, false);
+        if (rh.matId != -1) {
+            vec3 rhp = p + N * 0.02 + R * rh.t;
+            vec3 rhn = (dot(rh.normal, R) > 0.0) ? -rh.normal : rh.normal;
+            vec3 rAlb; float rMet; float rRgh;
+            if (rh.matId == -2) {
+                evalInfiniteGround(rhp, rhn, rh.t, rAlb, rRgh, rMet);
+            } else {
+                GpuMaterial rm = materials[safeMatId(rh.matId)];
+                rAlb = rm.albedo_metallic.rgb;
+                rMet = clamp(rm.albedo_metallic.w, 0.0, 1.0);
+                rRgh = clamp(rm.pbr_params.x, 0.04, 0.98);
+            }
+            float rndl = max(dot(rhn, sunDir), 0.0);
+            vec3 rIrr = sampleDdgiIrradiance(rhp, rhn, -R);
+            vec3 hitCol = rAlb * (1.0 - rMet) * (sunRad * rndl * INV_PI + rIrr * INV_PI * giStr);
+            specEnv = mix(hitCol, specEnv, smoothstep(0.15, 0.35, rough));
+        }
+    }
+    vec3 indirectSpec = F_env * specEnv * ubo.skyHorizon_reflStr.w * (1.0 - rough * 0.65);
+
+    vec3 total = emissive + kD * albedo * directDiff + directSpec + indirectDiff + indirectSpec;
+    total = min(max(total, vec3(0.0)), vec3(32.0));
+
+    imageStore(imgHdrInput,  px, vec4(total, 1.0));
+    imageStore(imgHdrOutput, px, vec4(total, 1.0));
+}

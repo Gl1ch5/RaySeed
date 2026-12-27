@@ -1,0 +1,59 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "ddgi_common.glsl"
+
+// Pass DDGI-2b: Blend traced probe hit distances into 16x16 octahedral Chebyshev Visibility Atlas (18x18 tiles)
+layout(local_size_x = 18, local_size_y = 18, local_size_z = 1) in;
+
+void main() {
+    int probeIdx = int(gl_WorkGroupID.x);
+    if (probeIdx >= DDGI_NUM_PROBES) return;
+
+    ivec2 local = ivec2(gl_LocalInvocationID.xy);
+    ivec2 tileOrigin = ddgiProbeTileOrigin(probeIdx, DDGI_DEP_TILE);
+    ivec2 px = tileOrigin + local;
+
+    ivec2 interior = local - ivec2(1);
+    if (interior.x < 0 || interior.x >= DDGI_DEP_RES || interior.y < 0 || interior.y >= DDGI_DEP_RES) {
+        if (interior.x < 0 && interior.y < 0) interior = ivec2(DDGI_DEP_RES - 1, DDGI_DEP_RES - 1);
+        else if (interior.x >= DDGI_DEP_RES && interior.y < 0) interior = ivec2(0, DDGI_DEP_RES - 1);
+        else if (interior.x < 0 && interior.y >= DDGI_DEP_RES) interior = ivec2(DDGI_DEP_RES - 1, 0);
+        else if (interior.x >= DDGI_DEP_RES && interior.y >= DDGI_DEP_RES) interior = ivec2(0, 0);
+        else if (interior.x < 0) interior = ivec2(0, DDGI_DEP_RES - 1 - interior.y);
+        else if (interior.x >= DDGI_DEP_RES) interior = ivec2(DDGI_DEP_RES - 1, DDGI_DEP_RES - 1 - interior.y);
+        else if (interior.y < 0) interior = ivec2(DDGI_DEP_RES - 1 - interior.x, 0);
+        else interior = ivec2(DDGI_DEP_RES - 1 - interior.x, DDGI_DEP_RES - 1);
+    }
+
+    vec2 octUv = ((vec2(interior) + 0.5) / float(DDGI_DEP_RES)) * 2.0 - 1.0;
+    vec3 texelDir = octDecode(octUv);
+
+    uint frame = uint(ubo.camForward_frame.w);
+    mat3 rot = ddgiFrameRotation(frame);
+
+    float sumD = 0.0;
+    float sumD2 = 0.0;
+    float sumW = 0.0;
+    int baseRay = probeIdx * DDGI_RAYS_PER_PROBE;
+    float maxCellDist = length(DDGI_SPACING) * 1.5;
+
+    for (int r = 0; r < DDGI_RAYS_PER_PROBE; ++r) {
+        vec4 rayData = ddgiRays[baseRay + r];
+        float d = min(abs(rayData.w), maxCellDist);
+        vec3 rayDir = normalize(rot * ddgiSphericalFibonacci(r, DDGI_RAYS_PER_PROBE));
+        float w = pow(max(0.0, dot(texelDir, rayDir)), 16.0);
+        if (w > 1e-5) {
+            sumD  += d * w;
+            sumD2 += (d * d) * w;
+            sumW  += w;
+        }
+    }
+
+    vec2 newMom = (sumW > 1e-5) ? vec2(sumD / sumW, sumD2 / sumW) : vec2(maxCellDist, maxCellDist * maxCellDist);
+    vec2 prevMom = imageLoad(ddgiDepIn, px).rg;
+    float hysteresis = (frame == 0u) ? 0.0 : 0.93;
+    vec2 blended = mix(newMom, prevMom, hysteresis);
+
+    imageStore(ddgiDepOut, px, vec4(blended, 0.0, 1.0));
+}

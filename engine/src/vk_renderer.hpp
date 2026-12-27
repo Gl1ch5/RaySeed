@@ -52,6 +52,7 @@ struct RendererInitOptions {
     bool forceSwBvh = false;
     bool enableValidation = false;
     bool headless = false;
+    bool mobileDdgi = false;
 };
 
 class VulkanRenderer {
@@ -76,7 +77,7 @@ public:
     uint32_t renderH = 720;
     std::string shaderDir = "shaders";
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkFormat swapFormat = VK_FORMAT_B8G8R8A8_UNORM;
@@ -91,6 +92,37 @@ public:
     VkSemaphore semImageAvail = VK_NULL_HANDLE;
     std::vector<VkSemaphore> semRenderDone;
 #endif
+    bool mobileDdgiMode = false;
+    uint32_t mobileDisplayMaxDim = 1280;
+    uint32_t mobileRenderMaxDim = 960;
+    GpuBuffer ddgiRayBuf;
+
+    void computeMobileDimensions(uint32_t swW, uint32_t swH,
+                                 uint32_t& outDispW, uint32_t& outDispH,
+                                 uint32_t& outRenW, uint32_t& outRenH) const {
+        swW = std::max(64u, swW);
+        swH = std::max(64u, swH);
+        uint32_t maxSw = std::max(swW, swH);
+        if (mobileDisplayMaxDim > 0 && maxSw > mobileDisplayMaxDim) {
+            float dsc = float(mobileDisplayMaxDim) / float(maxSw);
+            outDispW = std::max(240u, uint32_t(float(swW) * dsc) & ~1u);
+            outDispH = std::max(240u, uint32_t(float(swH) * dsc) & ~1u);
+        } else {
+            outDispW = swW & ~1u;
+            outDispH = swH & ~1u;
+        }
+        uint32_t maxDisp = std::max(outDispW, outDispH);
+        if (mobileRenderMaxDim > 0 && maxDisp > mobileRenderMaxDim) {
+            float rsc = float(mobileRenderMaxDim) / float(maxDisp);
+            outRenW = std::max(160u, uint32_t(float(outDispW) * rsc) & ~1u);
+            outRenH = std::max(160u, uint32_t(float(outDispH) * rsc) & ~1u);
+        } else {
+            outRenW = outDispW;
+            outRenH = outDispH;
+        }
+    }
+    GpuImage ddgiIrr[2];
+    GpuImage ddgiDep[2];
 
     VkCommandPool cmdPool = VK_NULL_HANDLE;
     VkCommandBuffer cmdBuf = VK_NULL_HANDLE;
@@ -210,6 +242,10 @@ public:
     VkPipeline pipeTaa = VK_NULL_HANDLE;
     VkPipeline pipePost = VK_NULL_HANDLE;
     VkPipeline pipeLatewarp = VK_NULL_HANDLE;
+    VkPipeline pipeDdgiTrace = VK_NULL_HANDLE;
+    VkPipeline pipeDdgiUpdateIrr = VK_NULL_HANDLE;
+    VkPipeline pipeDdgiUpdateDepth = VK_NULL_HANDLE;
+    VkPipeline pipeDdgiShade = VK_NULL_HANDLE;
 
     uint32_t frameIndex = 0;
     int pingPong = 0;
@@ -714,6 +750,12 @@ public:
         ok &= loadSpvPipeline(sdir + "/auto_exposure.comp.spv",    pipeAutoExp);
         ok &= loadSpvPipeline(sdir + "/postprocess.comp.spv",      pipePost);
         ok &= loadSpvPipeline(sdir + "/latewarp.comp.spv",         pipeLatewarp);
+        if (mobileDdgiMode) {
+            ok &= loadSpvPipeline(sdir + "/ddgi_trace.comp.spv",        pipeDdgiTrace);
+            ok &= loadSpvPipeline(sdir + "/ddgi_update_irr.comp.spv",   pipeDdgiUpdateIrr);
+            ok &= loadSpvPipeline(sdir + "/ddgi_update_depth.comp.spv", pipeDdgiUpdateDepth);
+            ok &= loadSpvPipeline(sdir + "/ddgi_shade.comp.spv",        pipeDdgiShade);
+        }
         return ok;
     }
 
@@ -964,6 +1006,8 @@ public:
     bool init(uint32_t w, uint32_t h, const std::string& shadersPath
 #ifdef _WIN32
               , HINSTANCE hInst = nullptr, HWND hwnd = nullptr
+#elif defined(__ANDROID__)
+              , ANativeWindow* androidWindow = nullptr
 #endif
               , const RendererInitOptions& opts = {}
     ) {
@@ -971,6 +1015,7 @@ public:
         displayH = renderH = h;
         shaderDir = shadersPath;
         headlessMode = opts.headless;
+        mobileDdgiMode = opts.mobileDdgi;
         validationEnabled = false;
 
         // 1. Initialize NVIDIA Streamline STRICTLY BEFORE vkCreateInstance!
@@ -995,6 +1040,11 @@ public:
         if (!headlessMode && hwnd) {
             instExts.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
             instExts.push_back(VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
+        }
+#elif defined(__ANDROID__)
+        if (!headlessMode && androidWindow) {
+            instExts.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+            instExts.push_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
         }
 #endif
         std::vector<const char*> instLayers;
@@ -1038,6 +1088,12 @@ public:
             sci.hwnd = hwnd;
             if (vk.vkCreateWin32SurfaceKHR(instance, &sci, nullptr, &surface) != VK_SUCCESS) return false;
         }
+#elif defined(__ANDROID__)
+        if (!headlessMode && androidWindow) {
+            VkAndroidSurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
+            sci.window = androidWindow;
+            if (vk.vkCreateAndroidSurfaceKHR(instance, &sci, nullptr, &surface) != VK_SUCCESS) return false;
+        }
 #endif
 
         uint32_t devCount = 0;
@@ -1069,7 +1125,7 @@ public:
         for (uint32_t i = 0; i < qfCount; ++i) {
             bool ok = (qfs[i].queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT)) ==
                       (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
             if (ok && surface) {
                 VkBool32 sup = VK_FALSE;
                 vk.vkGetPhysicalDeviceSurfaceSupportKHR(physDevice, i, surface, &sup);
@@ -1088,7 +1144,7 @@ public:
         qci.pQueuePriorities = &prio;
 
         std::vector<const char*> devExts;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
         if (surface) devExts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 #endif
         // Probe physical device for Hardware RT-Core extensions (VK_KHR_ray_query + VK_KHR_acceleration_structure)
@@ -1245,6 +1301,11 @@ public:
         sl.updateDlssResolution(reconstructMode);
         renderW = sl.renderW;
         renderH = sl.renderH;
+        if (mobileDdgiMode && displayW > 960) {
+            float sc = 960.0f / float(displayW);
+            renderW = 960;
+            renderH = std::max(240u, uint32_t(float(displayH) * sc) & ~1u);
+        }
         if (nrd.isAvailable() && (nrd.width != renderW || nrd.height != renderH)) {
             nrd.resize(renderW, renderH);
         }
@@ -1297,11 +1358,16 @@ public:
             }
         }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
         if (surface) {
             VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
             vk.vkCreateSemaphore(device, &sci, nullptr, &semImageAvail);
             if (!createSwapchain()) return false;
+            displayW = swapExtent.width;
+            displayH = swapExtent.height;
+            if (mobileDdgiMode) {
+                computeMobileDimensions(swapExtent.width, swapExtent.height, displayW, displayH, renderW, renderH);
+            }
         }
 #endif
 
@@ -1340,6 +1406,12 @@ public:
         std::memset(swMeshNormalBuf.mapped, 0, sizeof(Vec4) * 4);
         std::memset(swMeshUvBuf.mapped,     0, sizeof(Vec4) * 4);
         std::memset(swMeshIndexBuf.mapped,  0, sizeof(uint32_t) * 6);
+        createBuffer(ddgiRayBuf, sizeof(Vec4) * 256 * 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hostProps);
+        std::memset(ddgiRayBuf.mapped, 0, sizeof(Vec4) * 256 * 32);
+        createStorageImage(ddgiIrr[0], 80,  320, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(ddgiIrr[1], 80,  320, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(ddgiDep[0], 144, 576, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(ddgiDep[1], 144, 576, VK_FORMAT_R16G16B16A16_SFLOAT);
 
         createDisplayResTargets();
         createRenderResTargets();
@@ -1362,7 +1434,7 @@ public:
         return reloadShaders();
     }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
     bool createSwapchain() {
         VkSurfaceCapabilitiesKHR caps{};
         vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physDevice, surface, &caps);
@@ -1400,8 +1472,22 @@ public:
         sci.imageArrayLayers = 1;
         sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+#ifdef __ANDROID__
+        sci.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+                         ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
+#else
         sci.preTransform = caps.currentTransform;
-        sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+#endif
+        VkCompositeAlphaFlagBitsKHR compAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        if (!(caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)) {
+            if (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)
+                compAlpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+            else if (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR)
+                compAlpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+            else
+                compAlpha = VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
+        }
+        sci.compositeAlpha = compAlpha;
         sci.presentMode = presentMode;
         sci.clipped = VK_TRUE;
         bool useFsrSwapchain = (!headlessMode && frameGenMode == FrameGenMode::FsrFg && fg.isFsrFgDllReady());
@@ -1644,6 +1730,11 @@ public:
         destroyImage(imgHud);
         destroyImage(imgFinal);
         destroyImage(imgPreWarp);
+        destroyImage(ddgiIrr[0]);
+        destroyImage(ddgiIrr[1]);
+        destroyImage(ddgiDep[0]);
+        destroyImage(ddgiDep[1]);
+        destroyBuffer(ddgiRayBuf);
         destroyBuffer(readbackBuf);
         destroyBuffer(hudStagingBuf);
     }
@@ -1698,9 +1789,65 @@ public:
                   << " (render " << renderW << "x" << renderH << ")\n";
         return true;
     }
+#ifdef __ANDROID__
+    bool recreateAndroidSurface(ANativeWindow* win, Ps1Hud* hud) {
+        if (!device || !instance) return false;
+        vk.vkDeviceWaitIdle(device);
+        destroySwapchainViewsAndFramebuffers();
+        if (swapchain) { vk.vkDestroySwapchainKHR(device, swapchain, nullptr); swapchain = VK_NULL_HANDLE; }
+        if (surface)   { vk.vkDestroySurfaceKHR(instance, surface, nullptr); surface = VK_NULL_HANDLE; }
+        if (!win) return true;
+        VkAndroidSurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
+        sci.window = win;
+        if (vk.vkCreateAndroidSurfaceKHR(instance, &sci, nullptr, &surface) != VK_SUCCESS) return false;
+        if (!createSwapchain()) return false;
+        uint32_t newDispW = swapExtent.width;
+        uint32_t newDispH = swapExtent.height;
+        uint32_t newRenW = newDispW;
+        uint32_t newRenH = newDispH;
+        if (mobileDdgiMode) {
+            computeMobileDimensions(swapExtent.width, swapExtent.height, newDispW, newDispH, newRenW, newRenH);
+        }
+        if (newDispW != displayW || newDispH != displayH || newRenW != renderW || newRenH != renderH) {
+            destroyDisplayResTargets();
+            destroyRenderResTargets();
+            displayW = newDispW; displayH = newDispH;
+            renderW = newRenW;   renderH = newRenH;
+            createDisplayResTargets();
+            createRenderResTargets();
+            updateAllDescriptorSets();
+            if (hud) hud->init(displayW, displayH, "engine/assets/fonts");
+        }
+        frameIndex = 0;
+        swapchainNeedsRecreate = false;
+        return true;
+    }
+
+    void setMobileRenderMaxDim(uint32_t maxRenderDim, Ps1Hud* hud) {
+        if (!device || !mobileDdgiMode) return;
+        mobileRenderMaxDim = maxRenderDim;
+        mobileDisplayMaxDim = (maxRenderDim == 0) ? 0u : std::max(1280u, maxRenderDim);
+        uint32_t newDispW = displayW, newDispH = displayH, newRenW = renderW, newRenH = renderH;
+        computeMobileDimensions(swapExtent.width, swapExtent.height, newDispW, newDispH, newRenW, newRenH);
+        if (newDispW != displayW || newDispH != displayH || newRenW != renderW || newRenH != renderH) {
+            vk.vkDeviceWaitIdle(device);
+            destroyDisplayResTargets();
+            destroyRenderResTargets();
+            displayW = newDispW; displayH = newDispH;
+            renderW = newRenW;   renderH = newRenH;
+            createDisplayResTargets();
+            createRenderResTargets();
+            updateAllDescriptorSets();
+            if (hud) hud->init(displayW, displayH, "engine/assets/fonts");
+            frameIndex = 0;
+        }
+    }
+#endif
 #endif
 
     void createRenderResTargets() {
+        uint32_t auxW = mobileDdgiMode ? 1u : renderW;
+        uint32_t auxH = mobileDdgiMode ? 1u : renderH;
         createStorageImage(gAlbedoMetal,   renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(gNormalRough,   renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(gWorldPosDepth, renderW, renderH, VK_FORMAT_R32G32B32A32_SFLOAT);
@@ -1709,22 +1856,22 @@ public:
         createStorageImage(gDepth,         renderW, renderH, VK_FORMAT_R32_SFLOAT);
         createStorageImage(gMotionVec,     renderW, renderH, VK_FORMAT_R16G16_SFLOAT);
         createStorageImage(gReactiveMask,  renderW, renderH, VK_FORMAT_R16_SFLOAT);
-        createStorageImage(imgHistRefl[0], renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(imgHistRefl[1], renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(imgTaaHist[0],  renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(imgTaaHist[1],  renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgHistRefl[0], auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgHistRefl[1], auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgTaaHist[0],  auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgTaaHist[1],  auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(imgHdrInput,    renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(gRrAlbedo,      renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(gRrSpecAlbedo,  renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(gRrNormals,     renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(gRrRoughness,   renderW, renderH, VK_FORMAT_R16_SFLOAT);
-        createStorageImage(gSpecHitDist,   renderW, renderH, VK_FORMAT_R16_SFLOAT);
-        createStorageImage(gNrdViewZ,      renderW, renderH, VK_FORMAT_R32_SFLOAT);
-        createStorageImage(gNrdNormalRough,renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(gNrdDiffIn,     renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(gNrdSpecIn,     renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(gNrdDiffOut,    renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(gNrdSpecOut,    renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(gRrAlbedo,      auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(gRrSpecAlbedo,  auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(gRrNormals,     auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(gRrRoughness,   auxW, auxH, VK_FORMAT_R16_SFLOAT);
+        createStorageImage(gSpecHitDist,   auxW, auxH, VK_FORMAT_R16_SFLOAT);
+        createStorageImage(gNrdViewZ,      auxW, auxH, VK_FORMAT_R32_SFLOAT);
+        createStorageImage(gNrdNormalRough,auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(gNrdDiffIn,     auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(gNrdSpecIn,     auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(gNrdDiffOut,    auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(gNrdSpecOut,    auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
     }
 
     void destroyRenderResTargets() {
@@ -1806,6 +1953,10 @@ public:
         for (uint32_t i = 43; i <= 51; ++i) {
             bindings.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         }
+        bindings.push_back({52, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        for (uint32_t i = 53; i <= 56; ++i) {
+            bindings.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        }
 
         VkDescriptorSetLayoutCreateInfo dlci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         dlci.bindingCount = uint32_t(bindings.size());
@@ -1819,8 +1970,8 @@ public:
 
         std::vector<VkDescriptorPoolSize> sizes = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 84},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 96},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 96},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 112},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 28}
         };
         if (hwRtSupported) {
@@ -1876,7 +2027,7 @@ public:
                 {pbrSampler, imgPbrRough.view,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
             };
 
-            std::vector<VkWriteDescriptorSet> writes(hwRtSupported ? 51 : 49);
+            std::vector<VkWriteDescriptorSet> writes(hwRtSupported ? 56 : 54);
             uint32_t wi = 0;
             uint32_t bufBindings[5] = {0, 1, 2, 3, 28};
             for (int i = 0; i < 5; ++i) {
@@ -1967,6 +2118,30 @@ public:
                 writes[wi].descriptorCount = 1;
                 writes[wi].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                 writes[wi].pBufferInfo = &meshBufInfos[k];
+                wi++;
+            }
+            VkDescriptorBufferInfo ddgiRayInfo{ddgiRayBuf.buffer, 0, ddgiRayBuf.size};
+            writes[wi].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[wi].dstSet = descSets[p];
+            writes[wi].dstBinding = 52;
+            writes[wi].descriptorCount = 1;
+            writes[wi].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[wi].pBufferInfo = &ddgiRayInfo;
+            wi++;
+
+            VkDescriptorImageInfo ddgiImgInfos[4] = {
+                {VK_NULL_HANDLE, ddgiIrr[inIdx].view,  VK_IMAGE_LAYOUT_GENERAL},
+                {VK_NULL_HANDLE, ddgiIrr[outIdx].view, VK_IMAGE_LAYOUT_GENERAL},
+                {VK_NULL_HANDLE, ddgiDep[inIdx].view,  VK_IMAGE_LAYOUT_GENERAL},
+                {VK_NULL_HANDLE, ddgiDep[outIdx].view, VK_IMAGE_LAYOUT_GENERAL}
+            };
+            for (int k = 0; k < 4; ++k) {
+                writes[wi].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[wi].dstSet = descSets[p];
+                writes[wi].dstBinding = 53 + uint32_t(k);
+                writes[wi].descriptorCount = 1;
+                writes[wi].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                writes[wi].pImageInfo = &ddgiImgInfos[k];
                 wi++;
             }
             vk.vkUpdateDescriptorSets(device, wi, writes.data(), 0, nullptr);
@@ -2146,12 +2321,12 @@ public:
         float tanHalfFov = std::tan(outCam.fovDeg * 0.5f * 3.14159265f / 180.0f);
         float aspect = float(displayW) / float(displayH);
 
-        bool useDlssRR = (reconstructMode == ReconstructMode::DlssRR && sl.isDlssRRActive() && env.debugMode == 0);
-        bool useNrd    = ((reconstructMode == ReconstructMode::NrdReblur || reconstructMode == ReconstructMode::NrdRelax) && nrd.isAvailable() && env.debugMode == 0);
-        bool useSvgf   = (!useDlssRR && !useNrd && reconstructMode != ReconstructMode::Raw && env.debugMode == 0);
-        UpscalerMode effUp = effectiveUpscalerMode();
-        bool useDlssSR = (!useDlssRR && effUp == UpscalerMode::DlssSR && env.debugMode == 0);
-        bool useTaa    = (!useDlssRR && effUp == UpscalerMode::Taa && env.debugMode == 0);
+        bool useDlssRR = (!mobileDdgiMode && reconstructMode == ReconstructMode::DlssRR && sl.isDlssRRActive() && env.debugMode == 0);
+        bool useNrd    = (!mobileDdgiMode && (reconstructMode == ReconstructMode::NrdReblur || reconstructMode == ReconstructMode::NrdRelax) && nrd.isAvailable() && env.debugMode == 0);
+        bool useSvgf   = (!mobileDdgiMode && !useDlssRR && !useNrd && reconstructMode != ReconstructMode::Raw && env.debugMode == 0);
+        UpscalerMode effUp = mobileDdgiMode ? UpscalerMode::Off : effectiveUpscalerMode();
+        bool useDlssSR = (!mobileDdgiMode && !useDlssRR && effUp == UpscalerMode::DlssSR && env.debugMode == 0);
+        bool useTaa    = (!mobileDdgiMode && !useDlssRR && effUp == UpscalerMode::Taa && env.debugMode == 0);
         bool useHdrOut = (useDlssRR || useNrd || useSvgf || useDlssSR);
         bool useRelax  = (reconstructMode == ReconstructMode::NrdRelax);
         bool taaReadHdrIn = (!useDlssRR && !useNrd && !useSvgf);
@@ -2245,7 +2420,7 @@ public:
             }
         }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
         uint32_t imgIdx = 0;
         if (swapchain) {
             VkResult acq = fg.isFsrSwapchainActive()
@@ -2253,7 +2428,9 @@ public:
                          : vk.vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, semImageAvail, VK_NULL_HANDLE, &imgIdx);
             if (acq == VK_ERROR_DEVICE_LOST) { deviceLost = true; std::cerr << "[RaySeed] VK_ERROR_DEVICE_LOST in vkAcquireNextImageKHR.\n"; return false; }
             if (acq == VK_ERROR_OUT_OF_DATE_KHR) { swapchainNeedsRecreate = true; return false; }
+#ifndef __ANDROID__
             if (acq == VK_SUBOPTIMAL_KHR) { swapchainNeedsRecreate = true; }
+#endif
             if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) return false;
         }
 #endif
@@ -2318,6 +2495,8 @@ public:
         ensureGeneral(gNrdViewZ);      ensureGeneral(gNrdNormalRough);
         ensureGeneral(gNrdDiffIn);     ensureGeneral(gNrdSpecIn);
         ensureGeneral(gNrdDiffOut);    ensureGeneral(gNrdSpecOut);
+        ensureGeneral(ddgiIrr[0]);     ensureGeneral(ddgiIrr[1]);
+        ensureGeneral(ddgiDep[0]);     ensureGeneral(ddgiDep[1]);
 
         auto writeTs = [&](uint32_t idx) {
             if (tsQueryPool && vk.vkCmdWriteTimestamp) {
@@ -2389,12 +2568,35 @@ public:
         computeBarrier();
         writeTs(1);
 
-        // Pass 2: Pure Multi-Bounce Path Tracing (Stochastic Lobe + Russian Roulette + R2 IGN + NEE)
-        vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipePathTrace);
-        vk.vkCmdDispatch(cmdBuf, rgx, rgy, 1);
-        computeBarrier();
-        runAddonStage(RS_STAGE_POST_PT);
-        writeTs(2);
+        if (mobileDdgiMode && pipeDdgiTrace && pipeDdgiUpdateIrr && pipeDdgiUpdateDepth && pipeDdgiShade) {
+            // Mobile Ray-Traced DDGI Pass 2a: Trace 256 probes x 32 rays (VK_KHR_ray_query on Adreno 840)
+            vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeDdgiTrace);
+            vk.vkCmdDispatch(cmdBuf, 256, 1, 1);
+            computeBarrier();
+
+            // Mobile Ray-Traced DDGI Pass 2b: Blend octahedral irradiance + Chebyshev visibility atlases
+            vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeDdgiUpdateIrr);
+            vk.vkCmdDispatch(cmdBuf, 256, 1, 1);
+            vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeDdgiUpdateDepth);
+            vk.vkCmdDispatch(cmdBuf, 256, 1, 1);
+            computeBarrier();
+
+            // Mobile Ray-Traced DDGI Pass 2c: Screen-space direct RT shadow + DDGI diffuse GI + glossy reflections
+            vk.vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &descSets[1 - pingPong], 0, nullptr);
+            vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeDdgiShade);
+            vk.vkCmdDispatch(cmdBuf, rgx, rgy, 1);
+            computeBarrier();
+            vk.vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &descSets[pingPong], 0, nullptr);
+            runAddonStage(RS_STAGE_POST_PT);
+            writeTs(2);
+        } else {
+            // Pass 2: Pure Multi-Bounce Path Tracing (Stochastic Lobe + Russian Roulette + R2 IGN + NEE)
+            vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipePathTrace);
+            vk.vkCmdDispatch(cmdBuf, rgx, rgy, 1);
+            computeBarrier();
+            runAddonStage(RS_STAGE_POST_PT);
+            writeTs(2);
+        }
 
         // Pass 3: Reconstruction (NVIDIA DLSS Ray Reconstruction -> automatic built-in SVGF fallback)
         bool rrAttempted = false;
@@ -2541,7 +2743,7 @@ public:
             int mf = int(uboPtr->skyHorizon_reflStr.z + 0.5f) & ~8;
             uboPtr->skyHorizon_reflStr.z = float(mf);
         }
-        if (!rrSucceeded && reconstructMode != ReconstructMode::Raw && curDebugMode == 0) {
+        if (!mobileDdgiMode && !rrSucceeded && reconstructMode != ReconstructMode::Raw && curDebugMode == 0) {
             // Built-in SVGF Bilinear Temporal + 9-tap A-Trous Edge-Aware Bilateral Denoiser -> imgHdrOutput
             vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipePtDenoise);
             vk.vkCmdDispatch(cmdBuf, rgx, rgy, 1);
@@ -2551,7 +2753,7 @@ public:
         // Layer 2: Upscaler / Anti-Aliasing (skipped when DLSS-RR already reconstructed + upscaled)
         bool dlssRRExecuted = (rrAttempted && rrSucceeded);
         bool slConstantsSetThisFrame = dlssRRExecuted;
-        if (!dlssRRExecuted && curDebugMode == 0) {
+        if (!mobileDdgiMode && !dlssRRExecuted && curDebugMode == 0) {
             UpscalerMode effUp = effectiveUpscalerMode();
             if (effUp == UpscalerMode::DlssSR && sl.isDlssSRActive()) {
                 Vec3 r, u, f;
@@ -2685,7 +2887,7 @@ public:
             }
         }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
         if (swapchain) {
             VkImage swImg = swapImages[imgIdx];
             transitionImage(cmdBuf, swImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -2734,7 +2936,7 @@ public:
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmdBuf;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
         VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
         VkSemaphore imgRenderDone = (swapchain && imgIdx < semRenderDone.size()) ? semRenderDone[imgIdx] : VK_NULL_HANDLE;
         if (swapchain && imgRenderDone != VK_NULL_HANDLE) {
@@ -2752,7 +2954,7 @@ public:
             if (subRes == VK_ERROR_DEVICE_LOST) {
                 deviceLost = true;
             }
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
             else {
                 swapchainNeedsRecreate = true;
             }
@@ -2761,7 +2963,7 @@ public:
         }
         fenceInFlight = true;
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
         if (swapchain && imgRenderDone != VK_NULL_HANDLE) {
             sl.markPresentStart();
             VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -2778,9 +2980,15 @@ public:
                 sl.markPresentEnd();
                 return false;
             }
+#ifdef __ANDROID__
+            if (presRes == VK_ERROR_OUT_OF_DATE_KHR) {
+                swapchainNeedsRecreate = true;
+            }
+#else
             if (presRes == VK_ERROR_OUT_OF_DATE_KHR || presRes == VK_SUBOPTIMAL_KHR) {
                 swapchainNeedsRecreate = true;
             }
+#endif
             sl.markPresentEnd();
         }
 #endif
@@ -2861,6 +3069,10 @@ public:
         if (pipeTaa) vk.vkDestroyPipeline(device, pipeTaa, nullptr);
         if (pipePost) vk.vkDestroyPipeline(device, pipePost, nullptr);
         if (pipeLatewarp) vk.vkDestroyPipeline(device, pipeLatewarp, nullptr);
+        if (pipeDdgiTrace) vk.vkDestroyPipeline(device, pipeDdgiTrace, nullptr);
+        if (pipeDdgiUpdateIrr) vk.vkDestroyPipeline(device, pipeDdgiUpdateIrr, nullptr);
+        if (pipeDdgiUpdateDepth) vk.vkDestroyPipeline(device, pipeDdgiUpdateDepth, nullptr);
+        if (pipeDdgiShade) vk.vkDestroyPipeline(device, pipeDdgiShade, nullptr);
         if (descPool) vk.vkDestroyDescriptorPool(device, descPool, nullptr);
         if (pipeLayout) vk.vkDestroyPipelineLayout(device, pipeLayout, nullptr);
         if (descLayout) vk.vkDestroyDescriptorSetLayout(device, descLayout, nullptr);
@@ -2893,7 +3105,7 @@ public:
         destroyBuffer(swMeshNormalBuf);
         destroyBuffer(swMeshUvBuf);
         destroyBuffer(swMeshIndexBuf);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
         destroySwapchainViewsAndFramebuffers();
         if (imguiRenderPass) vk.vkDestroyRenderPass(device, imguiRenderPass, nullptr);
         if (swapchain) vk.vkDestroySwapchainKHR(device, swapchain, nullptr);

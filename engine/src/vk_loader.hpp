@@ -9,6 +9,12 @@
     #define WIN32_LEAN_AND_MEAN
   #endif
   #include <windows.h>
+#elif defined(__ANDROID__)
+  #ifndef VK_USE_PLATFORM_ANDROID_KHR
+    #define VK_USE_PLATFORM_ANDROID_KHR
+  #endif
+  #include <android/native_window.h>
+  #include <dlfcn.h>
 #else
   #include <dlfcn.h>
 #endif
@@ -44,6 +50,10 @@ struct VkApi {
     PFN_vkGetDeviceProcAddr vkGetDeviceProcAddr = nullptr;
 #ifdef _WIN32
     PFN_vkCreateWin32SurfaceKHR vkCreateWin32SurfaceKHR = nullptr;
+#elif defined(__ANDROID__)
+    PFN_vkCreateAndroidSurfaceKHR vkCreateAndroidSurfaceKHR = nullptr;
+#endif
+#if defined(_WIN32) || defined(__ANDROID__)
     PFN_vkDestroySurfaceKHR vkDestroySurfaceKHR = nullptr;
     PFN_vkGetPhysicalDeviceSurfaceSupportKHR vkGetPhysicalDeviceSurfaceSupportKHR = nullptr;
     PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR vkGetPhysicalDeviceSurfaceCapabilitiesKHR = nullptr;
@@ -133,7 +143,7 @@ struct VkApi {
     PFN_vkDestroyAccelerationStructureKHR vkDestroyAccelerationStructureKHR = nullptr;
     PFN_vkCmdBuildAccelerationStructuresKHR vkCmdBuildAccelerationStructuresKHR = nullptr;
     PFN_vkGetAccelerationStructureDeviceAddressKHR vkGetAccelerationStructureDeviceAddressKHR = nullptr;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
     PFN_vkCreateSwapchainKHR vkCreateSwapchainKHR = nullptr;
     PFN_vkDestroySwapchainKHR vkDestroySwapchainKHR = nullptr;
     PFN_vkGetSwapchainImagesKHR vkGetSwapchainImagesKHR = nullptr;
@@ -242,11 +252,17 @@ struct VkApi {
         LOAD_I(vkGetDeviceProcAddr);
 #ifdef _WIN32
         LOAD_I(vkCreateWin32SurfaceKHR);
+#elif defined(__ANDROID__)
+        LOAD_I(vkCreateAndroidSurfaceKHR);
+#endif
+#if defined(_WIN32) || defined(__ANDROID__)
         LOAD_I(vkDestroySurfaceKHR);
         LOAD_I(vkGetPhysicalDeviceSurfaceSupportKHR);
         LOAD_I(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
         LOAD_I(vkGetPhysicalDeviceSurfaceFormatsKHR);
         LOAD_I(vkGetPhysicalDeviceSurfacePresentModesKHR);
+#endif
+#ifdef _WIN32
         if (interposerLib) {
             bool cdFromSL = (reinterpret_cast<void*>(vkCreateDevice) == reinterpret_cast<void*>(GetProcAddress(interposerLib, "vkCreateDevice")));
             bool gdFromSL = (reinterpret_cast<void*>(vkGetDeviceProcAddr) == reinterpret_cast<void*>(GetProcAddress(interposerLib, "vkGetDeviceProcAddr")));
@@ -354,7 +370,7 @@ struct VkApi {
         LOAD_D(vkDestroyAccelerationStructureKHR);
         LOAD_D(vkCmdBuildAccelerationStructuresKHR);
         LOAD_D(vkGetAccelerationStructureDeviceAddressKHR);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
         LOAD_D(vkCreateSwapchainKHR);
         LOAD_D(vkDestroySwapchainKHR);
         LOAD_D(vkGetSwapchainImagesKHR);

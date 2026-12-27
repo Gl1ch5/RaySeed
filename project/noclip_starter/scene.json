@@ -1,5 +1,5 @@
 {
-  "title": "RaySeed — Noclip Starter Template",
+  "title": "RaySeed — Mobile DDGI Noclip",
   "camera": {
     "position": [6.5, 3.3, 9.5],
     "yaw": -0.58,
@@ -14,7 +14,7 @@
     "sunDir": [-0.52, 0.36, -0.77],
     "sunIntensity": 6.0,
     "sunColor": [1.0, 0.96, 0.90],
-    "giStrength": 1.10,
+    "giStrength": 1.15,
     "reflStrength": 1.0,
     "sunSpecScale": 1.25,
     "exposure": 0.88,
@@ -31,6 +31,26 @@
       "metallic": 0.0,
       "roughness": 0.80,
       "detail": "proto_light"
+    },
+    {
+      "name": "proto_accent_orange",
+      "albedo": [0.88, 0.38, 0.14],
+      "metallic": 0.0,
+      "roughness": 0.55,
+      "detail": "proto_orange"
+    },
+    {
+      "name": "proto_accent_blue",
+      "albedo": [0.18, 0.44, 0.78],
+      "metallic": 0.0,
+      "roughness": 0.55,
+      "detail": "proto_blue"
+    },
+    {
+      "name": "chrome_sphere",
+      "albedo": [0.92, 0.93, 0.95],
+      "metallic": 0.95,
+      "roughness": 0.10
     }
   ],
   "objects": [
@@ -41,6 +61,33 @@
       "size": [12.0, 0.25, 12.0],
       "rotation": [0.0, 0.0, 0.0],
       "material": "proto_platform",
+      "solid": true
+    },
+    {
+      "name": "orange_pillar",
+      "type": "box",
+      "position": [-2.8, 1.5, -1.5],
+      "size": [1.1, 1.5, 1.1],
+      "rotation": [0.0, 0.22, 0.0],
+      "material": "proto_accent_orange",
+      "solid": true
+    },
+    {
+      "name": "blue_block",
+      "type": "box",
+      "position": [2.6, 1.0, -2.2],
+      "size": [1.5, 1.0, 1.0],
+      "rotation": [0.0, -0.35, 0.0],
+      "material": "proto_accent_blue",
+      "solid": true
+    },
+    {
+      "name": "mirror_sphere",
+      "type": "sphere",
+      "position": [0.0, 1.15, 0.8],
+      "size": [1.15, 1.15, 1.15],
+      "rotation": [0.0, 0.0, 0.0],
+      "material": "chrome_sphere",
       "solid": true
     }
   ],

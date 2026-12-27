@@ -63,6 +63,10 @@ SHADERS=(
     auto_exposure.comp
     postprocess.comp
     latewarp.comp
+    ddgi_trace.comp
+    ddgi_update_irr.comp
+    ddgi_update_depth.comp
+    ddgi_shade.comp
 )
 
 echo "[RaySeed] Compiling SW-BVH + HW-RT Vulkan 1.2 SPIR-V shaders ($GLSL)..."

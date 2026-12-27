@@ -13,6 +13,9 @@ struct NoclipInput {
     bool up       = false;
     bool down     = false;
     bool sprint   = false;
+    float analogForward = 0.0f;
+    float analogRight   = 0.0f;
+    float analogUp      = 0.0f;
 };
 
 // Pure smooth noclip flying camera — zero game-specific coupling.
@@ -61,7 +64,11 @@ public:
         if (in.left)     wish -= right;
         if (in.up)       wish += Vec3(0.0f, 1.0f, 0.0f);
         if (in.down)     wish -= Vec3(0.0f, 1.0f, 0.0f);
-        if (length(wish) > 1e-4f) wish = normalize(wish);
+        wish += forward * in.analogForward;
+        wish += right * in.analogRight;
+        wish += Vec3(0.0f, 1.0f, 0.0f) * in.analogUp;
+        float wishLen = length(wish);
+        if (wishLen > 1.0f) wish = wish * (1.0f / wishLen);
 
         float spd = moveSpeed * (in.sprint ? sprintMult : 1.0f);
         Vec3 targetVel = wish * spd;
