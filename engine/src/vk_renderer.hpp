@@ -1450,6 +1450,7 @@ public:
         vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physDevice, surface, &caps);
         uint32_t fmtCount = 0;
         vk.vkGetPhysicalDeviceSurfaceFormatsKHR(physDevice, surface, &fmtCount, nullptr);
+        if (fmtCount == 0) return false;
         std::vector<VkSurfaceFormatKHR> fmts(fmtCount);
         vk.vkGetPhysicalDeviceSurfaceFormatsKHR(physDevice, surface, &fmtCount, fmts.data());
         VkSurfaceFormatKHR chosen = fmts[0];
@@ -1459,9 +1460,14 @@ public:
         swapFormat = chosen.format;
         swapExtent = (caps.currentExtent.width != 0xFFFFFFFF) ? caps.currentExtent : VkExtent2D{displayW, displayH};
         if (swapExtent.width == 0 || swapExtent.height == 0) swapExtent = {displayW, displayH};
+        if (caps.minImageExtent.width > 0 && caps.maxImageExtent.width > 0) {
+            swapExtent.width  = std::clamp(swapExtent.width,  caps.minImageExtent.width,  caps.maxImageExtent.width);
+            swapExtent.height = std::clamp(swapExtent.height, caps.minImageExtent.height, caps.maxImageExtent.height);
+        }
 
         uint32_t pmCount = 0;
         vk.vkGetPhysicalDeviceSurfacePresentModesKHR(physDevice, surface, &pmCount, nullptr);
+        if (pmCount == 0) return false;
         std::vector<VkPresentModeKHR> pms(pmCount);
         vk.vkGetPhysicalDeviceSurfacePresentModesKHR(physDevice, surface, &pmCount, pms.data());
         VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
@@ -1740,11 +1746,6 @@ public:
         destroyImage(imgHud);
         destroyImage(imgFinal);
         destroyImage(imgPreWarp);
-        destroyImage(ddgiIrr[0]);
-        destroyImage(ddgiIrr[1]);
-        destroyImage(ddgiDep[0]);
-        destroyImage(ddgiDep[1]);
-        destroyBuffer(ddgiRayBuf);
         destroyBuffer(readbackBuf);
         destroyBuffer(hudStagingBuf);
     }
@@ -1805,12 +1806,19 @@ public:
         vk.vkDeviceWaitIdle(device);
         destroySwapchainViewsAndFramebuffers();
         if (swapchain) { vk.vkDestroySwapchainKHR(device, swapchain, nullptr); swapchain = VK_NULL_HANDLE; }
+        swapImages.clear();
         if (surface)   { vk.vkDestroySurfaceKHR(instance, surface, nullptr); surface = VK_NULL_HANDLE; }
         if (!win) return true;
         VkAndroidSurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
         sci.window = win;
-        if (vk.vkCreateAndroidSurfaceKHR(instance, &sci, nullptr, &surface) != VK_SUCCESS) return false;
-        if (!createSwapchain()) return false;
+        if (vk.vkCreateAndroidSurfaceKHR(instance, &sci, nullptr, &surface) != VK_SUCCESS) {
+            swapchainNeedsRecreate = true;
+            return false;
+        }
+        if (!createSwapchain()) {
+            swapchainNeedsRecreate = true;
+            return false;
+        }
         uint32_t newDispW = swapExtent.width;
         uint32_t newDispH = swapExtent.height;
         uint32_t newRenW = newDispW;
@@ -2434,6 +2442,12 @@ public:
         }
 
 #if defined(_WIN32) || defined(__ANDROID__)
+#ifdef __ANDROID__
+        if (!headlessMode && !swapchain) {
+            swapchainNeedsRecreate = true;
+            return false;
+        }
+#endif
         uint32_t imgIdx = 0;
         if (swapchain) {
             VkResult acq = fg.isFsrSwapchainActive()
@@ -3139,6 +3153,11 @@ public:
         destroyImage(imgHud);
         destroyImage(imgFinal);
         destroyImage(imgPreWarp);
+        destroyImage(ddgiIrr[0]);
+        destroyImage(ddgiIrr[1]);
+        destroyImage(ddgiDep[0]);
+        destroyImage(ddgiDep[1]);
+        destroyBuffer(ddgiRayBuf);
 
         destroyBuffer(uboBuf);
         destroyBuffer(objBuf);
