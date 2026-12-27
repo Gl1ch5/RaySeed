@@ -61,8 +61,8 @@ struct HudState {
     float panelRowGap = 6.0f;
     int settingsCount = 0;
     int settingsFlashRow = -1;
-    std::string settingsLabels[8];
-    std::string settingsValues[8];
+    std::string settingsLabels[12];
+    std::string settingsValues[12];
 };
 
 // Obsidian Mono v2.3 Text HUD (S = 0%, high-contrast translucent dark backing + crisp glyph shadow).

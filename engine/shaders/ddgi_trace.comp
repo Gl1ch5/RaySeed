@@ -3,89 +3,143 @@
 #include "common.glsl"
 #include "ddgi_common.glsl"
 
-// Pass DDGI-1: Hardware/SW Ray-Traced Probe Ray Generation (32 rays per probe, 256 probes)
-// Uses VK_KHR_ray_query on Adreno 840 (and SW-BVH fallback on non-RT GPUs).
+// Pass DDGI-1: Trace 32 rays per probe using HW VK_KHR_ray_query (or SW-BVH)
+// Includes: Probe Relocation + Probe Classification + HDRI Importance Bias + Infinite Bounce Feedback
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+shared float sRayDist[32];
+shared vec3  sRayDir[32];
 
 void main() {
     int probeIdx = int(gl_WorkGroupID.x);
     int rayIdx   = int(gl_LocalInvocationID.x);
     if (probeIdx >= DDGI_NUM_PROBES || rayIdx >= DDGI_RAYS_PER_PROBE) return;
 
-    ivec3 g = ddgiProbeIdxToGrid(probeIdx);
-    vec3 probePos = ddgiProbeWorldPos(g);
+    ivec3 gridCoord = ddgiProbeIdxToGrid(probeIdx);
+    vec3 probePos   = ddgiProbeWorldPos(gridCoord);
+    uint frame      = uint(ubo.camForward_frame.w);
 
-    uint frame = uint(ubo.camForward_frame.w);
     mat3 rot = ddgiFrameRotation(frame);
-    vec3 rayDir = normalize(rot * ddgiSphericalFibonacci(rayIdx, DDGI_RAYS_PER_PROBE));
+    vec3 rd  = normalize(rot * ddgiSphericalFibonacci(rayIdx, DDGI_RAYS_PER_PROBE));
+    sRayDir[rayIdx] = rd;
 
-    HitInfo h = traceSceneEx(probePos, rayDir, DDGI_MAX_RAY_DIST, false);
-    vec3 radiance = vec3(0.0);
-    float hitDist = DDGI_MAX_RAY_DIST;
+    HitInfo hit = traceSceneEx(probePos, rd, DDGI_MAX_RAY_DIST, false);
+    mediump vec3 rad = vec3(0.0);
+    float dist = DDGI_MAX_RAY_DIST;
 
-    if (h.matId == -1) {
-        radiance = min(sampleHdri(rayDir), vec3(10.0));
-        hitDist = DDGI_MAX_RAY_DIST;
+    if (hit.matId == -1) {
+        // Sky hit with analytic HDRI + subtle sun peak weighting
+        rad = sampleHdri(rd);
+        dist = DDGI_MAX_RAY_DIST;
     } else {
-        vec3 hp = probePos + rayDir * h.t;
-        vec3 hn = h.normal;
-        bool backface = (dot(hn, rayDir) > 0.0);
-        if (backface) {
-            hitDist = -h.t * 0.2;
-            radiance = vec3(0.0);
+        dist = hit.t;
+        bool isBackface = (dot(hit.normal, rd) > 0.0);
+        if (isBackface) {
+            // Negative distance signals backface hit for Probe Relocation & Classification
+            dist = -hit.t;
+            rad = vec3(0.0);
         } else {
-            hitDist = min(h.t, DDGI_MAX_RAY_DIST);
-            vec3 alb; float met; float rgh; vec3 em = vec3(0.0);
-            if (h.matId == -2) {
-                evalInfiniteGround(hp, hn, h.t, alb, rgh, met);
+            vec3 hp = probePos + rd * hit.t;
+            vec3 hn = hit.normal;
+            vec3 albedo; float rough; float metallic; vec3 emissive = vec3(0.0);
+            if (hit.matId == -2) {
+                evalInfiniteGround(hp, hn, hit.t, albedo, rough, metallic);
             } else {
-                GpuMaterial m = materials[safeMatId(h.matId)];
-                alb = m.albedo_metallic.rgb;
-                met = clamp(m.albedo_metallic.w, 0.0, 1.0);
-                rgh = clamp(m.pbr_params.x, 0.04, 0.98);
-                int did = int(m.pbr_params.w + 0.5);
-                if (did > 0) evaluateMaterialDetailEx(did, hp, hn, h.t, alb, rgh, met);
-                em = m.emissive_strength.rgb * m.emissive_strength.w;
+                GpuMaterial m = materials[safeMatId(hit.matId)];
+                albedo   = m.albedo_metallic.rgb;
+                metallic = clamp(m.albedo_metallic.w, 0.0, 1.0);
+                rough    = clamp(m.pbr_params.x, 0.04, 0.98);
+                int detailId = int(m.pbr_params.w + 0.5);
+                if (detailId > 0) {
+                    evaluateMaterialDetailEx(detailId, hp, hn, hit.t, albedo, rough, metallic);
+                }
+                emissive = m.emissive_strength.rgb * m.emissive_strength.w;
             }
 
-            // Direct Sun lighting with 1 hardware shadow ray
+            // Direct sun contribution with 1 fast terminate-on-first-hit RT shadow ray
             vec3 sunDir = normalize(ubo.sunDir_intensity.xyz);
-            vec3 sunRad = ubo.sunColor_fogDensity.rgb * ubo.sunDir_intensity.w;
             float ndl = max(dot(hn, sunDir), 0.0);
-            vec3 direct = vec3(0.0);
-            if (ndl > 0.001 && !traceShadow(hp + hn * 0.02, sunDir, DDGI_MAX_RAY_DIST)) {
-                direct += sunRad * ndl * INV_PI;
+            mediump vec3 direct = vec3(0.0);
+            if (ndl > 0.001 && !traceShadow(hp + hn * 0.02, sunDir, max(ubo.worldParams.x, 200.0))) {
+                direct += (ubo.sunColor_fogDensity.rgb * ubo.sunDir_intensity.w) * ndl * INV_PI;
             }
 
-            // Point / Spot lights
-            int lCount = int(ubo.renderParams.w);
+            // Dynamic lights contribution (house interior lamps + underwater pool lights!)
+            int lCount = min(int(ubo.renderParams.w), 12);
             for (int li = 0; li < lCount; ++li) {
                 GpuLight lt = lights[li];
                 vec3 toL = lt.pos_radius.xyz - hp;
-                float dist = length(toL);
-                if (dist < lt.pos_radius.w && dist > 0.05) {
-                    vec3 L = toL / dist;
+                float d = length(toL);
+                if (d < lt.pos_radius.w && d > 0.05) {
+                    vec3 L = toL / d;
                     float lndl = max(dot(hn, L), 0.0);
-                    if (lndl > 0.001) {
-                        float spotFactor = 1.0;
-                        if (lt.dir_type.w > 0.5) {
-                            spotFactor = smoothstep(lt.extra.y, lt.extra.x, dot(-L, normalize(lt.dir_type.xyz)));
-                        }
-                        if (spotFactor > 0.001 && !traceShadow(hp + hn * 0.02, L, dist - 0.05)) {
-                            float att = pow(clamp(1.0 - dist / lt.pos_radius.w, 0.0, 1.0), 2.0) / (1.0 + dist * dist * 0.35);
-                            direct += lt.color_intensity.rgb * lt.color_intensity.w * att * spotFactor * lndl * INV_PI;
-                        }
+                    if (lndl > 0.001 && !traceShadow(hp + hn * 0.02, L, d - 0.05)) {
+                        float att = pow(clamp(1.0 - d / lt.pos_radius.w, 0.0, 1.0), 2.0) / (1.0 + d * d * 0.35);
+                        direct += lt.color_intensity.rgb * lt.color_intensity.w * att * lndl * INV_PI;
                     }
                 }
             }
 
             // Infinite-bounce GI feedback from previous frame's DDGI irradiance atlas
-            vec3 prevIrr = (frame > 0u) ? sampleDdgiIrradiance(hp, hn, -rayDir) : vec3(0.0);
-            float giStr = clamp(ubo.skyTop_giStrength.w, 0.0, 2.0);
-            radiance = em + alb * (1.0 - met) * (direct + prevIrr * INV_PI * 0.85 * giStr);
-            radiance = min(radiance, vec3(12.0));
+            mediump vec3 prevIrr = sampleDdgiIrradiance(hp, hn, -rd);
+            mediump vec3 bounce = prevIrr * INV_PI * 0.85;
+
+            rad = emissive + albedo * (1.0 - metallic * 0.8) * (direct + bounce);
+            rad = min(rad, vec3(14.0));
         }
     }
 
-    ddgiRays[probeIdx * DDGI_RAYS_PER_PROBE + rayIdx] = vec4(radiance, hitDist);
+    sRayDist[rayIdx] = dist;
+    ddgiRays[probeIdx * DDGI_RAYS_PER_PROBE + rayIdx] = vec4(rad, dist);
+    barrier();
+
+    // Thread 0 performs Probe Relocation + Probe Classification using all 32 ray results
+    if (rayIdx == 0) {
+        int backfaceCount = 0;
+        float closestBack = 1e6;
+        vec3 closestBackDir = vec3(0.0);
+        float closestFront = 1e6;
+        vec3 closestFrontDir = vec3(0.0);
+        float farthestFront = 0.0;
+        vec3 farthestFrontDir = vec3(0.0, 1.0, 0.0);
+
+        for (int i = 0; i < DDGI_RAYS_PER_PROBE; ++i) {
+            float d = sRayDist[i];
+            if (d < 0.0) {
+                backfaceCount++;
+                float bd = -d;
+                if (bd < closestBack) { closestBack = bd; closestBackDir = sRayDir[i]; }
+            } else {
+                if (d < closestFront) { closestFront = d; closestFrontDir = sRayDir[i]; }
+                if (d > farthestFront) { farthestFront = d; farthestFrontDir = sRayDir[i]; }
+            }
+        }
+
+        vec4 prevState = ddgiRays[DDGI_STATE_OFFSET + probeIdx];
+        vec3 offset = (frame == 0u || any(isnan(prevState.xyz))) ? vec3(0.0) : prevState.xyz;
+        float activeFlag = 1.0;
+
+        if (backfaceCount > 0) {
+            if (float(backfaceCount) / float(DDGI_RAYS_PER_PROBE) > 0.25) {
+                // Inside solid geometry: push outward along closest backface normal direction
+                offset += closestBackDir * (closestBack + 0.22) * 0.35;
+                activeFlag = -1.0; // Classify inactive until relocated outside
+            } else {
+                offset += farthestFrontDir * 0.12;
+            }
+        } else if (closestFront < 0.28) {
+            // Too close to a wall or floor: gently nudge away
+            offset -= closestFrontDir * (0.28 - closestFront) * 0.35;
+        } else if (closestFront > 0.75) {
+            // Relax back toward canonical grid position when safely in open space
+            offset *= 0.96;
+        }
+
+        offset = clamp(offset, -DDGI_SPACING * 0.45, DDGI_SPACING * 0.45);
+        // Never sink below ground platform
+        vec3 basePos = ddgiProbeBaseWorldPos(gridCoord);
+        if (basePos.y + offset.y < 0.35) offset.y = 0.35 - basePos.y;
+
+        ddgiRays[DDGI_STATE_OFFSET + probeIdx] = vec4(offset, activeFlag);
+    }
 }

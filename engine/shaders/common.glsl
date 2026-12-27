@@ -863,11 +863,104 @@ void evaluateMaterialDetailEx(int detailId, vec3 p, inout vec3 n, float dist,
         float n1 = fbm2(uv * 2.4);
         albedo *= (0.86 + n1 * 0.24);
         rough = clamp(rough + (n1 - 0.5) * 0.12, 0.40, 0.80);
+    } else if (detailId == 7) {
+        // Pool mosaic ceramic tiles (0.25m tiles with crisp grout lines)
+        vec2 tc = fract(uv * 4.0);
+        vec2 edge = min(tc, 1.0 - tc);
+        float grout = 1.0 - smoothstep(0.025, 0.06, min(edge.x, edge.y));
+        vec2 tid = floor(uv * 4.0);
+        float tileVar = fract(sin(dot(tid, vec2(127.1, 311.7))) * 43758.5453);
+        albedo = mix(albedo * (0.90 + tileVar * 0.18), vec3(0.78, 0.86, 0.88), grout * 0.65);
+        rough = mix(clamp(rough, 0.08, 0.22), 0.65, grout);
     } else if (detailId == 8) {
         float brush = valueNoise2(vec2(uv.x * 32.0, uv.y * 4.0));
         albedo *= (0.94 + brush * 0.10);
         rough = clamp(rough + (brush - 0.5) * 0.06, 0.08, 0.25);
     }
+}
+
+// --- Spatiotemporal Blue Noise (STBN: IGN + R2 Quasi-Random + Golden Ratio Temporal Rotation) ---
+float stbn1D(ivec2 px, uint frame, uint dim) {
+    float f = float((frame + dim * 17u) & 63u);
+    vec2 p = vec2(px) + vec2(5.588238 * f, 5.588238 * f);
+    float ign = fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+    return fract(ign + 0.61803398875 * float(dim));
+}
+
+vec2 stbn2D(ivec2 px, uint frame, uint dim) {
+    float u0 = stbn1D(px, frame, dim * 2u);
+    float u1 = stbn1D(px + ivec2(13, 29), frame, dim * 2u + 1u);
+    return vec2(u0, u1);
+}
+
+// --- Heitz VNDF GGX Importance Sampling (exact visible microfacet distribution) ---
+vec3 sampleGGXVNDF(vec3 Ve, float alpha, vec2 u) {
+    vec3 Vh = normalize(vec3(alpha * Ve.x, alpha * Ve.y, Ve.z));
+    float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+    vec3 T1 = (lensq > 1e-6) ? vec3(-Vh.y, Vh.x, 0.0) * inversesqrt(lensq) : vec3(1.0, 0.0, 0.0);
+    vec3 T2 = cross(Vh, T1);
+    float r = sqrt(clamp(u.x, 0.0, 0.9999));
+    float phi = 2.0 * PI * u.y;
+    float t1 = r * cos(phi);
+    float t2 = r * sin(phi);
+    float s = 0.5 * (1.0 + Vh.z);
+    t2 = (1.0 - s) * sqrt(max(0.0, 1.0 - t1 * t1)) + s * t2;
+    vec3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
+    return normalize(vec3(alpha * Nh.x, alpha * Nh.y, max(0.0, Nh.z)));
+}
+
+// --- Kulla-Conty / Turquin Multiscattering Energy Compensation ---
+vec3 evalMultiscatterF(vec3 F0, float rough, float NdotV) {
+    float r2 = rough * rough;
+    float ess = clamp(1.0 - 0.28 * r2 * (1.0 - 0.5 * NdotV), 0.45, 1.0);
+    vec3 Favg = F0 + (vec3(1.0) - F0) / 21.0;
+    return vec3(1.0) + Favg * ((1.0 - ess) / max(ess, 0.2));
+}
+
+// --- Clear Coat IOR 1.5 Dielectric Lobe ---
+float evalClearCoatSpec(vec3 N, vec3 V, vec3 L, float coatStrength, float coatRough) {
+    if (coatStrength <= 0.01) return 0.0;
+    float NdotL = max(dot(N, L), 0.0);
+    float NdotV = max(dot(N, V), 0.001);
+    if (NdotL <= 0.001) return 0.0;
+    vec3 H = normalize(V + L);
+    float D = distributionGGX(N, H, max(coatRough, 0.04));
+    float G = geometrySmith(N, V, L, max(coatRough, 0.04));
+    float VdotH = max(dot(V, H), 0.0);
+    float F = 0.04 + 0.96 * pow(1.0 - VdotH, 5.0);
+    return coatStrength * (D * G * F) / max(4.0 * NdotV * NdotL, 0.001) * NdotL;
+}
+
+// --- Anisotropic GGX Specular Lobe (for brushed metals) ---
+float evalAnisoGGX(vec3 N, vec3 T, vec3 B, vec3 V, vec3 L, float rough, float aniso) {
+    float NdotL = max(dot(N, L), 0.0);
+    float NdotV = max(dot(N, V), 0.001);
+    if (NdotL <= 0.001) return 0.0;
+    vec3 H = normalize(V + L);
+    float aspect = sqrt(max(0.1, 1.0 - 0.9 * aniso));
+    float ax = max(0.03, (rough * rough) / aspect);
+    float ay = max(0.03, (rough * rough) * aspect);
+    float TdotH = dot(T, H);
+    float BdotH = dot(B, H);
+    float NdotH = max(dot(N, H), 0.0);
+    float denom = (TdotH * TdotH) / (ax * ax) + (BdotH * BdotH) / (ay * ay) + NdotH * NdotH;
+    float D = 1.0 / max(PI * ax * ay * denom * denom, 1e-5);
+    float G = geometrySmith(N, V, L, rough);
+    return (D * G) / max(4.0 * NdotV * NdotL, 0.001) * NdotL;
+}
+
+// --- Hillaire-inspired Analytic Atmospheric Aerial Perspective ---
+vec3 applyAerialPerspective(vec3 col, vec3 rd, vec3 sunDir, float dist, float fogDensity) {
+    float density = max(fogDensity, 0.0045);
+    float ext = exp(-dist * density);
+    float cosTheta = clamp(dot(rd, sunDir), -1.0, 1.0);
+    // Rayleigh + Henyey-Greenstein Mie forward scattering
+    float rayleigh = 0.75 * (1.0 + cosTheta * cosTheta);
+    float g = 0.76;
+    float mie = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * cosTheta, 0.02), 1.5));
+    vec3 scatterCol = vec3(0.42, 0.62, 0.92) * rayleigh * 0.48
+                    + ubo.sunColor_fogDensity.rgb * min(mie, 2.2) * 0.42;
+    return mix(scatterCol, col, ext);
 }
 
 void evalInfiniteGround(vec3 p, inout vec3 n, float dist, out vec3 albedo, out float rough, out float metallic) {

@@ -1,0 +1,199 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Pass DDGI-4 (Mobile v2): Demodulated Split Diffuse/Specular SVGF/ReLAX-style Denoiser
+// - Temporal reprojection with Motion Vectors + depth/normal disocclusion + YCoCg variance clamping
+// - Edge-stopping spatial A-Trous wavelet filter on Demodulated Diffuse & Specular separately
+// - Re-modulates Albedo (preserving crisp procedural textures & 1m grid lines!) + Hillaire Aerial Perspective
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba16f, binding = 4)  readonly  uniform image2D gAlbedoMetal;
+layout(rgba16f, binding = 5)  readonly  uniform image2D gNormalRough;
+layout(rgba32f, binding = 6)  readonly  uniform image2D gWorldPosDepth;
+layout(rg16f,   binding = 12) readonly  uniform image2D gMotionVec;
+layout(r16f,      binding = 13) readonly  uniform image2D gReactiveMask;
+
+layout(rgba16f, binding = 45) readonly  uniform image2D gNrdDiffIn;
+layout(rgba16f, binding = 46) readonly  uniform image2D gNrdSpecIn;
+
+layout(rgba16f, binding = 17) readonly  uniform image2D imgHistDiffIn;
+layout(rgba16f, binding = 18) writeonly uniform image2D imgHistDiffOut;
+layout(rgba16f, binding = 49) readonly  uniform image2D imgHistSpecIn;
+layout(rgba16f, binding = 50) writeonly uniform image2D imgHistSpecOut;
+
+// In-place read base (emissive + volFog, alpha=0 for sky) and write final composited render-res HDR
+layout(rgba16f, binding = 21) uniform image2D imgHdrInput;
+
+mediump vec3 rgbToYCoCg(mediump vec3 c) {
+    return vec3(
+         0.25 * c.r + 0.50 * c.g + 0.25 * c.b,
+         0.50 * c.r              - 0.50 * c.b,
+        -0.25 * c.r + 0.50 * c.g - 0.25 * c.b
+    );
+}
+
+mediump vec3 yCoCgToRgb(mediump vec3 ycc) {
+    mediump float tmp = ycc.x - ycc.z;
+    return max(vec3(tmp + ycc.y, ycc.x + ycc.z, tmp - ycc.y), vec3(0.0));
+}
+
+mediump vec3 fetchHistDiff(vec2 uv, ivec2 dims) {
+    vec2 f = uv * vec2(dims) - 0.5;
+    ivec2 p0 = ivec2(floor(f));
+    vec2 t = fract(f);
+    ivec2 c00 = clamp(p0,                ivec2(0), dims - 1);
+    ivec2 c10 = clamp(p0 + ivec2(1, 0),  ivec2(0), dims - 1);
+    ivec2 c01 = clamp(p0 + ivec2(0, 1),  ivec2(0), dims - 1);
+    ivec2 c11 = clamp(p0 + ivec2(1, 1),  ivec2(0), dims - 1);
+    return mix(mix(imageLoad(imgHistDiffIn, c00).rgb, imageLoad(imgHistDiffIn, c10).rgb, t.x),
+               mix(imageLoad(imgHistDiffIn, c01).rgb, imageLoad(imgHistDiffIn, c11).rgb, t.x), t.y);
+}
+
+mediump vec3 fetchHistSpec(vec2 uv, ivec2 dims) {
+    vec2 f = uv * vec2(dims) - 0.5;
+    ivec2 p0 = ivec2(floor(f));
+    vec2 t = fract(f);
+    ivec2 c00 = clamp(p0,                ivec2(0), dims - 1);
+    ivec2 c10 = clamp(p0 + ivec2(1, 0),  ivec2(0), dims - 1);
+    ivec2 c01 = clamp(p0 + ivec2(0, 1),  ivec2(0), dims - 1);
+    ivec2 c11 = clamp(p0 + ivec2(1, 1),  ivec2(0), dims - 1);
+    return mix(mix(imageLoad(imgHistSpecIn, c00).rgb, imageLoad(imgHistSpecIn, c10).rgb, t.x),
+               mix(imageLoad(imgHistSpecIn, c01).rgb, imageLoad(imgHistSpecIn, c11).rgb, t.x), t.y);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dims = ivec2(ubo.renderParams.xy);
+    if (px.x >= dims.x || px.y >= dims.y) return;
+
+    vec4 baseEm = imageLoad(imgHdrInput, px);
+    if (baseEm.a < 0.5) {
+        // Sky pixel: leave imgHdrInput untouched, clear history
+        imageStore(imgHistDiffOut, px, vec4(0.0));
+        imageStore(imgHistSpecOut, px, vec4(0.0));
+        return;
+    }
+
+    vec4 posDepth = imageLoad(gWorldPosDepth, px);
+    vec4 nrmRgh   = imageLoad(gNormalRough, px);
+    vec4 albMet   = imageLoad(gAlbedoMetal, px);
+    float centerD = posDepth.w;
+    vec3  centerN = normalize(nrmRgh.xyz);
+    mediump float rough = clamp(nrmRgh.w, 0.04, 0.98);
+    mediump float reactive = imageLoad(gReactiveMask, px).r;
+
+    mediump vec3 diffCenter = imageLoad(gNrdDiffIn, px).rgb;
+    mediump vec3 specCenter = imageLoad(gNrdSpecIn, px).rgb;
+
+    // 1. Edge-Stopping Spatial A-Trous Wavelet Filter (5-tap cross + 4-tap diagonal, step=2)
+    //    Operates on DEMODULATED diffuse & specular separately so albedo/grid stays razor sharp!
+    const ivec2 offs[8] = ivec2[8](
+        ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1),
+        ivec2(-2,-2), ivec2(2,-2), ivec2(-2, 2), ivec2(2, 2)
+    );
+    const float kW[8] = float[8](0.65, 0.65, 0.65, 0.65, 0.30, 0.30, 0.30, 0.30);
+
+    mediump vec3 diffSum = diffCenter;
+    mediump float diffW = 1.0;
+    mediump vec3 specSum = specCenter;
+    mediump float specW = 1.0;
+
+    // Track YCoCg moments for temporal variance clamping
+    mediump vec3 dM1 = rgbToYCoCg(diffCenter);
+    mediump vec3 dM2 = dM1 * dM1;
+    mediump vec3 sM1 = rgbToYCoCg(specCenter);
+    mediump vec3 sM2 = sM1 * sM1;
+    float momCount = 1.0;
+
+    for (int i = 0; i < 8; ++i) {
+        ivec2 q = clamp(px + offs[i], ivec2(0), dims - 1);
+        float qD = imageLoad(gWorldPosDepth, q).w;
+        if (qD < 0.0) continue;
+        vec4 qNR = imageLoad(gNormalRough, q);
+        vec3 qN = normalize(qNR.xyz);
+
+        float wDepth = exp(-abs(centerD - qD) / max(centerD * 0.045, 0.06));
+        float wNorm  = pow(max(dot(centerN, qN), 0.0), 16.0);
+        float wGeom  = wDepth * wNorm * kW[i];
+
+        mediump vec3 qDiff = imageLoad(gNrdDiffIn, q).rgb;
+        mediump vec3 qSpec = imageLoad(gNrdSpecIn, q).rgb;
+
+        if (wGeom > 0.005) {
+            diffSum += qDiff * wGeom;
+            diffW   += wGeom;
+            // Tighter specular filter on smooth mirrors/glass
+            float wRgh = exp(-abs(rough - qNR.w) * 10.0) * smoothstep(0.05, 0.30, rough);
+            float ws = wGeom * (0.25 + 0.75 * wRgh);
+            specSum += qSpec * ws;
+            specW   += ws;
+        }
+        if (i < 4) {
+            mediump vec3 dy = rgbToYCoCg(qDiff);
+            dM1 += dy; dM2 += dy * dy;
+            mediump vec3 sy = rgbToYCoCg(qSpec);
+            sM1 += sy; sM2 += sy * sy;
+            momCount += 1.0;
+        }
+    }
+
+    mediump vec3 diffSpatial = diffSum / max(diffW, 1e-4);
+    mediump vec3 specSpatial = specSum / max(specW, 1e-4);
+
+    // 2. Temporal Reprojection with YCoCg Variance Clamping
+    vec2 uv = (vec2(px) + 0.5) / vec2(dims);
+    vec2 mv = imageLoad(gMotionVec, px).xy;
+    vec2 prevUv = uv - mv;
+    bool validHist = (ubo.camForward_frame.w > 1.5)
+                  && (prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0);
+
+    mediump vec3 diffFinal = diffSpatial;
+    mediump vec3 specFinal = specSpatial;
+
+    if (validHist) {
+        mediump vec3 dMean = dM1 / momCount;
+        mediump vec3 dStd  = sqrt(max(dM2 / momCount - dMean * dMean, vec3(0.0)));
+        mediump vec3 sMean = sM1 / momCount;
+        mediump vec3 sStd  = sqrt(max(sM2 / momCount - sMean * sMean, vec3(0.0)));
+
+        mediump vec3 prevDiffY = rgbToYCoCg(fetchHistDiff(prevUv, dims));
+        mediump vec3 prevSpecY = rgbToYCoCg(fetchHistSpec(prevUv, dims));
+
+        float clampGamma = mix(1.35, 0.75, reactive);
+        prevDiffY = clamp(prevDiffY, dMean - dStd * clampGamma, dMean + dStd * clampGamma);
+        prevSpecY = clamp(prevSpecY, sMean - sStd * clampGamma, sMean + sStd * clampGamma);
+
+        mediump vec3 prevDiff = yCoCgToRgb(prevDiffY);
+        mediump vec3 prevSpec = yCoCgToRgb(prevSpecY);
+
+        float mvSpeed = length(mv * vec2(dims));
+        float alphaDiff = clamp(mix(0.14, 0.45, clamp(mvSpeed * 0.12 + reactive * 0.5, 0.0, 1.0)), 0.12, 0.65);
+        float alphaSpec = clamp(mix(0.18, 0.65, clamp(mvSpeed * 0.18 + reactive * 0.6 + (1.0 - rough) * 0.25, 0.0, 1.0)), 0.16, 0.75);
+
+        diffFinal = mix(prevDiff, diffSpatial, alphaDiff);
+        specFinal = mix(prevSpec, specSpatial, alphaSpec);
+    }
+
+    imageStore(imgHistDiffOut, px, vec4(diffFinal, 1.0));
+    imageStore(imgHistSpecOut, px, vec4(specFinal, 1.0));
+
+    // 3. Re-modulate Albedo + Hillaire Aerial Perspective + Base (Emissive + Volumetric Fog)
+    vec3 V = normalize(ubo.camPos_fov.xyz - posDepth.xyz);
+    float NdotV = max(dot(centerN, V), 0.001);
+    mediump vec3 albedo = albMet.rgb;
+    mediump float metallic = clamp(albMet.w, 0.0, 1.0);
+    mediump vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    mediump vec3 F_env = F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(1.0 - NdotV, 5.0);
+    mediump vec3 kD = (vec3(1.0) - F_env) * (1.0 - metallic);
+
+    mediump vec3 shaded = kD * albedo * diffFinal + specFinal + baseEm.rgb;
+
+    // Apply Hillaire-inspired Analytic Aerial Perspective for atmospheric depth
+    vec3 rdCam = normalize(posDepth.xyz - ubo.camPos_fov.xyz);
+    vec3 sunDir = normalize(ubo.sunDir_intensity.xyz);
+    shaded = applyAerialPerspective(shaded, rdCam, sunDir, centerD, ubo.sunColor_fogDensity.w);
+    shaded = min(max(shaded, vec3(0.0)), vec3(32.0));
+
+    imageStore(imgHdrInput, px, vec4(shaded, 1.0));
+}

@@ -24,7 +24,7 @@
 
 namespace {
 
-static const char* ASSET_VERSION_TAG = "rayseed_android_ddgi_v2";
+static const char* ASSET_VERSION_TAG = "rayseed_android_ddgi_v3";
 
 static bool copyAssetFile(AAssetManager* mgr, const char* assetRelPath, const std::string& dstRoot) {
     AAsset* asset = AAssetManager_open(mgr, assetRelPath, AASSET_MODE_STREAMING);
@@ -78,6 +78,12 @@ static void extractAssetsIfNeeded(AAssetManager* mgr, const std::string& dataDir
         "engine/shaders/ddgi_update_irr.comp.spv",
         "engine/shaders/ddgi_update_depth.comp.spv",
         "engine/shaders/ddgi_shade.comp.spv",
+        "engine/shaders/mobile_denoise.comp.spv",
+        "engine/shaders/sgsr2_upscale.comp.spv",
+        "engine/assets/luts/Neutral_33.cube",
+        "engine/assets/luts/Kodak_2383_Warm_33.cube",
+        "engine/assets/luts/Cinematic_TealOrange_33.cube",
+        "engine/assets/luts/Nordic_Cool_33.cube",
         "engine/shaders/rt/gbuffer.comp.spv",
         "engine/shaders/rt/pathtrace.comp.spv",
         "engine/shaders/rt/pt_denoise.comp.spv",
@@ -90,6 +96,8 @@ static void extractAssetsIfNeeded(AAssetManager* mgr, const std::string& dataDir
         "engine/shaders/rt/ddgi_update_irr.comp.spv",
         "engine/shaders/rt/ddgi_update_depth.comp.spv",
         "engine/shaders/rt/ddgi_shade.comp.spv",
+        "engine/shaders/rt/mobile_denoise.comp.spv",
+        "engine/shaders/rt/sgsr2_upscale.comp.spv",
     };
 
     ALOGI("Extracting RaySeed APK assets to %s ...", dataDir.c_str());
@@ -101,7 +109,7 @@ static void extractAssetsIfNeeded(AAssetManager* mgr, const std::string& dataDir
 }
 
 struct TouchControls {
-    static constexpr int kSettingsRows = 8;
+    static constexpr int kSettingsRows = 10;
 
     int32_t joyPointerId  = -1;
     int32_t lookPointerId = -1;
@@ -319,8 +327,14 @@ struct TouchControls {
 };
 
 struct MobileSettings {
-    int resIdx = 1;       // 0=720, 1=960, 2=1280, 3=NATIVE
+    int resIdx = 0;       // 0=AUTO 120 (DRS), 1=720p, 2=960p, 3=1280p, 4=NATIVE
+    int drsStep = 2;      // Dynamic Resolution tier: 0=640, 1=768, 2=960, 3=1120, 4=1280
+    float drsCooldown = 1.5f;
+    float drsMsAvg = 8.0f;
     int tonemapIdx = 0;   // 0=AgX, 1=ACES, 2=Khronos, 3=Reinhard
+    int lutIdx = 0;       // 0=OFF, 1..N = bundled .cube LUTs
+    bool volFog = true;   // Hillaire Aerial Perspective + Volumetric God Rays
+    bool autoExp = true;  // Compute Histogram Auto-Exposure
     int speedIdx = 1;     // 0=3.5, 1=6.5, 2=12.0, 3=20.0
     int sensIdx = 1;      // 0=0.5x, 1=1.0x, 2=1.5x, 3=2.0x
     int fovIdx = 1;       // 0=60, 1=75, 2=90, 3=105
@@ -329,13 +343,27 @@ struct MobileSettings {
     int flashRow = -1;
     float flashTimer = 0.0f;
 
+    uint32_t drsTierCap() const {
+        static const uint32_t kTiers[5] = {640, 768, 960, 1120, 1280};
+        return kTiers[std::clamp(drsStep, 0, 4)];
+    }
     uint32_t currentRenderCap() const {
+        if (resIdx == 0) return drsTierCap();
         static const uint32_t kCaps[4] = {720, 960, 1280, 0};
-        return kCaps[resIdx % 4];
+        return kCaps[(resIdx - 1) % 4];
     }
     const char* resName() const {
-        static const char* kNames[4] = {"720p", "960p", "1280p", "NATIVE"};
-        return kNames[resIdx % 4];
+        static const char* kNames[5] = {"AUTO 120", "720p", "960p", "1280p", "NATIVE"};
+        return kNames[resIdx % 5];
+    }
+    std::string lutLabel(const aether::VulkanRenderer& r) const {
+        if (lutIdx <= 0 || lutIdx > int(r.lutFiles.size())) return "OFF";
+        std::string fn = std::filesystem::path(r.lutFiles[lutIdx - 1]).stem().string();
+        if (fn.find("Kodak") != std::string::npos) return "KODAK 2383";
+        if (fn.find("TealOrange") != std::string::npos) return "TEAL-ORG";
+        if (fn.find("Nordic") != std::string::npos) return "NORDIC";
+        if (fn.find("Neutral") != std::string::npos) return "NEUTRAL";
+        return fn.substr(0, 10);
     }
     const char* tonemapName() const {
         static const char* kNames[4] = {"AgX", "ACES", "KHRONOS", "REINHARD"};
@@ -490,7 +518,7 @@ static void handleCmd(struct android_app* app, int32_t cmd) {
 } // namespace
 
 extern "C" void android_main(struct android_app* app) {
-    ALOGI("RaySeed Android Mobile DDGI v1.1 starting...");
+    ALOGI("RaySeed Android Mobile DDGI v2.0 (SGSR2 + ReSTIR + AgX) starting...");
 
     std::string dataDir = (app->activity && app->activity->internalDataPath)
                         ? std::string(app->activity->internalDataPath) : "/data/local/tmp";
@@ -552,7 +580,7 @@ extern "C" void android_main(struct android_app* app) {
             rt.settings.flashTimer = 0.14f;
             switch (row) {
                 case 0:
-                    rt.settings.resIdx = (rt.settings.resIdx + 1) % 4;
+                    rt.settings.resIdx = (rt.settings.resIdx + 1) % 5;
                     rt.renderer.setMobileRenderMaxDim(rt.settings.currentRenderCap(), &rt.hud);
                     if (app->window) {
                         rt.touch.updateLayout(float(ANativeWindow_getWidth(app->window)),
@@ -563,27 +591,38 @@ extern "C" void android_main(struct android_app* app) {
                 case 1:
                     rt.settings.tonemapIdx = (rt.settings.tonemapIdx + 1) % 4;
                     rt.scene.env.toneMapMode = rt.settings.tonemapIdx;
+                    rt.renderer.colorGrading.toneMapMode = static_cast<aether::ToneMapMode>(rt.settings.tonemapIdx);
                     break;
-                case 2:
+                case 2: {
+                    int nLuts = int(rt.renderer.lutFiles.size()) + 1;
+                    rt.settings.lutIdx = (rt.settings.lutIdx + 1) % std::max(nLuts, 1);
+                    rt.renderer.loadLut3D(rt.settings.lutIdx);
+                    break;
+                }
+                case 3:
+                    rt.settings.volFog = !rt.settings.volFog;
+                    rt.renderer.mobileFogEnabled = rt.settings.volFog;
+                    break;
+                case 4:
+                    rt.settings.autoExp = !rt.settings.autoExp;
+                    rt.renderer.colorGrading.autoExposure = rt.settings.autoExp;
+                    break;
+                case 5:
                     rt.settings.speedIdx = (rt.settings.speedIdx + 1) % 4;
                     rt.cam.moveSpeed = rt.settings.currentSpeed();
                     break;
-                case 3:
+                case 6:
                     rt.settings.sensIdx = (rt.settings.sensIdx + 1) % 4;
                     rt.cam.mouseSens = rt.settings.currentSens();
                     break;
-                case 4:
-                    rt.settings.fovIdx = (rt.settings.fovIdx + 1) % 4;
-                    rt.cam.fovDeg = rt.settings.currentFov();
-                    break;
-                case 5:
+                case 7:
                     rt.settings.sunIdx = (rt.settings.sunIdx + 1) % 4;
                     rt.settings.applySun(rt.scene);
                     break;
-                case 6:
+                case 8:
                     rt.settings.showHud = !rt.settings.showHud;
                     break;
-                case 7:
+                case 9:
                     rt.cam.initFromScene(rt.initialCam);
                     rt.cam.moveSpeed = rt.settings.currentSpeed();
                     rt.cam.mouseSens = rt.settings.currentSens();
@@ -613,6 +652,28 @@ extern "C" void android_main(struct android_app* app) {
         inp.down          = (rt.touch.downPointerId != -1);
         rt.cam.update(dt, inp, rt.scene);
 
+        // Dynamic Resolution Scaling (AUTO 120FPS target = 8.33 ms with hysteresis)
+        float frameMs = dt * 1000.0f;
+        rt.settings.drsMsAvg = rt.settings.drsMsAvg * 0.92f + frameMs * 0.08f;
+        if (rt.settings.resIdx == 0) {
+            rt.settings.drsCooldown -= dt;
+            if (rt.settings.drsCooldown <= 0.0f) {
+                int nextStep = rt.settings.drsStep;
+                if (rt.settings.drsMsAvg > 9.2f && nextStep > 0) nextStep--;
+                else if (rt.settings.drsMsAvg < 6.4f && nextStep < 4) nextStep++;
+                if (nextStep != rt.settings.drsStep) {
+                    rt.settings.drsStep = nextStep;
+                    rt.settings.drsCooldown = 1.5f;
+                    rt.renderer.setMobileRenderMaxDim(rt.settings.drsTierCap(), &rt.hud);
+                    if (app->window) {
+                        rt.touch.updateLayout(float(ANativeWindow_getWidth(app->window)),
+                                              float(ANativeWindow_getHeight(app->window)),
+                                              float(rt.renderer.displayW), float(rt.renderer.displayH));
+                    }
+                }
+            }
+        }
+
         // Update HUD, virtual joystick & Settings UI
         float instFps = (dt > 1e-4f) ? (1.0f / dt) : 60.0f;
         fpsSmooth = fpsSmooth * 0.90f + instFps * 0.10f;
@@ -626,7 +687,7 @@ extern "C" void android_main(struct android_app* app) {
         rt.hudState.displayW = rt.renderer.displayW;
         rt.hudState.displayH = rt.renderer.displayH;
         rt.hudState.rtBackendStatus = rt.renderer.hwRtSupported ? "HW-RT" : "SW-BVH";
-        rt.hudState.reconstructStatus = "DDGI";
+        rt.hudState.reconstructStatus = "DDGI2+SGSR2";
         rt.hudState.aaStatus = rt.settings.tonemapName();
         rt.hudState.fgStatus = "Off";
         rt.hudState.latencyStatus = "Off";
@@ -661,12 +722,14 @@ extern "C" void android_main(struct android_app* app) {
         rt.hudState.settingsFlashRow = rt.settings.flashRow;
         rt.hudState.settingsLabels[0] = "RENDER RES";   rt.hudState.settingsValues[0] = rt.settings.resName();
         rt.hudState.settingsLabels[1] = "TONEMAP";      rt.hudState.settingsValues[1] = rt.settings.tonemapName();
-        rt.hudState.settingsLabels[2] = "MOVE SPEED";   rt.hudState.settingsValues[2] = rt.settings.speedName();
-        rt.hudState.settingsLabels[3] = "SENSITIVITY";  rt.hudState.settingsValues[3] = rt.settings.sensName();
-        rt.hudState.settingsLabels[4] = "CAMERA FOV";   rt.hudState.settingsValues[4] = rt.settings.fovName();
-        rt.hudState.settingsLabels[5] = "SUN ANGLE";    rt.hudState.settingsValues[5] = rt.settings.sunName();
-        rt.hudState.settingsLabels[6] = "FPS HUD";      rt.hudState.settingsValues[6] = rt.settings.showHud ? "ON" : "OFF";
-        rt.hudState.settingsLabels[7] = "RESET CAMERA"; rt.hudState.settingsValues[7] = "TAP";
+        rt.hudState.settingsLabels[2] = "3D LUT";       rt.hudState.settingsValues[2] = rt.settings.lutLabel(rt.renderer);
+        rt.hudState.settingsLabels[3] = "VOL FOG";      rt.hudState.settingsValues[3] = rt.settings.volFog ? "ON" : "OFF";
+        rt.hudState.settingsLabels[4] = "AUTO EXP";     rt.hudState.settingsValues[4] = rt.settings.autoExp ? "ON" : "OFF";
+        rt.hudState.settingsLabels[5] = "MOVE SPEED";   rt.hudState.settingsValues[5] = rt.settings.speedName();
+        rt.hudState.settingsLabels[6] = "SENSITIVITY";  rt.hudState.settingsValues[6] = rt.settings.sensName();
+        rt.hudState.settingsLabels[7] = "SUN ANGLE";    rt.hudState.settingsValues[7] = rt.settings.sunName();
+        rt.hudState.settingsLabels[8] = "FPS HUD";      rt.hudState.settingsValues[8] = rt.settings.showHud ? "ON" : "OFF";
+        rt.hudState.settingsLabels[9] = "RESET CAMERA"; rt.hudState.settingsValues[9] = "TAP";
         rt.hud.render(rt.hudState);
 
         rt.renderer.renderFrame(rt.scene, &rt.hud, elapsed, false, false, dt, nullptr);

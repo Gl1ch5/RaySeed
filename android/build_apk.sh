@@ -41,7 +41,7 @@ RT_BUILTINS="$(find "$SDK_DIR" -name "libclang_rt.builtins-aarch64-android.a" | 
 
 # 3. Compile shaders (SW-BVH + HW-RT VK_KHR_ray_query)
 echo "[RaySeed Android] Compiling Vulkan 1.2 + HW-RT DDGI shaders..."
-(cd "$ROOT_DIR" && bash engine/build_shaders.sh)
+(cd "$ROOT_DIR" && bash "$ROOT_DIR/engine/build_shaders.sh")
 
 # 4. Compile librayseed.so (arm64-v8a, Android API 30+)
 echo "[RaySeed Android] Compiling librayseed.so (aarch64-linux-android30)..."
@@ -89,12 +89,14 @@ rm -rf "$BUILD_DIR/assets"
 mkdir -p "$BUILD_DIR/assets/project/noclip_starter" \
          "$BUILD_DIR/assets/engine/assets/sky" \
          "$BUILD_DIR/assets/engine/assets/fonts" \
+         "$BUILD_DIR/assets/engine/assets/luts" \
          "$BUILD_DIR/assets/engine/shaders/rt"
 
 cp "$ROOT_DIR/project/noclip_starter/scene.json" "$BUILD_DIR/assets/project/noclip_starter/"
 cp "$ROOT_DIR/engine/assets/sky/kloofendal_48d_partly_cloudy_puresky_2k.hdr" "$BUILD_DIR/assets/engine/assets/sky/"
 cp "$ROOT_DIR/engine/assets/fonts/JetBrainsMono-Medium.ttf" "$BUILD_DIR/assets/engine/assets/fonts/"
 cp "$ROOT_DIR/engine/assets/fonts/JetBrainsMono-Regular.ttf" "$BUILD_DIR/assets/engine/assets/fonts/"
+cp "$ROOT_DIR/engine/assets/luts/"*.cube "$BUILD_DIR/assets/engine/assets/luts/"
 cp "$ROOT_DIR/engine/shaders/"*.spv "$BUILD_DIR/assets/engine/shaders/"
 cp "$ROOT_DIR/engine/shaders/rt/"*.spv "$BUILD_DIR/assets/engine/shaders/rt/"
 cp "$ROOT_DIR/engine/build/android/librayseed.so" "$BUILD_DIR/lib/arm64-v8a/librayseed.so"

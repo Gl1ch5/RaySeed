@@ -246,6 +246,9 @@ public:
     VkPipeline pipeDdgiUpdateIrr = VK_NULL_HANDLE;
     VkPipeline pipeDdgiUpdateDepth = VK_NULL_HANDLE;
     VkPipeline pipeDdgiShade = VK_NULL_HANDLE;
+    VkPipeline pipeMobileDenoise = VK_NULL_HANDLE;
+    VkPipeline pipeSgsr2 = VK_NULL_HANDLE;
+    bool mobileFogEnabled = true;
 
     uint32_t frameIndex = 0;
     int pingPong = 0;
@@ -755,6 +758,8 @@ public:
             ok &= loadSpvPipeline(sdir + "/ddgi_update_irr.comp.spv",   pipeDdgiUpdateIrr);
             ok &= loadSpvPipeline(sdir + "/ddgi_update_depth.comp.spv", pipeDdgiUpdateDepth);
             ok &= loadSpvPipeline(sdir + "/ddgi_shade.comp.spv",        pipeDdgiShade);
+            ok &= loadSpvPipeline(sdir + "/mobile_denoise.comp.spv",    pipeMobileDenoise);
+            ok &= loadSpvPipeline(sdir + "/sgsr2_upscale.comp.spv",     pipeSgsr2);
         }
         return ok;
     }
@@ -1016,6 +1021,11 @@ public:
         shaderDir = shadersPath;
         headlessMode = opts.headless;
         mobileDdgiMode = opts.mobileDdgi;
+        if (mobileDdgiMode) {
+            colorGrading.autoExposure = true;
+            colorGrading.toneMapMode = ToneMapMode::AgX;
+            colorGrading.lutIntensity = 0.85f;
+        }
         validationEnabled = false;
 
         // 1. Initialize NVIDIA Streamline STRICTLY BEFORE vkCreateInstance!
@@ -1406,8 +1416,8 @@ public:
         std::memset(swMeshNormalBuf.mapped, 0, sizeof(Vec4) * 4);
         std::memset(swMeshUvBuf.mapped,     0, sizeof(Vec4) * 4);
         std::memset(swMeshIndexBuf.mapped,  0, sizeof(uint32_t) * 6);
-        createBuffer(ddgiRayBuf, sizeof(Vec4) * 256 * 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hostProps);
-        std::memset(ddgiRayBuf.mapped, 0, sizeof(Vec4) * 256 * 32);
+        createBuffer(ddgiRayBuf, sizeof(Vec4) * (256 * 32 + 256), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hostProps);
+        std::memset(ddgiRayBuf.mapped, 0, sizeof(Vec4) * (256 * 32 + 256));
         createStorageImage(ddgiIrr[0], 80,  320, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(ddgiIrr[1], 80,  320, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(ddgiDep[0], 144, 576, VK_FORMAT_R16G16B16A16_SFLOAT);
@@ -1856,10 +1866,10 @@ public:
         createStorageImage(gDepth,         renderW, renderH, VK_FORMAT_R32_SFLOAT);
         createStorageImage(gMotionVec,     renderW, renderH, VK_FORMAT_R16G16_SFLOAT);
         createStorageImage(gReactiveMask,  renderW, renderH, VK_FORMAT_R16_SFLOAT);
-        createStorageImage(imgHistRefl[0], auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(imgHistRefl[1], auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(imgTaaHist[0],  auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(imgTaaHist[1],  auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgHistRefl[0], renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgHistRefl[1], renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgTaaHist[0],  renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgTaaHist[1],  renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(imgHdrInput,    renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(gRrAlbedo,      auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(gRrSpecAlbedo,  auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
@@ -1868,8 +1878,8 @@ public:
         createStorageImage(gSpecHitDist,   auxW, auxH, VK_FORMAT_R16_SFLOAT);
         createStorageImage(gNrdViewZ,      auxW, auxH, VK_FORMAT_R32_SFLOAT);
         createStorageImage(gNrdNormalRough,auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(gNrdDiffIn,     auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(gNrdSpecIn,     auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(gNrdDiffIn,     renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(gNrdSpecIn,     renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(gNrdDiffOut,    auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(gNrdSpecOut,    auxW, auxH, VK_FORMAT_R16G16B16A16_SFLOAT);
     }
@@ -1902,10 +1912,12 @@ public:
     }
 
     void createDisplayResTargets() {
-        createStorageImage(imgHdrOutput, displayW, displayH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgHdrOutput, displayW, displayH, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         createStorageImage(imgHud,       displayW, displayH, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         createStorageImage(imgFinal,     displayW, displayH, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-        createStorageImage(imgPreWarp,   displayW, displayH, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        createStorageImage(imgPreWarp,   displayW, displayH,
+                           mobileDdgiMode ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM,
+                           VK_IMAGE_USAGE_TRANSFER_DST_BIT);
 
         VkMemoryPropertyFlags hostProps = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         createBuffer(readbackBuf,   VkDeviceSize(displayW) * displayH * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hostProps);
@@ -2327,13 +2339,14 @@ public:
         UpscalerMode effUp = mobileDdgiMode ? UpscalerMode::Off : effectiveUpscalerMode();
         bool useDlssSR = (!mobileDdgiMode && !useDlssRR && effUp == UpscalerMode::DlssSR && env.debugMode == 0);
         bool useTaa    = (!mobileDdgiMode && !useDlssRR && effUp == UpscalerMode::Taa && env.debugMode == 0);
-        bool useHdrOut = (useDlssRR || useNrd || useSvgf || useDlssSR);
+        bool useMobileSgsr2 = (mobileDdgiMode && pipeSgsr2 != VK_NULL_HANDLE && env.debugMode == 0);
+        bool useHdrOut = (useDlssRR || useNrd || useSvgf || useDlssSR || useMobileSgsr2);
         bool useRelax  = (reconstructMode == ReconstructMode::NrdRelax);
         bool taaReadHdrIn = (!useDlssRR && !useNrd && !useSvgf);
         bool taaReset  = (taaResetPending || frameIndex == 0 || outReset);
 
         // Halton(2,3) subpixel jitter in [-0.5, 0.5] px ONLY when temporal reconstruction/AA is active and debugMode == 0
-        bool needTemporalJitter = (useDlssRR || useDlssSR || useTaa ||
+        bool needTemporalJitter = (useDlssRR || useDlssSR || useTaa || useMobileSgsr2 ||
                                    effUp == UpscalerMode::Fsr || effUp == UpscalerMode::XeSS) &&
                                   (env.debugMode == 0);
         if (needTemporalJitter && enableJitter) {
@@ -2354,14 +2367,14 @@ public:
         ubo.prevViewProj = outPrevVP;
         ubo.currViewProj = outCurrVP;
         ubo.sunDir_intensity = Vec4(normalize(env.sunDir), env.sunIntensity);
-        ubo.sunColor_fogDensity = Vec4(env.sunColor, 0.0f);
+        ubo.sunColor_fogDensity = Vec4(env.sunColor, (mobileDdgiMode && mobileFogEnabled) ? env.hazeDensity : 0.0f);
         ubo.skyTop_giStrength = Vec4(Vec3(env.hdriYaw, outJitterX, outJitterY), env.giStrength);
         // bit 0: read imgHdrOutput, bit 1: LODs, bit 2: Pure PT, bit 3: imgHdrOutput full-res,
         // bit 4: NRD RELAX, bit 5: TAA reads imgHdrInput (RAW), bit 6: TAA reset, bit 7: useTaaOut
         int mfInt = (useHdrOut ? 1 : 0)
                   + (lodEnabled ? 2 : 0)
                   + 4
-                  + ((useDlssRR || useDlssSR) ? 8 : 0)
+                  + ((useDlssRR || useDlssSR || useMobileSgsr2) ? 8 : 0)
                   + (useRelax ? 16 : 0)
                   + (taaReadHdrIn ? 32 : 0)
                   + (taaReset ? 64 : 0)
@@ -2581,12 +2594,46 @@ public:
             vk.vkCmdDispatch(cmdBuf, 256, 1, 1);
             computeBarrier();
 
-            // Mobile Ray-Traced DDGI Pass 2c: Screen-space direct RT shadow + DDGI diffuse GI + glossy reflections
+            // Mobile Ray-Traced DDGI Pass 2c: NEE+MIS Soft Shadows + ReSTIR DI + VNDF/ClearCoat/Aniso + RTAO + VolFog
             vk.vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &descSets[1 - pingPong], 0, nullptr);
             vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeDdgiShade);
             vk.vkCmdDispatch(cmdBuf, rgx, rgy, 1);
             computeBarrier();
+
+            // Mobile Pass 2d: Demodulated Split Diffuse/Specular Temporal + A-Trous Wavelet Denoiser
             vk.vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &descSets[pingPong], 0, nullptr);
+            if (pipeMobileDenoise) {
+                vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeMobileDenoise);
+                vk.vkCmdDispatch(cmdBuf, rgx, rgy, 1);
+                computeBarrier();
+            }
+
+            // Mobile Pass 2e: Snapdragon Game Super Resolution 2 (SGSR 2 Compute) Temporal Upscaler -> Display Res
+            if (pipeSgsr2 && curDebugMode == 0) {
+                vk.vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeSgsr2);
+                vk.vkCmdDispatch(cmdBuf, dgx, dgy, 1);
+                computeBarrier();
+
+                // Save display-res HDR output into imgPreWarp (RGBA16F) as next frame's SGSR 2 history
+                transitionImage(cmdBuf, imgHdrOutput.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                transitionImage(cmdBuf, imgPreWarp.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                VkImageCopy cp{};
+                cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                cp.extent = {displayW, displayH, 1};
+                vk.vkCmdCopyImage(cmdBuf, imgHdrOutput.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                  imgPreWarp.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+                transitionImage(cmdBuf, imgHdrOutput.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                transitionImage(cmdBuf, imgPreWarp.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            }
             runAddonStage(RS_STAGE_POST_PT);
             writeTs(2);
         } else {
@@ -2808,7 +2855,7 @@ public:
         if (curDebugMode == 0) runAddonStage(RS_STAGE_POST_TONEMAP);
 
         // Pass 6.5: Experimental Frame Warp / Latewarp (strictly skipped when debugMode != 0)
-        if (curDebugMode == 0 && latency.isLatewarpShaderActive(latencyMode) && pipeLatewarp) {
+        if (!mobileDdgiMode && curDebugMode == 0 && latency.isLatewarpShaderActive(latencyMode) && pipeLatewarp) {
             transitionImage(cmdBuf, imgFinal.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -3073,6 +3120,8 @@ public:
         if (pipeDdgiUpdateIrr) vk.vkDestroyPipeline(device, pipeDdgiUpdateIrr, nullptr);
         if (pipeDdgiUpdateDepth) vk.vkDestroyPipeline(device, pipeDdgiUpdateDepth, nullptr);
         if (pipeDdgiShade) vk.vkDestroyPipeline(device, pipeDdgiShade, nullptr);
+        if (pipeMobileDenoise) vk.vkDestroyPipeline(device, pipeMobileDenoise, nullptr);
+        if (pipeSgsr2) vk.vkDestroyPipeline(device, pipeSgsr2, nullptr);
         if (descPool) vk.vkDestroyDescriptorPool(device, descPool, nullptr);
         if (pipeLayout) vk.vkDestroyPipelineLayout(device, pipeLayout, nullptr);
         if (descLayout) vk.vkDestroyDescriptorSetLayout(device, descLayout, nullptr);

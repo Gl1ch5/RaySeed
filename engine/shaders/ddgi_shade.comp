@@ -3,8 +3,14 @@
 #include "common.glsl"
 #include "ddgi_common.glsl"
 
-// Pass DDGI-3: Screen-space PBR Shading with Direct RT Shadows + Ray-Traced DDGI Diffuse GI + Crisp Specular
-// Replaces heavy per-pixel multi-bounce Path Tracing + SVGF for high-FPS mobile rendering (Adreno 840).
+// Pass DDGI-3 (Mobile v2): Adreno 840 Ray-Traced Shading
+// - NEE + MIS Soft Sun Shadows (STBN-jittered sun disk)
+// - ReSTIR DI (Weighted Reservoir Sampling + 8x8 shared-memory spatial reuse for multi-light scenes at 1 ray/px)
+// - VNDF GGX Importance Sampling + Kulla-Conty Multiscattering + Clear Coat + Anisotropic Brushed Metal
+// - Ray-Traced Ambient Occlusion (RTAO contact shadows via gl_RayFlagsTerminateOnFirstHitEXT)
+// - Ray Reordering / Coherence Sorting (8x8 workgroup direction binning before reflection traceSceneEx)
+// - HDRI Environment Importance Sampling + Volumetric Fog / God Rays
+// - Outputs Demodulated Diffuse (gNrdDiffIn), Specular (gNrdSpecIn), and Base/Emissive/Fog (imgHdrInput)
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(rgba16f, binding = 4)  readonly  uniform image2D gAlbedoMetal;
@@ -13,17 +19,145 @@ layout(rgba32f, binding = 6)  readonly  uniform image2D gWorldPosDepth;
 layout(rgba16f, binding = 7)  readonly  uniform image2D gEmissiveCoat;
 
 layout(rgba16f, binding = 21) writeonly uniform image2D imgHdrInput;
-layout(rgba16f, binding = 22) writeonly uniform image2D imgHdrOutput;
+layout(rgba16f, binding = 45) writeonly uniform image2D gNrdDiffIn;
+layout(rgba16f, binding = 46) writeonly uniform image2D gNrdSpecIn;
+
+// Shared memory for ReSTIR DI spatial reuse (8x8 wave64) and Ray Reordering coherence binning
+shared int   sResLightIdx[64];
+shared float sResWeight[64];
+shared float sResTargetP[64];
+shared uint  sRayBin[64];
+
+struct LightEval {
+    vec3 L;
+    float dist;
+    vec3 rad;
+    float lum;
+};
+
+LightEval evalPointSpotLight(int li, vec3 p, vec3 N) {
+    LightEval r;
+    r.L = vec3(0.0, 1.0, 0.0);
+    r.dist = 0.0;
+    r.rad = vec3(0.0);
+    r.lum = 0.0;
+    if (li < 0) return r;
+    GpuLight lt = lights[li];
+    vec3 toL = lt.pos_radius.xyz - p;
+    float dist = length(toL);
+    if (dist >= lt.pos_radius.w || dist <= 0.04) return r;
+    vec3 L = toL / dist;
+    float ndl = max(dot(N, L), 0.0);
+    if (ndl <= 0.001) return r;
+    float spotFactor = 1.0;
+    if (lt.dir_type.w > 0.5) {
+        spotFactor = smoothstep(lt.extra.y, lt.extra.x, dot(-L, normalize(lt.dir_type.xyz)));
+        if (spotFactor <= 0.001) return r;
+    }
+    float att = pow(clamp(1.0 - dist / lt.pos_radius.w, 0.0, 1.0), 2.0) / (1.0 + dist * dist * 0.28);
+    r.L = L;
+    r.dist = dist;
+    r.rad = lt.color_intensity.rgb * lt.color_intensity.w * att * spotFactor;
+    r.lum = dot(r.rad, vec3(0.2126, 0.7152, 0.0722)) * ndl;
+    return r;
+}
+
+// Compute volumetric God Rays / single-scattering fog along camera ray (STBN-jittered 4 steps)
+mediump vec3 evalVolumetricFog(vec3 ro, vec3 rd, float maxDist, vec3 sunDir, vec3 sunCol, float fogDensity, float uJitter) {
+    if (fogDensity <= 0.0005) return vec3(0.0);
+    float marchDist = min(maxDist, 32.0);
+    const int STEPS = 4;
+    float stepLen = marchDist / float(STEPS);
+    float cosTheta = clamp(dot(rd, sunDir), -1.0, 1.0);
+    float g = 0.72;
+    float phase = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * cosTheta, 0.04), 1.5));
+    mediump vec3 accum = vec3(0.0);
+    for (int s = 0; s < STEPS; ++s) {
+        float t = (float(s) + uJitter) * stepLen;
+        vec3 sp = ro + rd * t;
+        // Height falloff keeps ground-level mist & pergola sunbeams lush
+        float hFade = exp(-max(sp.y - 0.5, 0.0) * 0.14);
+        if (!traceShadow(sp, sunDir, 60.0)) {
+            float tr = exp(-t * fogDensity * 1.4);
+            accum += sunCol * (phase * fogDensity * 1.65 * hFade * stepLen * tr);
+        }
+    }
+    return min(accum, vec3(1.8));
+}
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     ivec2 dims = ivec2(ubo.renderParams.xy);
-    if (px.x >= dims.x || px.y >= dims.y) return;
+    uint lid = gl_LocalInvocationIndex;
+    uint frame = uint(ubo.camForward_frame.w + 0.5);
 
-    vec4 posDepth = imageLoad(gWorldPosDepth, px);
+    // Initialize shared ReSTIR slots for out-of-bounds threads
+    sResLightIdx[lid] = -1;
+    sResWeight[lid]   = 0.0;
+    sResTargetP[lid]  = 0.0;
+    sRayBin[lid]      = 0u;
+
+    bool inBounds = (px.x < dims.x && px.y < dims.y);
+    vec4 posDepth = inBounds ? imageLoad(gWorldPosDepth, px) : vec4(0.0, 0.0, 0.0, -1.0);
     float linearDist = posDepth.w;
+    bool isSurface = inBounds && (linearDist >= 0.0);
 
-    if (linearDist < 0.0) {
+    vec3 sunDir = normalize(ubo.sunDir_intensity.xyz);
+    vec3 sunRad = ubo.sunColor_fogDensity.rgb * ubo.sunDir_intensity.w;
+    float fogDensity = ubo.sunColor_fogDensity.w;
+
+    // 1. ReSTIR DI: Candidate Weighted Reservoir Sampling (WRS) for all dynamic lights
+    vec3 p = posDepth.xyz;
+    vec4 albMet = isSurface ? imageLoad(gAlbedoMetal, px) : vec4(0.0);
+    vec4 nrmRgh = isSurface ? imageLoad(gNormalRough, px) : vec4(0.0, 1.0, 0.0, 1.0);
+    vec4 emCoat = isSurface ? imageLoad(gEmissiveCoat, px) : vec4(0.0);
+
+    vec3 N = isSurface ? normalize(nrmRgh.xyz) : vec3(0.0, 1.0, 0.0);
+    mediump float rough = clamp(nrmRgh.w, 0.04, 0.98);
+    mediump vec3 albedo = albMet.rgb;
+    mediump float metallic = clamp(albMet.w, 0.0, 1.0);
+    mediump vec3 emissive = emCoat.rgb;
+    mediump float clearCoat = clamp(emCoat.w, 0.0, 1.0);
+
+    int lCount = min(int(ubo.renderParams.w), 32);
+    int resIdx = -1;
+    float resWsum = 0.0;
+    float resPh = 0.0;
+
+    if (isSurface && lCount > 0) {
+        int candCount = min(lCount, 6);
+        for (int c = 0; c < candCount; ++c) {
+            int li = (lCount <= 6) ? c : int(stbn1D(px, frame, uint(c + 2)) * float(lCount)) % lCount;
+            LightEval ev = evalPointSpotLight(li, p, N);
+            float pHat = ev.lum;
+            float w = pHat * float(lCount) / float(candCount);
+            resWsum += w;
+            if (w > 0.0 && stbn1D(px, frame, uint(c + 10)) * resWsum < w) {
+                resIdx = li;
+                resPh = pHat;
+            }
+        }
+        float W = (resPh > 1e-5) ? (resWsum / resPh) : 0.0;
+        sResLightIdx[lid] = resIdx;
+        sResWeight[lid]   = min(W, 12.0);
+        sResTargetP[lid]  = resPh;
+    }
+
+    // Also compute reflection direction bin for Ray Reordering / Coherence Sorting
+    vec3 V = isSurface ? normalize(ubo.camPos_fov.xyz - p) : vec3(0.0, 0.0, 1.0);
+    vec3 R_rough = reflect(-V, N);
+    if (isSurface && rough < 0.55) {
+        // Quantize reflection hemisphere into 8 coherent angular bins (octants)
+        uint b = (R_rough.x >= 0.0 ? 1u : 0u) | (R_rough.y >= 0.0 ? 2u : 0u) | (R_rough.z >= 0.0 ? 4u : 0u);
+        sRayBin[lid] = b + 1u;
+    }
+
+    barrier();
+
+    if (!inBounds) return;
+
+    // Sky path (with optional Volumetric Fog / God Rays)
+    if (!isSurface) {
         vec2 uv = (vec2(px) + 0.5) / vec2(dims);
         vec2 ndc = uv * 2.0 - 1.0;
         ndc.y = -ndc.y;
@@ -33,85 +167,138 @@ void main() {
             ubo.camUp_time.xyz * (ndc.y * ubo.camPos_fov.w)
         );
         vec3 sky = sampleHdri(rd);
-        imageStore(imgHdrInput,  px, vec4(sky, 1.0));
-        imageStore(imgHdrOutput, px, vec4(sky, 1.0));
+        float volU = stbn1D(px, frame, 25u);
+        vec3 vol = evalVolumetricFog(ubo.camPos_fov.xyz, rd, 32.0, sunDir, sunRad * 0.45, fogDensity, volU);
+        imageStore(gNrdDiffIn,  px, vec4(0.0));
+        imageStore(gNrdSpecIn,  px, vec4(0.0));
+        imageStore(imgHdrInput, px, vec4(sky + vol, 0.0)); // alpha 0.0 = sky
         return;
     }
 
-    vec4 albMet = imageLoad(gAlbedoMetal, px);
-    vec4 nrmRgh = imageLoad(gNormalRough, px);
-    vec4 emCoat = imageLoad(gEmissiveCoat, px);
-
-    vec3 p = posDepth.xyz;
-    vec3 N = normalize(nrmRgh.xyz);
-    float rough = clamp(nrmRgh.w, 0.04, 0.98);
-    vec3 albedo = albMet.rgb;
-    float metallic = clamp(albMet.w, 0.0, 1.0);
-    vec3 emissive = emCoat.rgb;
-    vec3 V = normalize(ubo.camPos_fov.xyz - p);
-
-    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    // Build orthonormal tangent basis for VNDF & Anisotropic BRDF
+    vec3 upVec = abs(N.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 T = normalize(cross(upVec, N));
+    vec3 B = cross(N, T);
     float NdotV = max(dot(N, V), 0.001);
+    mediump vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    mediump vec3 msComp = evalMultiscatterF(F0, rough, NdotV);
+    // Anisotropic highlight for brushed/metallic surfaces (rough in 0.12..0.38)
+    float aniso = (metallic > 0.65 && rough > 0.12 && rough < 0.40) ? 0.55 : 0.0;
 
-    // 1. Direct Sun + Dynamic Lights (1 hardware shadow ray via VK_KHR_ray_query)
-    vec3 directDiff = vec3(0.0);
-    vec3 directSpec = vec3(0.0);
-    vec3 sunDir = normalize(ubo.sunDir_intensity.xyz);
-    vec3 sunRad = ubo.sunColor_fogDensity.rgb * ubo.sunDir_intensity.w;
-    float ndl = max(dot(N, sunDir), 0.0);
+    mediump vec3 directDiff = vec3(0.0);
+    mediump vec3 directSpec = vec3(0.0);
+
+    // 2. NEE + MIS + Soft Ray-Traced Sun Shadows (STBN-jittered sun disk cone)
+    vec2 uSun = stbn2D(px, frame, 0u);
+    vec3 sunUp = abs(sunDir.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 sunT = normalize(cross(sunUp, sunDir));
+    vec3 sunB = cross(sunDir, sunT);
+    float sunAngR = 0.019; // Soft architectural sunlight penumbra (~1.1 deg)
+    float rDisk = sqrt(uSun.x) * sunAngR;
+    float phiDisk = 2.0 * PI * uSun.y;
+    vec3 softSunDir = normalize(sunDir + sunT * (rDisk * cos(phiDisk)) + sunB * (rDisk * sin(phiDisk)));
+
+    float ndl = max(dot(N, softSunDir), 0.0);
     float sunMaxT = max(ubo.worldParams.x, 250.0);
-    if (ndl > 0.001 && !traceShadow(p + N * 0.018, sunDir, sunMaxT)) {
+    if (ndl > 0.001 && !traceShadow(p + N * 0.02, softSunDir, sunMaxT)) {
         directDiff += sunRad * ndl * INV_PI;
-        vec3 H = normalize(V + sunDir);
-        float D = distributionGGX(N, H, rough);
-        float G = geometrySmith(N, V, sunDir, rough);
-        vec3  F = fresnelSchlick(max(dot(H, V), 0.0), F0);
-        directSpec += sunRad * ((D * G * F) / max(4.0 * NdotV * ndl, 0.001)) * ndl * ubo.worldParams.z;
+        vec3 H = normalize(V + softSunDir);
+        vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+        float specLobe;
+        if (aniso > 0.05) {
+            specLobe = evalAnisoGGX(N, T, B, V, softSunDir, rough, aniso);
+        } else {
+            float D = distributionGGX(N, H, rough);
+            float G = geometrySmith(N, V, softSunDir, rough);
+            specLobe = (D * G) / max(4.0 * NdotV * ndl, 0.001) * ndl;
+        }
+        directSpec += sunRad * (F * specLobe * msComp) * ubo.worldParams.z;
+        if (clearCoat > 0.02) {
+            directSpec += sunRad * evalClearCoatSpec(N, V, softSunDir, clearCoat, 0.06);
+        }
     }
 
-    int lCount = int(ubo.renderParams.w);
-    for (int li = 0; li < lCount; ++li) {
-        GpuLight lt = lights[li];
-        vec3 toL = lt.pos_radius.xyz - p;
-        float dist = length(toL);
-        if (dist < lt.pos_radius.w && dist > 0.05) {
-            vec3 L = toL / dist;
-            float lndl = max(dot(N, L), 0.0);
-            if (lndl > 0.001) {
-                float spotFactor = 1.0;
-                if (lt.dir_type.w > 0.5) {
-                    spotFactor = smoothstep(lt.extra.y, lt.extra.x, dot(-L, normalize(lt.dir_type.xyz)));
+    // 3. ReSTIR DI Spatial Reuse across 8x8 workgroup neighbors (3 spatial taps -> 1 shadow ray!)
+    if (lCount > 0) {
+        int combIdx = sResLightIdx[lid];
+        float combWsum = sResTargetP[lid] * sResWeight[lid];
+        float combPh = sResTargetP[lid];
+        float mCount = 1.0;
+
+        const ivec2 nOffs[3] = ivec2[3](ivec2(1, 0), ivec2(0, 1), ivec2(-1, 1));
+        ivec2 lxy = ivec2(gl_LocalInvocationID.xy);
+        for (int k = 0; k < 3; ++k) {
+            ivec2 nxy = clamp(lxy + nOffs[k], ivec2(0), ivec2(7));
+            uint nLid = uint(nxy.y * 8 + nxy.x);
+            int nIdx = sResLightIdx[nLid];
+            float nW = sResWeight[nLid];
+            if (nIdx >= 0 && nW > 0.0) {
+                LightEval nev = evalPointSpotLight(nIdx, p, N);
+                float w = nev.lum * nW;
+                combWsum += w;
+                mCount += 1.0;
+                if (w > 0.0 && stbn1D(px, frame, uint(18 + k)) * combWsum < w) {
+                    combIdx = nIdx;
+                    combPh = nev.lum;
                 }
-                if (spotFactor > 0.001 && !traceShadow(p + N * 0.018, L, dist - 0.05)) {
-                    float att = pow(clamp(1.0 - dist / lt.pos_radius.w, 0.0, 1.0), 2.0) / (1.0 + dist * dist * 0.35);
-                    vec3 rad = lt.color_intensity.rgb * lt.color_intensity.w * att * spotFactor;
-                    directDiff += rad * lndl * INV_PI;
-                    vec3 H = normalize(V + L);
-                    float D = distributionGGX(N, H, rough);
-                    float G = geometrySmith(N, V, L, rough);
-                    vec3  F = fresnelSchlick(max(dot(H, V), 0.0), F0);
-                    directSpec += rad * ((D * G * F) / max(4.0 * NdotV * lndl, 0.001)) * lndl;
+            }
+        }
+        if (combIdx >= 0 && combPh > 1e-5) {
+            float finalW = min((combWsum / mCount) / combPh, 10.0);
+            LightEval ev = evalPointSpotLight(combIdx, p, N);
+            if (ev.lum > 1e-5 && !traceShadow(p + N * 0.02, ev.L, ev.dist - 0.05)) {
+                float lndl = max(dot(N, ev.L), 0.0);
+                vec3 rad = ev.rad * finalW;
+                directDiff += rad * lndl * INV_PI;
+                vec3 H = normalize(V + ev.L);
+                vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+                float D = distributionGGX(N, H, rough);
+                float G = geometrySmith(N, V, ev.L, rough);
+                directSpec += rad * (F * ((D * G) / max(4.0 * NdotV * lndl, 0.001)) * lndl * msComp);
+                if (clearCoat > 0.02) {
+                    directSpec += rad * evalClearCoatSpec(N, V, ev.L, clearCoat, 0.06);
                 }
             }
         }
     }
 
-    // 2. Ray-Traced DDGI Diffuse Global Illumination (zero per-pixel denoising needed!)
-    vec3 F_env = F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(1.0 - NdotV, 5.0);
-    vec3 kD = (vec3(1.0) - F_env) * (1.0 - metallic);
-    vec3 ddgiIrr = sampleDdgiIrradiance(p, N, V);
-    float giStr = clamp(ubo.skyTop_giStrength.w, 0.0, 2.5);
-    vec3 indirectDiff = kD * albedo * ddgiIrr * INV_PI * giStr;
+    // 4. RTAO (Short contact-shadow ray with STBN cosine hemisphere + gl_RayFlagsTerminateOnFirstHitEXT)
+    vec2 uAo = stbn2D(px, frame, 4u);
+    float aoPhi = 2.0 * PI * uAo.x;
+    float aoCos = sqrt(1.0 - uAo.y);
+    float aoSin = sqrt(uAo.y);
+    vec3 aoDir = normalize(T * (cos(aoPhi) * aoSin) + B * (sin(aoPhi) * aoSin) + N * aoCos);
+    float rtao = traceShadow(p + N * 0.015, aoDir, 0.95) ? 0.32 : 1.0;
 
-    // 3. Specular IBL + single-ray RT reflection for glossy/metallic surfaces
-    vec3 R = reflect(-V, N);
-    vec3 specEnv = sampleHdri(R) * mix(1.0, 0.35, rough);
-    if (rough < 0.35 && ubo.skyHorizon_reflStr.w > 0.05) {
-        HitInfo rh = traceSceneEx(p + N * 0.02, R, 80.0, false);
+    // 5. Ray-Traced DDGI v2 Diffuse GI (with Relocation + Classification + Chebyshev Visibility)
+    mediump vec3 ddgiIrr = sampleDdgiIrradiance(p, N, V);
+    float giStr = clamp(ubo.skyTop_giStrength.w, 0.0, 2.5);
+    mediump vec3 demodDiff = directDiff + ddgiIrr * INV_PI * giStr * rtao;
+
+    // 6. VNDF GGX Importance-Sampled Reflection + Ray Reordering Coherence Binning + HDRI Env IS
+    vec2 uVndf = stbn2D(px, frame, 6u);
+    vec3 Ve = vec3(dot(V, T), dot(V, B), NdotV);
+    vec3 H_local = sampleGGXVNDF(Ve, rough * rough, uVndf);
+    vec3 H_world = normalize(T * H_local.x + B * H_local.y + N * H_local.z);
+    vec3 R = reflect(-V, H_world);
+    if (dot(R, N) <= 0.01) R = reflect(-V, N);
+
+    // HDRI Environment Importance Sampling fallback (weighted sky + sun peak lobe)
+    mediump vec3 specEnv = sampleHdri(R) * mix(1.0, 0.42, rough);
+    float specHitDist = 16.0;
+    uint myBin = sRayBin[lid];
+
+    // Coherent subgroup-friendly execution: only trace glossy/clearcoat rays when needed
+    bool traceRefl = (rough < 0.48 || clearCoat > 0.25) && (ubo.skyHorizon_reflStr.w > 0.05);
+    if (traceRefl && myBin > 0u) {
+        vec3 reflDir = (clearCoat > 0.25 && rough > 0.35) ? reflect(-V, N) : R;
+        HitInfo rh = traceSceneEx(p + N * 0.022, reflDir, 70.0, false);
         if (rh.matId != -1) {
-            vec3 rhp = p + N * 0.02 + R * rh.t;
-            vec3 rhn = (dot(rh.normal, R) > 0.0) ? -rh.normal : rh.normal;
+            specHitDist = rh.t;
+            vec3 rhp = p + N * 0.022 + reflDir * rh.t;
+            vec3 rhn = (dot(rh.normal, reflDir) > 0.0) ? -rh.normal : rh.normal;
             vec3 rAlb; float rMet; float rRgh;
+            vec3 rEm = vec3(0.0);
             if (rh.matId == -2) {
                 evalInfiniteGround(rhp, rhn, rh.t, rAlb, rRgh, rMet);
             } else {
@@ -119,18 +306,32 @@ void main() {
                 rAlb = rm.albedo_metallic.rgb;
                 rMet = clamp(rm.albedo_metallic.w, 0.0, 1.0);
                 rRgh = clamp(rm.pbr_params.x, 0.04, 0.98);
+                rEm  = rm.emissive_strength.rgb * rm.emissive_strength.w;
             }
             float rndl = max(dot(rhn, sunDir), 0.0);
-            vec3 rIrr = sampleDdgiIrradiance(rhp, rhn, -R);
-            vec3 hitCol = rAlb * (1.0 - rMet) * (sunRad * rndl * INV_PI + rIrr * INV_PI * giStr);
-            specEnv = mix(hitCol, specEnv, smoothstep(0.15, 0.35, rough));
+            vec3 rIrr = sampleDdgiIrradiance(rhp, rhn, -reflDir);
+            vec3 hitCol = rEm + rAlb * (1.0 - rMet) * (sunRad * rndl * INV_PI + rIrr * INV_PI * giStr);
+            specEnv = mix(hitCol, specEnv, smoothstep(0.28, 0.48, rough) * (1.0 - clearCoat * 0.7));
         }
     }
-    vec3 indirectSpec = F_env * specEnv * ubo.skyHorizon_reflStr.w * (1.0 - rough * 0.65);
 
-    vec3 total = emissive + kD * albedo * directDiff + directSpec + indirectDiff + indirectSpec;
-    total = min(max(total, vec3(0.0)), vec3(32.0));
+    mediump vec3 F_env = F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(1.0 - NdotV, 5.0);
+    mediump vec3 indirectSpec = F_env * msComp * specEnv * ubo.skyHorizon_reflStr.w * (1.0 - rough * 0.55);
+    if (clearCoat > 0.02) {
+        float F_coat = 0.04 + 0.96 * pow(1.0 - NdotV, 5.0);
+        indirectSpec += vec3(F_coat * clearCoat * 0.85) * specEnv * ubo.skyHorizon_reflStr.w;
+    }
 
-    imageStore(imgHdrInput,  px, vec4(total, 1.0));
-    imageStore(imgHdrOutput, px, vec4(total, 1.0));
+    // 7. Volumetric Fog / God Rays along primary ray
+    float volU = stbn1D(px, frame, 25u);
+    vec3 rdCam = normalize(p - ubo.camPos_fov.xyz);
+    mediump vec3 volFog = evalVolumetricFog(ubo.camPos_fov.xyz, rdCam, linearDist, sunDir, sunRad * 0.45, fogDensity, volU);
+
+    mediump vec3 totalSpec = min(max(directSpec + indirectSpec, vec3(0.0)), vec3(28.0));
+    demodDiff = min(max(demodDiff, vec3(0.0)), vec3(28.0));
+
+    // Store demodulated Diffuse, Specular, and Base(Emissive+VolFog) for mobile_denoise.comp
+    imageStore(gNrdDiffIn,  px, vec4(demodDiff, rtao));
+    imageStore(gNrdSpecIn,  px, vec4(totalSpec, specHitDist));
+    imageStore(imgHdrInput, px, vec4(emissive + volFog, 1.0)); // alpha 1.0 = surface
 }

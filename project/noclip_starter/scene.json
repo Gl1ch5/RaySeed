@@ -1,95 +1,300 @@
 {
-  "title": "RaySeed — Mobile DDGI Noclip",
+  "title": "RaySeed — Architectural Villa & Pool (DDGI v2 + SGSR 2)",
   "camera": {
-    "position": [6.5, 3.3, 9.5],
-    "yaw": -0.58,
-    "pitch": -0.25,
+    "position": [8.6, 3.6, 9.6],
+    "yaw": -0.78,
+    "pitch": -0.22,
     "roll": 0.0,
-    "fov": 68.0
+    "fov": 72.0
   },
   "environment": {
     "hdri": "engine/assets/sky/kloofendal_48d_partly_cloudy_puresky_2k.hdr",
     "hdriExposure": 1.25,
-    "hdriYaw": 0.65,
-    "sunDir": [-0.52, 0.36, -0.77],
-    "sunIntensity": 6.0,
-    "sunColor": [1.0, 0.96, 0.90],
-    "giStrength": 1.15,
+    "hdriYaw": 0.55,
+    "sunDir": [-0.55, 0.42, -0.72],
+    "sunIntensity": 6.8,
+    "sunColor": [1.0, 0.95, 0.88],
+    "giStrength": 1.28,
     "reflStrength": 1.0,
-    "sunSpecScale": 1.25,
-    "exposure": 0.88,
-    "bloomStrength": 0.05,
-    "hazeDensity": 0.0,
+    "sunSpecScale": 1.30,
+    "exposure": 0.92,
+    "bloomStrength": 0.14,
+    "hazeDensity": 0.012,
     "debugMode": 0,
     "infiniteGround": false,
     "groundMaterial": "proto_light"
   },
   "materials": [
     {
-      "name": "proto_platform",
-      "albedo": [0.76, 0.76, 0.75],
+      "name": "courtyard_stone",
+      "albedo": [0.76, 0.75, 0.73],
       "metallic": 0.0,
-      "roughness": 0.80,
+      "roughness": 0.62,
+      "detail": "concrete"
+    },
+    {
+      "name": "white_plaster",
+      "albedo": [0.90, 0.89, 0.86],
+      "metallic": 0.0,
+      "roughness": 0.78,
+      "detail": "white_plaster"
+    },
+    {
+      "name": "dark_anthracite",
+      "albedo": [0.11, 0.12, 0.14],
+      "metallic": 0.82,
+      "roughness": 0.28,
+      "detail": "brushed_metal"
+    },
+    {
+      "name": "oak_wood",
+      "albedo": [0.52, 0.34, 0.20],
+      "metallic": 0.0,
+      "roughness": 0.42,
+      "clearcoat": 0.35,
+      "detail": "wood_oak"
+    },
+    {
+      "name": "terracotta_wall",
+      "albedo": [0.84, 0.28, 0.14],
+      "metallic": 0.0,
+      "roughness": 0.65,
+      "detail": "white_plaster"
+    },
+    {
+      "name": "marble_white",
+      "albedo": [0.92, 0.92, 0.91],
+      "metallic": 0.0,
+      "roughness": 0.14,
+      "clearcoat": 0.60,
+      "detail": "marble_white"
+    },
+    {
+      "name": "pool_mosaic",
+      "albedo": [0.14, 0.62, 0.76],
+      "metallic": 0.0,
+      "roughness": 0.16,
+      "detail": "pool_tile"
+    },
+    {
+      "name": "pool_water",
+      "albedo": [0.85, 0.98, 1.0],
+      "metallic": 0.0,
+      "roughness": 0.02,
+      "transmission": 1.0,
+      "detail": "water"
+    },
+    {
+      "name": "tempered_glass",
+      "albedo": [0.94, 0.98, 0.97],
+      "metallic": 0.0,
+      "roughness": 0.02,
+      "transmission": 1.0,
+      "detail": "glass"
+    },
+    {
+      "name": "clearcoat_crimson",
+      "albedo": [0.78, 0.07, 0.09],
+      "metallic": 0.15,
+      "roughness": 0.32,
+      "clearcoat": 1.0
+    },
+    {
+      "name": "brushed_gold",
+      "albedo": [0.94, 0.74, 0.36],
+      "metallic": 0.96,
+      "roughness": 0.22,
+      "detail": "gold_brushed"
+    },
+    {
+      "name": "chrome_mirror",
+      "albedo": [0.94, 0.95, 0.97],
+      "metallic": 0.98,
+      "roughness": 0.06
+    },
+    {
+      "name": "warm_led",
+      "albedo": [1.0, 0.90, 0.72],
+      "metallic": 0.0,
+      "roughness": 0.20,
+      "emissive": [1.0, 0.82, 0.56],
+      "emissiveStrength": 9.0
+    },
+    {
+      "name": "pool_cyan_led",
+      "albedo": [0.35, 0.95, 1.0],
+      "metallic": 0.0,
+      "roughness": 0.15,
+      "emissive": [0.12, 0.88, 1.0],
+      "emissiveStrength": 12.0
+    },
+    {
+      "name": "lounger_fabric",
+      "albedo": [0.88, 0.85, 0.78],
+      "metallic": 0.0,
+      "roughness": 0.88,
+      "detail": "pbr_fabric"
+    },
+    {
+      "name": "proto_grid_strip",
+      "albedo": [0.74, 0.76, 0.78],
+      "metallic": 0.0,
+      "roughness": 0.50,
       "detail": "proto_light"
-    },
-    {
-      "name": "proto_accent_orange",
-      "albedo": [0.88, 0.38, 0.14],
-      "metallic": 0.0,
-      "roughness": 0.55,
-      "detail": "proto_orange"
-    },
-    {
-      "name": "proto_accent_blue",
-      "albedo": [0.18, 0.44, 0.78],
-      "metallic": 0.0,
-      "roughness": 0.55,
-      "detail": "proto_blue"
-    },
-    {
-      "name": "chrome_sphere",
-      "albedo": [0.92, 0.93, 0.95],
-      "metallic": 0.95,
-      "roughness": 0.10
     }
   ],
   "objects": [
-    {
-      "name": "starter_platform",
-      "type": "box",
-      "position": [0.0, -0.25, 0.0],
-      "size": [12.0, 0.25, 12.0],
-      "rotation": [0.0, 0.0, 0.0],
-      "material": "proto_platform",
-      "solid": true
-    },
-    {
-      "name": "orange_pillar",
-      "type": "box",
-      "position": [-2.8, 1.5, -1.5],
-      "size": [1.1, 1.5, 1.1],
-      "rotation": [0.0, 0.22, 0.0],
-      "material": "proto_accent_orange",
-      "solid": true
-    },
-    {
-      "name": "blue_block",
-      "type": "box",
-      "position": [2.6, 1.0, -2.2],
-      "size": [1.5, 1.0, 1.0],
-      "rotation": [0.0, -0.35, 0.0],
-      "material": "proto_accent_blue",
-      "solid": true
-    },
-    {
-      "name": "mirror_sphere",
-      "type": "sphere",
-      "position": [0.0, 1.15, 0.8],
-      "size": [1.15, 1.15, 1.15],
-      "rotation": [0.0, 0.0, 0.0],
-      "material": "chrome_sphere",
-      "solid": true
-    }
+    { "name": "deck_west", "type": "box", "position": [-6.0, -0.30, 0.0], "size": [7.0, 0.30, 12.0], "rotation": [0,0,0], "material": "courtyard_stone", "solid": true },
+    { "name": "deck_east", "type": "box", "position": [11.0, -0.30, 0.0], "size": [2.0, 0.30, 12.0], "rotation": [0,0,0], "material": "courtyard_stone", "solid": true },
+    { "name": "deck_north", "type": "box", "position": [5.0, -0.30, -8.25], "size": [4.0, 0.30, 3.75], "rotation": [0,0,0], "material": "courtyard_stone", "solid": true },
+    { "name": "deck_south", "type": "box", "position": [5.0, -0.30, 8.25], "size": [4.0, 0.30, 3.75], "rotation": [0,0,0], "material": "courtyard_stone", "solid": true },
+    { "name": "grid_walkway", "type": "box", "position": [0.15, 0.01, 0.0], "size": [0.75, 0.015, 11.6], "rotation": [0,0,0], "material": "proto_grid_strip", "solid": true },
+
+    { "name": "pool_floor", "type": "box", "position": [5.0, -1.72, 0.0], "size": [4.2, 0.14, 4.7], "rotation": [0,0,0], "material": "pool_mosaic", "solid": true },
+    { "name": "pool_wall_w", "type": "box", "position": [1.0, -0.80, 0.0], "size": [0.14, 0.82, 4.65], "rotation": [0,0,0], "material": "pool_mosaic", "solid": true },
+    { "name": "pool_wall_e", "type": "box", "position": [9.0, -0.80, 0.0], "size": [0.14, 0.82, 4.65], "rotation": [0,0,0], "material": "pool_mosaic", "solid": true },
+    { "name": "pool_wall_n", "type": "box", "position": [5.0, -0.80, -4.5], "size": [4.0, 0.82, 0.14], "rotation": [0,0,0], "material": "pool_mosaic", "solid": true },
+    { "name": "pool_wall_s", "type": "box", "position": [5.0, -0.80, 4.5], "size": [4.0, 0.82, 0.14], "rotation": [0,0,0], "material": "pool_mosaic", "solid": true },
+    { "name": "pool_step_1", "type": "box", "position": [1.75, -0.55, 3.5], "size": [0.60, 0.15, 0.85], "rotation": [0,0,0], "material": "pool_mosaic", "solid": true },
+    { "name": "pool_step_2", "type": "box", "position": [2.25, -0.95, 3.5], "size": [0.60, 0.25, 0.85], "rotation": [0,0,0], "material": "pool_mosaic", "solid": true },
+    { "name": "pool_coping_w", "type": "box", "position": [0.95, 0.04, 0.0], "size": [0.22, 0.04, 4.82], "rotation": [0,0,0], "material": "marble_white", "solid": true },
+    { "name": "pool_coping_e", "type": "box", "position": [9.05, 0.04, 0.0], "size": [0.22, 0.04, 4.82], "rotation": [0,0,0], "material": "marble_white", "solid": true },
+    { "name": "pool_coping_n", "type": "box", "position": [5.0, 0.04, -4.60], "size": [3.85, 0.04, 0.22], "rotation": [0,0,0], "material": "marble_white", "solid": true },
+    { "name": "pool_coping_s", "type": "box", "position": [5.0, 0.04, 4.60], "size": [3.85, 0.04, 0.22], "rotation": [0,0,0], "material": "marble_white", "solid": true },
+    { "name": "pool_water_surface", "type": "box", "position": [5.0, -0.14, 0.0], "size": [3.84, 0.03, 4.34], "rotation": [0,0,0], "material": "pool_water", "solid": false },
+    { "name": "pool_led_1", "type": "box", "position": [1.16, -0.78, -2.0], "size": [0.04, 0.08, 0.65], "rotation": [0,0,0], "material": "pool_cyan_led", "solid": true },
+    { "name": "pool_led_2", "type": "box", "position": [1.16, -0.78, 1.8], "size": [0.04, 0.08, 0.65], "rotation": [0,0,0], "material": "pool_cyan_led", "solid": true },
+    { "name": "pool_rail_1", "type": "cylinder", "position": [1.05, 0.45, 2.75], "size": [0.04, 0.45, 0.04], "rotation": [0,0,0], "material": "chrome_mirror", "solid": true },
+    { "name": "pool_rail_2", "type": "cylinder", "position": [1.05, 0.45, 4.15], "size": [0.04, 0.45, 0.04], "rotation": [0,0,0], "material": "chrome_mirror", "solid": true },
+
+    { "name": "house_floor_oak", "type": "box", "position": [-5.75, 0.06, 0.0], "size": [4.25, 0.06, 5.45], "rotation": [0,0,0], "material": "oak_wood", "solid": true },
+    { "name": "house_wall_west", "type": "box", "position": [-10.0, 2.10, 0.0], "size": [0.22, 2.10, 5.55], "rotation": [0,0,0], "material": "white_plaster", "solid": true },
+    { "name": "house_accent_terracotta", "type": "box", "position": [-9.74, 2.10, 0.0], "size": [0.05, 1.95, 3.80], "rotation": [0,0,0], "material": "terracotta_wall", "solid": true },
+
+    { "name": "house_north_left", "type": "box", "position": [-9.10, 2.10, -5.50], "size": [0.90, 2.10, 0.22], "rotation": [0,0,0], "material": "white_plaster", "solid": true },
+    { "name": "house_north_right", "type": "box", "position": [-2.45, 2.10, -5.50], "size": [0.95, 2.10, 0.22], "rotation": [0,0,0], "material": "white_plaster", "solid": true },
+    { "name": "house_north_sill", "type": "box", "position": [-5.80, 0.45, -5.50], "size": [2.40, 0.45, 0.22], "rotation": [0,0,0], "material": "white_plaster", "solid": true },
+    { "name": "house_north_header", "type": "box", "position": [-5.80, 3.75, -5.50], "size": [2.40, 0.45, 0.22], "rotation": [0,0,0], "material": "white_plaster", "solid": true },
+    { "name": "house_north_glass", "type": "box", "position": [-5.80, 2.10, -5.50], "size": [2.38, 1.18, 0.03], "rotation": [0,0,0], "material": "tempered_glass", "solid": false },
+    { "name": "house_north_mullion", "type": "box", "position": [-5.80, 2.10, -5.50], "size": [0.05, 1.20, 0.08], "rotation": [0,0,0], "material": "dark_anthracite", "solid": true },
+
+    { "name": "house_south_left", "type": "box", "position": [-9.10, 2.10, 5.50], "size": [0.90, 2.10, 0.22], "rotation": [0,0,0], "material": "white_plaster", "solid": true },
+    { "name": "house_south_right", "type": "box", "position": [-2.45, 2.10, 5.50], "size": [0.95, 2.10, 0.22], "rotation": [0,0,0], "material": "white_plaster", "solid": true },
+    { "name": "house_south_sill", "type": "box", "position": [-5.80, 0.45, 5.50], "size": [2.40, 0.45, 0.22], "rotation": [0,0,0], "material": "white_plaster", "solid": true },
+    { "name": "house_south_header", "type": "box", "position": [-5.80, 3.75, 5.50], "size": [2.40, 0.45, 0.22], "rotation": [0,0,0], "material": "white_plaster", "solid": true },
+    { "name": "house_south_glass", "type": "box", "position": [-5.80, 2.10, 5.50], "size": [2.38, 1.18, 0.03], "rotation": [0,0,0], "material": "tempered_glass", "solid": false },
+    { "name": "house_south_mullion", "type": "box", "position": [-5.80, 2.10, 5.50], "size": [0.05, 1.20, 0.08], "rotation": [0,0,0], "material": "dark_anthracite", "solid": true },
+
+    { "name": "house_east_pillar_n", "type": "box", "position": [-1.50, 2.10, -5.15], "size": [0.22, 2.10, 0.45], "rotation": [0,0,0], "material": "white_plaster", "solid": true },
+    { "name": "house_east_pillar_s", "type": "box", "position": [-1.50, 2.10, 5.15], "size": [0.22, 2.10, 0.45], "rotation": [0,0,0], "material": "white_plaster", "solid": true },
+    { "name": "house_east_jamb_n", "type": "box", "position": [-1.50, 2.10, -1.35], "size": [0.22, 2.10, 0.25], "rotation": [0,0,0], "material": "dark_anthracite", "solid": true },
+    { "name": "house_east_jamb_s", "type": "box", "position": [-1.50, 2.10, 1.35], "size": [0.22, 2.10, 0.25], "rotation": [0,0,0], "material": "dark_anthracite", "solid": true },
+    { "name": "house_east_door_header", "type": "box", "position": [-1.50, 3.55, 0.0], "size": [0.22, 0.65, 1.12], "rotation": [0,0,0], "material": "white_plaster", "solid": true },
+    { "name": "house_east_win_header_n", "type": "box", "position": [-1.50, 3.85, -3.15], "size": [0.22, 0.35, 1.56], "rotation": [0,0,0], "material": "white_plaster", "solid": true },
+    { "name": "house_east_win_header_s", "type": "box", "position": [-1.50, 3.85, 3.15], "size": [0.22, 0.35, 1.56], "rotation": [0,0,0], "material": "white_plaster", "solid": true },
+    { "name": "house_east_win_sill_n", "type": "box", "position": [-1.50, 0.20, -3.15], "size": [0.22, 0.20, 1.56], "rotation": [0,0,0], "material": "dark_anthracite", "solid": true },
+    { "name": "house_east_win_sill_s", "type": "box", "position": [-1.50, 0.20, 3.15], "size": [0.22, 0.20, 1.56], "rotation": [0,0,0], "material": "dark_anthracite", "solid": true },
+    { "name": "house_east_glass_n", "type": "box", "position": [-1.50, 1.95, -3.15], "size": [0.03, 1.54, 1.54], "rotation": [0,0,0], "material": "tempered_glass", "solid": false },
+    { "name": "house_east_glass_s", "type": "box", "position": [-1.50, 1.95, 3.15], "size": [0.03, 1.54, 1.54], "rotation": [0,0,0], "material": "tempered_glass", "solid": false },
+
+    { "name": "house_door_open", "type": "box", "position": [-2.22, 1.50, -0.58], "size": [0.06, 1.38, 0.92], "rotation": [0.0, 0.85, 0.0], "material": "oak_wood", "solid": true },
+    { "name": "house_door_handle", "type": "cylinder", "position": [-2.70, 1.25, -0.10], "size": [0.03, 0.22, 0.03], "rotation": [0,0,0], "material": "brushed_gold", "solid": true },
+
+    { "name": "house_roof", "type": "box", "position": [-5.75, 4.38, 0.0], "size": [4.65, 0.18, 5.95], "rotation": [0,0,0], "material": "white_plaster", "solid": true },
+    { "name": "house_roof_fascia", "type": "box", "position": [-5.75, 4.58, 0.0], "size": [4.72, 0.06, 6.02], "rotation": [0,0,0], "material": "dark_anthracite", "solid": true },
+    { "name": "interior_led_bar_1", "type": "box", "position": [-5.80, 4.16, -1.80], "size": [2.20, 0.04, 0.14], "rotation": [0,0,0], "material": "warm_led", "solid": true },
+    { "name": "interior_led_bar_2", "type": "box", "position": [-5.80, 4.16, 1.80], "size": [2.20, 0.04, 0.14], "rotation": [0,0,0], "material": "warm_led", "solid": true },
+
+    { "name": "pergola_post_n", "type": "box", "position": [0.45, 2.10, -4.90], "size": [0.11, 2.10, 0.11], "rotation": [0,0,0], "material": "dark_anthracite", "solid": true },
+    { "name": "pergola_post_s", "type": "box", "position": [0.45, 2.10, 4.90], "size": [0.11, 2.10, 0.11], "rotation": [0,0,0], "material": "dark_anthracite", "solid": true },
+    { "name": "pergola_beam_front", "type": "box", "position": [0.45, 4.28, 0.0], "size": [0.12, 0.12, 5.10], "rotation": [0,0,0], "material": "dark_anthracite", "solid": true },
+    { "name": "pergola_slat_1", "type": "box", "position": [-0.35, 4.26, -3.90], "size": [0.95, 0.08, 0.11], "rotation": [0,0,0], "material": "oak_wood", "solid": true },
+    { "name": "pergola_slat_2", "type": "box", "position": [-0.35, 4.26, -2.60], "size": [0.95, 0.08, 0.11], "rotation": [0,0,0], "material": "oak_wood", "solid": true },
+    { "name": "pergola_slat_3", "type": "box", "position": [-0.35, 4.26, -1.30], "size": [0.95, 0.08, 0.11], "rotation": [0,0,0], "material": "oak_wood", "solid": true },
+    { "name": "pergola_slat_4", "type": "box", "position": [-0.35, 4.26, 0.00], "size": [0.95, 0.08, 0.11], "rotation": [0,0,0], "material": "oak_wood", "solid": true },
+    { "name": "pergola_slat_5", "type": "box", "position": [-0.35, 4.26, 1.30], "size": [0.95, 0.08, 0.11], "rotation": [0,0,0], "material": "oak_wood", "solid": true },
+    { "name": "pergola_slat_6", "type": "box", "position": [-0.35, 4.26, 2.60], "size": [0.95, 0.08, 0.11], "rotation": [0,0,0], "material": "oak_wood", "solid": true },
+    { "name": "pergola_slat_7", "type": "box", "position": [-0.35, 4.26, 3.90], "size": [0.95, 0.08, 0.11], "rotation": [0,0,0], "material": "oak_wood", "solid": true },
+
+    { "name": "interior_table", "type": "box", "position": [-5.80, 0.42, 0.0], "size": [1.15, 0.30, 0.72], "rotation": [0,0,0], "material": "marble_white", "solid": true },
+    { "name": "interior_gold_pedestal", "type": "cylinder", "position": [-7.90, 0.68, -2.50], "size": [0.45, 0.58, 0.45], "rotation": [0,0,0], "material": "brushed_gold", "solid": true },
+    { "name": "interior_crimson_orb", "type": "sphere", "position": [-7.90, 1.72, -2.50], "size": [0.48, 0.48, 0.48], "rotation": [0,0,0], "material": "clearcoat_crimson", "solid": true },
+    { "name": "interior_sofa_base", "type": "box", "position": [-7.70, 0.45, 2.20], "size": [0.70, 0.33, 1.65], "rotation": [0,0,0], "material": "lounger_fabric", "solid": true },
+    { "name": "interior_sofa_back", "type": "box", "position": [-8.28, 0.90, 2.20], "size": [0.16, 0.42, 1.65], "rotation": [0,0,0], "material": "lounger_fabric", "solid": true },
+
+    { "name": "poolside_chrome_orb", "type": "sphere", "position": [0.20, 0.86, 5.80], "size": [0.85, 0.85, 0.85], "rotation": [0,0,0], "material": "chrome_mirror", "solid": true },
+    { "name": "poolside_gold_column", "type": "cylinder", "position": [10.4, 1.25, -4.5], "size": [0.42, 1.25, 0.42], "rotation": [0,0,0], "material": "brushed_gold", "solid": true },
+    { "name": "poolside_crimson_art", "type": "box", "position": [10.4, 0.85, 4.2], "size": [0.65, 0.85, 0.65], "rotation": [0.0, 0.45, 0.0], "material": "clearcoat_crimson", "solid": true },
+
+    { "name": "lounger_1_frame", "type": "box", "position": [4.2, 0.24, -6.5], "size": [0.45, 0.14, 1.05], "rotation": [0,0,0], "material": "oak_wood", "solid": true },
+    { "name": "lounger_1_pad", "type": "box", "position": [4.2, 0.42, -6.5], "size": [0.42, 0.07, 1.00], "rotation": [0,0,0], "material": "lounger_fabric", "solid": true },
+    { "name": "lounger_2_frame", "type": "box", "position": [6.2, 0.24, -6.5], "size": [0.45, 0.14, 1.05], "rotation": [0,0,0], "material": "oak_wood", "solid": true },
+    { "name": "lounger_2_pad", "type": "box", "position": [6.2, 0.42, -6.5], "size": [0.42, 0.07, 1.00], "rotation": [0,0,0], "material": "lounger_fabric", "solid": true },
+
+    { "name": "bollard_1", "type": "cylinder", "position": [0.35, 0.45, -7.2], "size": [0.10, 0.45, 0.10], "rotation": [0,0,0], "material": "dark_anthracite", "solid": true },
+    { "name": "bollard_1_glow", "type": "cylinder", "position": [0.35, 0.94, -7.2], "size": [0.09, 0.08, 0.09], "rotation": [0,0,0], "material": "warm_led", "solid": true },
+    { "name": "bollard_2", "type": "cylinder", "position": [9.8, 0.45, 6.8], "size": [0.10, 0.45, 0.10], "rotation": [0,0,0], "material": "dark_anthracite", "solid": true },
+    { "name": "bollard_2_glow", "type": "cylinder", "position": [9.8, 0.94, 6.8], "size": [0.09, 0.08, 0.09], "rotation": [0,0,0], "material": "warm_led", "solid": true }
   ],
-  "lights": []
+  "lights": [
+    {
+      "name": "interior_warm_north",
+      "type": "point",
+      "position": [-5.8, 3.85, -1.8],
+      "color": [1.0, 0.80, 0.56],
+      "intensity": 28.0,
+      "radius": 11.0
+    },
+    {
+      "name": "interior_warm_south",
+      "type": "point",
+      "position": [-5.8, 3.85, 1.8],
+      "color": [1.0, 0.80, 0.56],
+      "intensity": 28.0,
+      "radius": 11.0
+    },
+    {
+      "name": "porch_spotlight",
+      "type": "spot",
+      "position": [-0.5, 3.95, 0.0],
+      "direction": [0.0, -1.0, 0.0],
+      "color": [1.0, 0.86, 0.68],
+      "intensity": 26.0,
+      "radius": 9.5,
+      "innerAngle": 28.0,
+      "outerAngle": 54.0
+    },
+    {
+      "name": "pool_underwater_n",
+      "type": "point",
+      "position": [2.2, -0.75, -2.0],
+      "color": [0.12, 0.88, 1.0],
+      "intensity": 26.0,
+      "radius": 9.0
+    },
+    {
+      "name": "pool_underwater_s",
+      "type": "point",
+      "position": [2.2, -0.75, 1.8],
+      "color": [0.12, 0.88, 1.0],
+      "intensity": 26.0,
+      "radius": 9.0
+    },
+    {
+      "name": "garden_bollard_n",
+      "type": "point",
+      "position": [0.35, 1.12, -7.2],
+      "color": [1.0, 0.68, 0.34],
+      "intensity": 14.0,
+      "radius": 8.0
+    },
+    {
+      "name": "garden_bollard_s",
+      "type": "point",
+      "position": [9.8, 1.12, 6.8],
+      "color": [1.0, 0.68, 0.34],
+      "intensity": 14.0,
+      "radius": 8.0
+    }
+  ]
 }

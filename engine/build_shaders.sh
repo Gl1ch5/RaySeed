@@ -67,6 +67,8 @@ SHADERS=(
     ddgi_update_irr.comp
     ddgi_update_depth.comp
     ddgi_shade.comp
+    mobile_denoise.comp
+    sgsr2_upscale.comp
 )
 
 echo "[RaySeed] Compiling SW-BVH + HW-RT Vulkan 1.2 SPIR-V shaders ($GLSL)..."

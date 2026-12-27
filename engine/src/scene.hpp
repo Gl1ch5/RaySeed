@@ -259,7 +259,8 @@ public:
         if (s == "brushed_metal") return 4;
         if (s == "marble_white")  return 5;
         if (s == "dark_stone")    return 6;
-        if (s == "glass")         return 7;
+        if (s == "glass" || s == "pool_tile") return 7;
+        if (s == "water")         return 9;
         if (s == "gold_brushed")  return 8;
         if (s == "pbr_fabric")    return 10;
         if (s == "pbr_wood")      return 11;
