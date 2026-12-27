@@ -1543,6 +1543,10 @@ public:
 
         VkPhysicalDeviceFeatures enabledFeatures{};
         enabledFeatures.shaderStorageImageExtendedFormats = VK_TRUE;
+        if (supportedFeats2.features.shaderStorageImageWriteWithoutFormat)
+            enabledFeatures.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+        if (supportedFeats2.features.shaderStorageImageReadWithoutFormat)
+            enabledFeatures.shaderStorageImageReadWithoutFormat = VK_TRUE;
 
         VkPhysicalDeviceBufferDeviceAddressFeatures bdaFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
         bdaFeat.bufferDeviceAddress = VK_TRUE;
