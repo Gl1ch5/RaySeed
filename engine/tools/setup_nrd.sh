@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 NRD_DIR="$ROOT_DIR/engine/external/nrd"
+NRD_SRC_DIR="$ROOT_DIR/engine/external/nrd_src"
 
 echo "[RaySeed NRD] Setting up NVIDIA Real-Time Denoisers (NRD) for Linux..."
 
@@ -25,20 +26,21 @@ fi
 # Pinned to NVIDIA NRD 4.18.1 commit (latest tag on upstream is v4.18.0)
 NRD_COMMIT="8f54396289a53da32c52e979c9d87ea596d25503"
 mkdir -p "$ROOT_DIR/engine/external"
-if [ ! -d "$NRD_DIR/.git" ]; then
-    echo "[RaySeed NRD] Cloning https://github.com/NVIDIA-RTX/NRD (4.18.1 @ ${NRD_COMMIT:0:10}) -> $NRD_DIR ..."
-    mkdir -p "$NRD_DIR"
-    git -C "$NRD_DIR" init -q
-    git -C "$NRD_DIR" remote add origin https://github.com/NVIDIA-RTX/NRD.git
-    git -C "$NRD_DIR" fetch --depth 1 origin "$NRD_COMMIT"
-    git -C "$NRD_DIR" checkout -q FETCH_HEAD
-    git -C "$NRD_DIR" submodule update --init --recursive --depth 1
+if [ ! -d "$NRD_SRC_DIR/.git" ]; then
+    echo "[RaySeed NRD] Cloning https://github.com/NVIDIA-RTX/NRD (4.18.1 @ ${NRD_COMMIT:0:10}) -> $NRD_SRC_DIR ..."
+    rm -rf "$NRD_SRC_DIR"
+    mkdir -p "$NRD_SRC_DIR"
+    git -C "$NRD_SRC_DIR" init -q
+    git -C "$NRD_SRC_DIR" remote add origin https://github.com/NVIDIA-RTX/NRD.git
+    git -C "$NRD_SRC_DIR" fetch --depth 1 origin "$NRD_COMMIT"
+    git -C "$NRD_SRC_DIR" checkout -q FETCH_HEAD
+    git -C "$NRD_SRC_DIR" submodule update --init --recursive --depth 1
 else
-    echo "[RaySeed NRD] Existing checkout found at $NRD_DIR"
+    echo "[RaySeed NRD] Existing checkout found at $NRD_SRC_DIR"
 fi
 
-BUILD_DIR="$NRD_DIR/build"
-cmake -S "$NRD_DIR" -B "$BUILD_DIR" \
+BUILD_DIR="$NRD_SRC_DIR/build"
+cmake -S "$NRD_SRC_DIR" -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE=Release \
     -DNRD_EMBEDS_SPIRV_SHADERS=ON -DNRD_SUPPORTS_QUAD_INTRINSICS=OFF \
     -DNRD_EMBEDS_DXIL_SHADERS=OFF \
@@ -47,6 +49,22 @@ cmake -S "$NRD_DIR" -B "$BUILD_DIR" \
 
 JOBS="$(nproc 2>/dev/null || echo 4)"
 cmake --build "$BUILD_DIR" --config Release -j "$JOBS"
+
+mkdir -p "$NRD_DIR/_Bin"
+LIB_SRC=""
+for cand in "$NRD_SRC_DIR/_Bin/Release/libNRD.so" "$NRD_SRC_DIR/_Bin/libNRD.so" "$BUILD_DIR/libNRD.so"; do
+    if [ -f "$cand" ]; then
+        LIB_SRC="$cand"
+        break
+    fi
+done
+if [ -n "$LIB_SRC" ]; then
+    cp -f "$LIB_SRC" "$NRD_DIR/_Bin/libNRD.so"
+    echo "[RaySeed NRD] Installed $NRD_DIR/_Bin/libNRD.so"
+else
+    echo "[RaySeed NRD] ERROR: Built libNRD.so not found in $NRD_SRC_DIR" >&2
+    exit 1
+fi
 
 echo "[RaySeed NRD] Build complete! Next steps:"
 echo "  1. Recompile RaySeed shaders with NRD.hlsli: ./engine/build_shaders.sh"

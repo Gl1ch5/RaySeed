@@ -232,10 +232,11 @@ Write-Host "[RaySeed Export] Packaging runtime assets into $OutputDir..."
 $BinDir = Join-Path $RootDir "engine\bin"
 $BaseDlls = @(
     "sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "sl.dlss_d.dll",
-    "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlss.dll", "nvngx_dlssd.dll", "NRD.dll"
+    "sl.reflex.dll", "sl.pcl.dll", "NvLowLatencyVk.dll",
+    "nvngx_dlss.dll", "nvngx_dlssd.dll", "NRD.dll"
 )
 $OptionalDllPatterns = @(
-    "amd_fidelityfx_*.dll", "libxess*.dll", "sl.dlss_g.dll", "nvngx_dlssg.dll",
+    "amd_fidelityfx_*.dll", "libxess*.dll", "libxell.dll", "sl.dlss_g.dll", "nvngx_dlssg.dll",
     "sl.latewarp.dll", "nvngx_latewarp.dll"
 )
 if (Test-Path $BinDir) {

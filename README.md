@@ -1,31 +1,29 @@
-# RaySeed — Experimental (Nightly)
+# RaySeed
 
-> **IMPORTANT / ВАЖНО:** You are on the **`experimental`** branch (latest renderer upgrades, Three.js-style addon system, glTF 2.0, procedural Nishita sky, and standalone game export). The stable baseline remains untouched on `main`.
->
-> - **Pre-release (Windows x64):** [Releases → `nightly-experimental`](https://github.com/Gl1ch5/RaySeed/releases/tag/nightly-experimental)
-> - **Clone:** `git clone -b experimental https://github.com/Gl1ch5/RaySeed.git`
-> - **ZIP:** [experimental.zip](https://github.com/Gl1ch5/RaySeed/archive/refs/heads/experimental.zip)
+> - **Prebuilt Release (Windows x64 + NRD 4.18.1):** [Releases → `latest`](https://github.com/Gl1ch5/RaySeed/releases/tag/latest)
+> - **Clone:** `git clone https://github.com/Gl1ch5/RaySeed.git`
+> - **ZIP:** [main.zip](https://github.com/Gl1ch5/RaySeed/archive/refs/heads/main.zip)
 > - **Changelog:** [CHANGELOG.md](CHANGELOG.md)
 
 **Minimal, agent-native Vulkan 1.2+ pure path tracing starter engine.**  
-*Минималистичный стартовый движок с чистым Path Tracing на Vulkan 1.2+ для ИИ-агентов: система аддонов без правок ядра, glTF 2.0, процедурное небо Nishita и экспорт готовой игры в одну команду.*
+*Минималистичный стартовый движок с чистым Path Tracing на Vulkan 1.2+ для ИИ-агентов: система аддонов без правок ядра, glTF 2.0, процедурное небо Nishita, 4-слойный конвейер денойзинга/AA/FG и экспорт готовой игры в одну команду.*
 
-## Quick Start Prompt (Experimental) / Промпт для ИИ-агента (Experimental)
+## Quick Start Prompt / Промпт для ИИ-агента
 
 **Русский:**
 ```text
-Склонируй ветку experimental репозитория https://github.com/Gl1ch5/RaySeed.git (git clone -b experimental https://github.com/Gl1ch5/RaySeed.git; если git не установлен — скачай и распакуй https://github.com/Gl1ch5/RaySeed/archive/refs/heads/experimental.zip). Перейди в папку, внимательно прочитай AGENTS.md и запусти Build.bat (он сам докачает портативный Zig C++ и glslang, если их нет, и соберёт шейдеры и engine/bin/RaySeed.exe). Пока не добавляй никаких игровых механик — когда сборка успешно завершится, подтверди готовность и спроси меня, какую игру я хочу создать.
+Склонируй репозиторий https://github.com/Gl1ch5/RaySeed.git (git clone https://github.com/Gl1ch5/RaySeed.git; если git не установлен — скачай и распакуй https://github.com/Gl1ch5/RaySeed/archive/refs/heads/main.zip). Перейди в папку, внимательно прочитай AGENTS.md и запусти Build.bat (он сам докачает портативный Zig C++ и glslang, если их нет, и соберёт шейдеры и engine/bin/RaySeed.exe). Пока не добавляй никаких игровых механик — когда сборка успешно завершится, подтверди готовность и спроси меня, какую игру я хочу создать.
 ```
 
 **English:**
 ```text
-Clone the experimental branch of https://github.com/Gl1ch5/RaySeed.git (git clone -b experimental https://github.com/Gl1ch5/RaySeed.git; if git is not installed, download and extract https://github.com/Gl1ch5/RaySeed/archive/refs/heads/experimental.zip). Enter the folder, read AGENTS.md carefully, and run Build.bat (it automatically downloads portable Zig C++ and glslang if missing and compiles the shaders and engine/bin/RaySeed.exe). Do not add any extra game features yet — once the build succeeds, confirm everything is ready and ask me what game I want to build.
+Clone https://github.com/Gl1ch5/RaySeed.git (git clone https://github.com/Gl1ch5/RaySeed.git; if git is not installed, download and extract https://github.com/Gl1ch5/RaySeed/archive/refs/heads/main.zip). Enter the folder, read AGENTS.md carefully, and run Build.bat (it automatically downloads portable Zig C++ and glslang if missing and compiles the shaders and engine/bin/RaySeed.exe). Do not add any extra game features yet — once the build succeeds, confirm everything is ready and ask me what game I want to build.
 ```
 
 ![RaySeed UE5-Style Prototype Arena](docs/screenshots/ue5_prototype_arena.png)
 ![RaySeed Noclip Starter Platform](docs/screenshots/starter_platform.png)
 
-## What's New in `experimental` / Что нового в ветке `experimental`
+## Key Features / Основные возможности
 
 ### English Summary
 - **Three.js-style Addon System (`engine/include/rayseed_api.h`, `addons/`):** Stable versioned C ABI (`RaySeedAPI`, `api_version = 1`, opaque `uint32_t` object IDs, `on_update`, `on_imgui`, `on_http_command`, `register_pass` with automatic barriers). Auto-discovered and cached by `Build.bat`; includes `addons/vignette_example/` and `recipes/` (`miniaudio_3d`, `jolt_physics`, `fluid_smoke`).
@@ -90,8 +88,8 @@ Switch live with **`F7`**, **Studio Controls** (ImGui), or HTTP API `{"action": 
   - **Layer 3 — Frame Generation (`--fg`, `--fg-mult 2|3|4|6`):** `off`, `dlss_g` (full Streamline `sl_dlss_g.h` with `slDLSSGGetState`, pre-ImGui `kBufferTypeHUDLessColor`, and TAA/Off-compatible tagging), `fsr_fg` (full AMD FidelityFX SDK Vulkan FFX API swapchain replacement + `PrepareV2`/dispatch via bundled MIT headers in `engine/external/ffx_api/`, dynamic DLL/SO loading), and `xess_fg` (real export probe; Intel XeSS-FG SDK currently supports DX12 only so Vulkan honestly reports `vulkan_unsupported_by_sdk`). Always `off` (`headless`) in `--headless`.
   - **Layer 4 — Low Latency (`--latency`):** `off`, `reflex` (NVIDIA Reflex 1 / `VK_NV_low_latency2`), `antilag2` (AMD Anti-Lag 2 via `VK_AMD_anti_lag`), `latewarp` (NVIDIA Reflex 2 / Latewarp NGX probe + built-in cross-vendor `latewarp.comp` compute shader fallback; skipped on AOV passes).
   - **Honest API (`GET /api/state` & `POST /api/command`):** Reports `requested*`, `effective*`, `*FallbackReason`, and `caps` for all 4 layers; supports `setUpscalerMode`, `setFrameGenMode`, `setLatencyMode`.
-- **Optional NVIDIA NRD 4.18.1 / Опциональный NVIDIA NRD 4.18.1:**
-  - **Windows (Prebuilt, no CMake/VS/dxc needed):** `RaySeed-nightly-experimental-win64.zip` in [`nightly-experimental`](https://github.com/Gl1ch5/RaySeed/releases/tag/nightly-experimental) already ships with `NRD.dll`, NRD-compiled shaders, and the compact SDK in `engine\external\nrd\`. To install NRD into a fresh git clone, double-click `scripts\windows\Download_NRD.bat` or run `Build.bat --nrd` (downloads `NRD-4.18.1-win64.zip` automatically; pass `-FromSource` to `engine\tools\setup_nrd.ps1` to build from source).
+- **Bundled Windows Binaries (Out of the Box) / Готовые бинарники для Windows из коробки:**
+  - **All runtimes included in both the repo and [`latest` (`RaySeed-win64.zip`)](https://github.com/Gl1ch5/RaySeed/releases/tag/latest):** precompiled **NVIDIA NRD 4.18.1** (`engine\external\nrd\` + `engine\bin\NRD.dll` + NRD-compiled `.spv` shaders), **NVIDIA Streamline v2.14.16** (`DLSS-RR`, `DLSS-SR`, `DLSS-G` Frame Gen, `Reflex` / `NvLowLatencyVk.dll`), **AMD FidelityFX SDK v2.4.0 Vulkan** (`FSR` Upscaler + `FSR` Frame Generation), and **Intel XeSS v3.0.2** (`libxess.dll`, `libxess_fg.dll`, `libxell.dll`). No CMake, Visual Studio, `dxc`, or manual SDK downloads required on Windows — just clone or unzip and run `Build.bat` (or `Run.bat` from the release archive).
   - **Linux:** `./engine/tools/setup_nrd.sh` → `./engine/build_shaders.sh` → `./build.sh --nrd`
 - **Linux Headless Build & Auto-Test / Сборка и автотест на Linux:**
   ```bash

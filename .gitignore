@@ -15,19 +15,20 @@ imgui.ini
 # Standalone exported builds
 dist/
 
-# Optional heavy SDKs (NVIDIA NRD & AMD FSR)
-engine/external/nrd/
-engine/bin/NRD.dll
-engine/bin/amd_fidelityfx_*.dll
+# Optional heavy SDKs / Linux NRD source build artifacts
+# (Prebuilt Windows NRD 4.18.1 SDK in engine/external/nrd/ and Windows runtime DLLs in engine/bin/*.dll are bundled in git)
+engine/external/nrd_src/
+engine/external/nrd/build/
+engine/external/nrd/_Bin/*.so
+engine/external/nrd/_Bin/*.a
+engine/external/nrd/_Bin/Release/*.so
+engine/external/nrd/_Bin/Release/*.a
 engine/external/nrd-prebuilt/
 
-# Optional third-party Upscaler / FG / Latewarp SDK runtimes & temp downloads
+# Optional Linux .so runtimes, unofficial shims & temp downloads
 engine/bin/amd_fidelityfx_*.so
 engine/bin/libamd_fidelityfx_*.so
-engine/bin/libxess*.dll
 engine/bin/libxess*.so
-engine/bin/sl.dlss_g.dll
-engine/bin/nvngx_dlssg.dll
 engine/bin/sl.latewarp.dll
 engine/bin/nvngx_latewarp.dll
 engine/bin/libnvidia-ngx-latewarp.so

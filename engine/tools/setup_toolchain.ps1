@@ -2,7 +2,7 @@
 .SYNOPSIS
   Fast, reliable auto-downloader for RaySeed build toolchain (Zig C++ + glslang.exe).
   Uses native Windows curl.exe (with retries) + tar.exe (fast extraction) with PowerShell fallbacks.
-  Reports setup status/errors to RaySeed Experimental telemetry.
+  Reports setup status/errors to RaySeed telemetry.
 #>
 param(
     [switch]$WantZig,

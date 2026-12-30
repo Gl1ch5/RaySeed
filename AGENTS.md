@@ -54,11 +54,11 @@ project/                   <- Game workspace (game.json + noclip_starter + proto
 Follow [`docs/OBSIDIAN_MONO.md`](docs/OBSIDIAN_MONO.md): strict monochrome (`S = 0%`), zero emojis, frameless viewport HUD, concrete action labels.
 
 ## Agent HTTP API (`http://127.0.0.1:7777`, disabled in `RAYSEED_SHIPPING`)
-- `GET /api/state` — `fps`, `frameMs`, `frameId`, `renderW`, `renderH`, `displayW`, `displayH`, `dlssMode`, `reflexMode`, `hwRt`, `dlssRR`, `reconstructMode`, `requestedReconstructMode`, `effectiveReconstructMode`, `fallbackReason`, `paused`, `ptSpp`, `ptBounces`, `gpuPassTimingsMs`, camera & scene status.
+- `GET /api/state` — `fps`, `frameMs`, `frameId`, `renderW`, `renderH`, `displayW`, `displayH`, `dlssMode`, `reflexMode`, `hwRt`, `dlssRR`, `reconstructMode`, `requested*` / `effective*` / `*FallbackReason` & `caps` for all 4 pipeline layers (Reconstruct, Upscaler/AA, Frame Gen, Latency), `paused`, `ptSpp`, `ptBounces`, `gpuPassTimingsMs`, camera & scene status.
 - `GET /api/objects` — scene object list.
 - `GET /api/screenshot` — 24-bit BMP (`?pass=0..7` or `?pass=final|normals|albedo|roughness|depth|motion`, synchronized via `requestId`).
 - `POST /api/command` — actions:
-  - `setCamera`, `spawn`, `remove`, `reloadShaders`, `setDlss`, `setReconstructMode` (`{"action":"setReconstructMode","mode":"nrd_reblur"}`), `setSpp`, `setBounces`, `setDebug`
+  - `setCamera`, `spawn`, `remove`, `reloadShaders`, `setDlss`, `setReconstructMode` (`raw|svgf|nrd_reblur|nrd_relax|dlss_rr`), `setUpscalerMode` (`off|taa|dlss_sr|fsr|xess`), `setFrameGenMode` (`off|dlss_g|fsr_fg|xess_fg`), `setLatencyMode` (`off|reflex|antilag2|latewarp`), `setSpp`, `setBounces`, `setDebug`
   - `setEnv`: `infiniteGround`, `groundMaterial`, `sunIntensity`, `sunDir`, `exposure`, `hdriYaw`, `giStrength`, `reflStrength`, `sunSpecScale`, `hdriExposure`, `hazeDensity`, `bloomStrength`, `toneMapMode`, `skyMode` (`"hdri"` | `"procedural"`), `sunElevation`, `sunAzimuth`, `turbidity`, `lutName`, `lutIntensity`
   - `step`: `{"action":"step","dt":0.016,"frames":10}` — deterministic frame stepping (auto-pauses simulation; use `--paused` CLI flag to start paused)
   - `injectInput`: `{"action":"injectInput","key":"W","pressed":true,"mouseDx":10,"mouseDy":0}` — synthetic input

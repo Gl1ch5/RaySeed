@@ -2,7 +2,7 @@ param(
     [switch]$FromSource,
     [switch]$Force,
     [string]$Generator = "",
-    [string]$ReleaseUrl = "https://github.com/Gl1ch5/RaySeed/releases/download/nightly-experimental/NRD-4.18.1-win64.zip",
+    [string]$ReleaseUrl = "https://github.com/Gl1ch5/RaySeed/releases/download/latest/NRD-4.18.1-win64.zip",
     [string]$PackageZip = ""
 )
 $ErrorActionPreference = "Stop"

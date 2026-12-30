@@ -1,8 +1,24 @@
-# Changelog (`experimental`)
+# Changelog
 
-All notable changes to the `experimental` branch of **RaySeed** are documented here.
+All notable changes to **RaySeed** (`main`) are documented here.
 
-## [Unreleased / nightly-experimental] — 2026-12-26
+## [Main Release] — 2026-12-30
+
+### Added
+- Bundled prebuilt Windows **NVIDIA NRD 4.18.1** SDK (`engine/external/nrd/` + `engine/bin/NRD.dll` + NRD-compiled `.spv` shaders) and all Windows Frame Generation / Upscaler runtime DLLs directly in the repository and `RaySeed-win64.zip` release archive:
+  - **NVIDIA Streamline v2.14.16:** `sl.dlss_g.dll`, `nvngx_dlssg.dll`, `NvLowLatencyVk.dll` (alongside existing `DLSS-RR`/`DLSS-SR`/`Reflex` DLLs).
+  - **AMD FidelityFX SDK v2.4.0 Vulkan:** `amd_fidelityfx_loader_vk.dll`, `amd_fidelityfx_upscaler_vk.dll`, `amd_fidelityfx_framegeneration_vk.dll`.
+  - **Intel XeSS v3.0.2:** `libxess.dll`, `libxess_fg.dll`, `libxell.dll`.
+
+### Fixed
+- Enabled `shaderStorageImageReadWithoutFormat` and `shaderStorageImageWriteWithoutFormat` device features in `engine/src/vk_renderer.hpp` when supported by the GPU, fixing `VUID-VkShaderModuleCreateInfo-pCode-08740` Vulkan validation errors with NVIDIA NRD 4.18.1 embedded SPIR-V shaders.
+
+### Changed
+- Promoted the `experimental` branch to `main` as the primary branch of RaySeed.
+- Updated `.github/workflows/ci.yml` to run on `main` (and `experimental`) and publish `RaySeed-win64.zip` + `NRD-4.18.1-win64.zip` to the `latest` GitHub Release.
+- Updated `README.md`, `AGENTS.md`, `engine/tools/setup_nrd.ps1`, and telemetry scripts to target `main` and `latest`.
+
+## [4-Layer Pipeline & Frame Generation] — 2026-12-26
 
 ### Added
 - **Real Vulkan Frame Generation Pipelines (DLSS-G + AMD FSR FG + Honest XeSS-FG Probe):**

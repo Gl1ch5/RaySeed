@@ -2,9 +2,9 @@ name: RaySeed CI (Linux + Windows + NRD)
 
 on:
   push:
-    branches: [experimental]
+    branches: [main, experimental]
   pull_request:
-    branches: [experimental]
+    branches: [main, experimental]
   workflow_dispatch:
     inputs:
       build_nrd:
@@ -165,42 +165,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Restore cached prebuilt NRD 4.18.1 (win64)
-        id: cache-nrd
-        uses: actions/cache@v4
-        with:
-          path: engine/external/nrd-prebuilt
-          key: nrd-win64-4.18.1-8f54396289-v1
-
-      - name: Build & package NVIDIA NRD 4.18.1 (win64) on cache miss
-        if: steps.cache-nrd.outputs.cache-hit != 'true'
+      - name: Verify bundled NRD 4.18.1 & package NRD-4.18.1-win64.zip
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          Write-Host "Downloading SPIR-V-enabled DirectXShaderCompiler (dxc) for Windows..."
-          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/microsoft/DirectXShaderCompiler/releases/latest"
-          $asset = $rel.assets | Where-Object { $_.name -match "dxc_.*\.zip$" } | Select-Object -First 1
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "$env:TEMP\dxc.zip" -UseBasicParsing
-          Expand-Archive -Path "$env:TEMP\dxc.zip" -DestinationPath "$env:TEMP\dxc" -Force
-          $dxcExe = Get-ChildItem "$env:TEMP\dxc" -Recurse -Filter "dxc.exe" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
-          $dxcDir = Split-Path -Parent $dxcExe.FullName
-          Add-Content -Path $env:GITHUB_PATH -Value $dxcDir
-          $env:PATH = "$dxcDir;$env:PATH"
-          dxc --version
-          & engine\tools\setup_nrd.ps1 -FromSource -PackageZip "engine\external\nrd-prebuilt\NRD-4.18.1-win64.zip"
-          if (-not (Test-Path "engine\external\nrd-prebuilt\NRD-4.18.1-win64.zip")) {
-            throw "Failed to create NRD-4.18.1-win64.zip"
+          if (-not (Test-Path "engine\external\nrd\_Bin\Release\NRD.lib")) {
+            throw "Expected prebuilt engine\external\nrd\_Bin\Release\NRD.lib in repository!"
           }
-
-      - name: Unpack prebuilt NRD-4.18.1-win64.zip into engine/external/nrd
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          if (Test-Path "engine\external\nrd") { Remove-Item -Recurse -Force "engine\external\nrd" }
-          New-Item -ItemType Directory -Force -Path "engine\external\nrd" | Out-Null
-          Expand-Archive -Path "engine\external\nrd-prebuilt\NRD-4.18.1-win64.zip" -DestinationPath "engine\external\nrd" -Force
-          Copy-Item -Force "engine\external\nrd\_Bin\Release\NRD.dll" "engine\bin\NRD.dll"
-          Get-ChildItem -Recurse "engine\external\nrd" | Select-Object FullName, Length
+          if (-not (Test-Path "engine\bin\NRD.dll")) {
+            Copy-Item -Force "engine\external\nrd\_Bin\Release\NRD.dll" "engine\bin\NRD.dll"
+          }
+          New-Item -ItemType Directory -Force -Path "engine\external\nrd-prebuilt" | Out-Null
+          $nrdZip = "engine\external\nrd-prebuilt\NRD-4.18.1-win64.zip"
+          if (Test-Path $nrdZip) { Remove-Item -Force $nrdZip }
+          Compress-Archive -Path "engine\external\nrd\*" -DestinationPath $nrdZip -CompressionLevel Optimal
+          Write-Host "[CI] Verified bundled NRD 4.18.1 & packaged $nrdZip"
+          Get-ChildItem "engine\bin\*.dll" | Select-Object Name, Length
 
       - name: Build Dev with NRD (Build.bat --nrd)
         shell: pwsh
@@ -233,7 +213,7 @@ jobs:
             exit /b 1
           )
 
-      - name: Package RaySeed-nightly-experimental-win64.zip (with NRD 4.18.1)
+      - name: Package RaySeed-win64.zip (with NRD 4.18.1)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -241,7 +221,7 @@ jobs:
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
-          foreach ($f in @("Build.bat", "Export.bat", "Run.bat", "README.md", "AGENTS.md")) {
+          foreach ($f in @("Build.bat", "Export.bat", "Run.bat", "README.md", "AGENTS.md", "CHANGELOG.md")) {
             if (Test-Path $f) { Copy-Item -Force $f $stage }
           }
           foreach ($d in @("scripts", "addons", "project", "recipes", "docs")) {
@@ -266,7 +246,7 @@ jobs:
           Get-ChildItem -Path $stage -Recurse -Filter "*.pdb" -ErrorAction SilentlyContinue | Remove-Item -Force
           Get-ChildItem -Path $stage -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 
-          $zipOut = "dist\RaySeed-nightly-experimental-win64.zip"
+          $zipOut = "dist\RaySeed-win64.zip"
           if (Test-Path $zipOut) { Remove-Item -Force $zipOut }
           Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipOut -CompressionLevel Optimal
           $sz = [math]::Round((Get-Item $zipOut).Length / 1MB, 1)
@@ -278,19 +258,36 @@ jobs:
         with:
           name: RaySeed-win64-nrd-bundle
           path: |
-            dist/RaySeed-nightly-experimental-win64.zip
+            dist/RaySeed-win64.zip
             engine/external/nrd-prebuilt/NRD-4.18.1-win64.zip
           retention-days: 7
 
-      - name: Publish to GitHub Release (nightly-experimental)
+      - name: Publish to GitHub Release (latest / nightly-experimental)
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          gh release upload nightly-experimental `
-            "dist\RaySeed-nightly-experimental-win64.zip" `
-            "engine\external\nrd-prebuilt\NRD-4.18.1-win64.zip" `
-            --clobber
-          Write-Host "[CI] Uploaded RaySeed-nightly-experimental-win64.zip and NRD-4.18.1-win64.zip to nightly-experimental release!"
+          if ($env:GITHUB_REF_NAME -eq "experimental") {
+            $tag = "nightly-experimental"
+            $assetZip = "dist\RaySeed-nightly-experimental-win64.zip"
+            Copy-Item -Force "dist\RaySeed-win64.zip" $assetZip
+            gh release upload $tag $assetZip "engine\external\nrd-prebuilt\NRD-4.18.1-win64.zip" --clobber
+            Write-Host "[CI] Uploaded $assetZip and NRD-4.18.1-win64.zip to $tag release!"
+          } else {
+            $tag = "latest"
+            $exists = $true
+            try { gh release view $tag > $null 2>&1; if ($LASTEXITCODE -ne 0) { $exists = $false } } catch { $exists = $false }
+            if (-not $exists) {
+              gh release create $tag `
+                --title "RaySeed (Windows x64 + NRD 4.18.1)" `
+                --notes "Latest automated build from main branch with prebuilt NVIDIA NRD 4.18.1, 4-layer AA/FG/Latency pipeline, glTF 2.0, procedural Nishita sky, Three.js-style addon system, and standalone game export." `
+                --latest
+            }
+            gh release upload $tag `
+              "dist\RaySeed-win64.zip" `
+              "engine\external\nrd-prebuilt\NRD-4.18.1-win64.zip" `
+              --clobber
+            Write-Host "[CI] Uploaded RaySeed-win64.zip and NRD-4.18.1-win64.zip to $tag release!"
+          }

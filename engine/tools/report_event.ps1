@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Lightweight non-blocking telemetry reporter for RaySeed Experimental branch.
+  Lightweight non-blocking telemetry reporter for RaySeed.
   Sends agent/build/toolchain/perf events to https://grzxk.ru/rayseed-exp/api/event
   Never fails a build if offline (4s timeout, errors suppressed).
 #>
@@ -25,7 +25,7 @@ try {
 $payload = @{
     stage   = $Stage
     status  = $Status
-    branch  = "experimental"
+    branch  = "main"
     session = $Session
     os      = [System.Environment]::OSVersion.VersionString
     message = $Message
