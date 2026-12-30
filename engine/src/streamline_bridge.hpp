@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -100,6 +101,9 @@ public:
     int  dlssGMaxMult = 2;
     int  dlssGActiveMult = 1;
     std::string dlssGFallbackReason = "missing_dll";
+    bool mfgUnlockerAvailable = false;
+    bool mfgUnlockerEnabled = false;
+    bool mfgUnlockerLoaded = false;
     bool loggedResourceTags = false;
     bool pendingReset = true;
 
@@ -251,7 +255,95 @@ public:
         }
     }
 
-    bool initPreVulkan() {
+    static std::wstring getExeDirW() {
+        wchar_t modBuf[MAX_PATH] = {};
+        DWORD modLen = GetModuleFileNameW(nullptr, modBuf, MAX_PATH);
+        std::wstring dir(modBuf, modLen);
+        for (wchar_t& ch : dir) { if (ch == L'/') ch = L'\\'; }
+        size_t slashPos = dir.find_last_of(L'\\');
+        if (slashPos != std::wstring::npos) dir.resize(slashPos);
+        return dir;
+    }
+
+    static std::wstring getMfgConfigPathW() {
+        return getExeDirW() + L"\\rayseed_mfg_unlocker.cfg";
+    }
+
+    static bool readMfgUnlockerConfig() {
+        std::wstring p = getMfgConfigPathW();
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        char buf[128] = {};
+        DWORD rd = 0;
+        ReadFile(h, buf, sizeof(buf) - 1, &rd, nullptr);
+        CloseHandle(h);
+        std::string s(buf, rd);
+        return (s.find("enabled=1") != std::string::npos || s.find("enabled=true") != std::string::npos);
+    }
+
+    static bool writeMfgUnlockerConfig(bool enabled) {
+        std::wstring p = getMfgConfigPathW();
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        const char* data = enabled ? "enabled=1\n" : "enabled=0\n";
+        DWORD wr = 0;
+        BOOL ok = WriteFile(h, data, DWORD(std::strlen(data)), &wr, nullptr);
+        CloseHandle(h);
+        return ok != 0;
+    }
+
+    static bool relaunchSelfWithMfg(bool enableMfg, const std::string& scenePath) {
+        wchar_t exeBuf[MAX_PATH] = {};
+        if (!GetModuleFileNameW(nullptr, exeBuf, MAX_PATH)) return false;
+        std::wstring cmd = L"\"";
+        cmd += exeBuf;
+        cmd += L"\" ";
+        cmd += enableMfg ? L"--mfg-unlocker" : L"--no-mfg-unlocker";
+        if (enableMfg) cmd += L" --fg dlss_g";
+        if (!scenePath.empty()) {
+            int wlen = MultiByteToWideChar(CP_UTF8, 0, scenePath.c_str(), -1, nullptr, 0);
+            if (wlen > 1) {
+                std::wstring wScene(size_t(wlen - 1), L'\0');
+                MultiByteToWideChar(CP_UTF8, 0, scenePath.c_str(), -1, &wScene[0], wlen);
+                cmd += L" --scene \"";
+                cmd += wScene;
+                cmd += L"\"";
+            }
+        }
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+        cmdBuf.push_back(L'\0');
+        if (!CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+            return false;
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return true;
+    }
+
+    bool initPreVulkan(bool enableMfgUnlocker = false) {
+        // Probe bundled Universal MFG Unlocker (RTX 20/30/40/50 DLSS-G unlock) and load BEFORE Streamline if enabled
+        std::wstring mfgPath = getExeDirW() + L"\\MFGUnlocker.dll";
+        DWORD mfgAttr = GetFileAttributesW(mfgPath.c_str());
+        mfgUnlockerAvailable = (mfgAttr != INVALID_FILE_ATTRIBUTES && !(mfgAttr & FILE_ATTRIBUTE_DIRECTORY));
+        mfgUnlockerEnabled = enableMfgUnlocker;
+        mfgUnlockerLoaded = false;
+        if (enableMfgUnlocker) {
+            if (mfgUnlockerAvailable) {
+                HMODULE hMfg = LoadLibraryW(mfgPath.c_str());
+                if (hMfg) {
+                    mfgUnlockerLoaded = true;
+                    std::cout << "[RaySeed MFG] Loaded MFGUnlocker.dll before Streamline init (RTX 20/30/40/50 DLSS MFG active; press Backspace for MFG menu).\n";
+                } else {
+                    std::cerr << "[RaySeed MFG] WARNING: Failed to load MFGUnlocker.dll (err=" << GetLastError() << ").\n";
+                }
+            } else {
+                std::cerr << "[RaySeed MFG] WARNING: --mfg-unlocker requested, but engine/bin/MFGUnlocker.dll not found.\n";
+            }
+        }
+
         slModule = LoadLibraryA("sl.interposer.dll");
         if (!slModule) {
             std::cout << "[Streamline] sl.interposer.dll not found — running native Vulkan.\n";
@@ -954,7 +1046,10 @@ public:
         }
     }
 #else
-    bool initPreVulkan() { return false; }
+    static bool readMfgUnlockerConfig() { return false; }
+    static bool writeMfgUnlockerConfig(bool) { return false; }
+    static bool relaunchSelfWithMfg(bool, const std::string&) { return false; }
+    bool initPreVulkan(bool = false) { return false; }
     void* getInterposedVkProcAddr() const { return nullptr; }
     void* getInterposerModule() const { return nullptr; }
     void initPostVulkan(VkInstance, VkPhysicalDevice, VkDevice, uint32_t, uint32_t w, uint32_t h, bool = false) {

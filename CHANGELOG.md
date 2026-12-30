@@ -8,6 +8,7 @@ All notable changes to **RaySeed** (`main`) are documented here.
 - Bundled prebuilt Windows **NVIDIA NRD 4.18.1** SDK (`engine/external/nrd/` + `engine/bin/NRD.dll` + NRD-compiled `.spv` shaders) and all Windows Frame Generation / Upscaler runtime DLLs directly in the repository and `RaySeed-win64.zip` release archive:
   - **NVIDIA Streamline v2.14.16:** `sl.dlss_g.dll`, `nvngx_dlssg.dll`, `NvLowLatencyVk.dll` (alongside existing `DLSS-RR`/`DLSS-SR`/`Reflex` DLLs).
   - **AMD FidelityFX SDK v2.4.0 Vulkan:** `amd_fidelityfx_loader_vk.dll`, `amd_fidelityfx_upscaler_vk.dll`, `amd_fidelityfx_framegeneration_vk.dll`.
+  - **Universal MFG Unlocker v1.8.2 (`dashdogy/MFG-Unlocker`):** bundled `engine/bin/MFGUnlocker.dll` with built-in Studio Controls toggle (`MFG Unlocker (RTX 20/30 DLSS-G)` + one-click `Apply & Restart RaySeed`), persistent `rayseed_mfg_unlocker.cfg`, CLI flags `--mfg-unlocker` / `--no-mfg-unlocker`, HTTP API `setMfgUnlocker`, and `scripts/windows/Run_MFG_Unlocker.bat` (loads strictly before `sl.interposer.dll` when enabled).
   - **Intel XeSS v3.0.2:** `libxess.dll`, `libxess_fg.dll`, `libxell.dll`.
 
 ### Fixed

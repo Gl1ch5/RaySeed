@@ -237,7 +237,7 @@ $BaseDlls = @(
 )
 $OptionalDllPatterns = @(
     "amd_fidelityfx_*.dll", "libxess*.dll", "libxell.dll", "sl.dlss_g.dll", "nvngx_dlssg.dll",
-    "sl.latewarp.dll", "nvngx_latewarp.dll"
+    "MFGUnlocker.dll", "sl.latewarp.dll", "nvngx_latewarp.dll"
 )
 if (Test-Path $BinDir) {
     foreach ($dll in $BaseDlls) {

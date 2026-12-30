@@ -106,6 +106,8 @@ public:
     std::atomic<bool> nrdSupported{false}, fsrSupported{false}, xessSupported{false}, fsrFgSupported{false}, xessFgSupported{false};
     std::atomic<bool> antiLag2Supported{false}, latewarpNgxSupported{false}, latewarpShaderSupported{true}, hwRtSupported{false};
     std::atomic<int> dlssGMaxMult{2};
+    std::atomic<bool> mfgUnlockerAvailable{false}, mfgUnlockerEnabled{false}, mfgUnlockerLoaded{false};
+    std::atomic<int> requestedMfgUnlocker{-1};
 
     std::atomic<int> upscalerMode{int(UpscalerMode::Taa)}, effectiveUpscalerMode{int(UpscalerMode::Taa)}, upscalerPreset{int(UpscalerPreset::NativeAA)};
     std::atomic<int> frameGenMode{int(FrameGenMode::Off)}, effectiveFrameGenMode{int(FrameGenMode::Off)};
@@ -413,6 +415,13 @@ private:
             }
             return ok.dump();
         }
+        if (act == "setMfgUnlocker" && cmd.has("enabled")) {
+            bool en = cmd["enabled"].asBool(false);
+            self->requestedMfgUnlocker = en ? 1 : 0;
+            ok["enabled"] = Json(en);
+            ok["restartRequired"] = Json(en != self->mfgUnlockerLoaded.load());
+            return ok.dump();
+        }
         if ((act == "setLatencyMode" || act == "setLatency") && cmd.has("mode")) {
             LatencyMode lm = LatencyMode::Off;
             if (cmd["mode"].type == Json::Type::String) {
@@ -685,6 +694,7 @@ private:
             caps["xess"]           = Json(xessSupported.load());
             caps["dlssG"]          = Json(dlssGSupported.load());
             caps["dlssGMaxMult"]   = Json(dlssGMaxMult.load());
+            caps["mfgUnlocker"]    = Json(mfgUnlockerAvailable.load());
             caps["fsrFg"]          = Json(fsrFgSupported.load());
             caps["xessFg"]         = Json(xessFgSupported.load());
             caps["reflex1"]        = Json(reflexSupported.load());
@@ -692,6 +702,8 @@ private:
             caps["latewarpNgx"]    = Json(latewarpNgxSupported.load());
             caps["latewarpShader"] = Json(latewarpShaderSupported.load());
             st["caps"] = caps;
+            st["mfgUnlockerEnabled"] = Json(mfgUnlockerEnabled.load());
+            st["mfgUnlockerLoaded"]  = Json(mfgUnlockerLoaded.load());
 
             st["paused"] = Json(paused.load());
             st["ptSpp"] = Json(ptSpp.load());

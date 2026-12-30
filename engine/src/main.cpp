@@ -43,6 +43,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 using namespace aether;
 
 static std::atomic<bool> g_running{true};
+static std::string g_activeScenePath;
 static bool g_mouseCaptured = false;
 static bool g_imguiOpen = false;
 static bool g_toggleHud = false;
@@ -263,6 +264,28 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
                     ImGui::TextDisabled("Effective FG: %s (%s)", frameGenModeName(renderer.effectiveFrameGenMode()), fgFb.c_str());
                 }
             }
+            {
+                bool mfgAvail = renderer.sl.mfgUnlockerAvailable;
+                ImGui::BeginDisabled(!mfgAvail);
+                bool mfgEn = renderer.sl.mfgUnlockerEnabled;
+                if (ImGui::Checkbox("MFG Unlocker (RTX 20/30 DLSS-G)", &mfgEn)) {
+                    renderer.sl.mfgUnlockerEnabled = mfgEn;
+                    StreamlineBridge::writeMfgUnlockerConfig(mfgEn);
+                }
+                ImGui::EndDisabled();
+                if (!mfgAvail) {
+                    ImGui::TextDisabled("MFGUnlocker.dll not found beside executable");
+                } else if (renderer.sl.mfgUnlockerEnabled != renderer.sl.mfgUnlockerLoaded) {
+                    ImGui::TextDisabled("Restart required to %s before Streamline", renderer.sl.mfgUnlockerEnabled ? "load" : "unload");
+                    if (ImGui::Button("Apply & Restart RaySeed", ImVec2(-1, 0))) {
+                        if (StreamlineBridge::relaunchSelfWithMfg(renderer.sl.mfgUnlockerEnabled, g_activeScenePath)) {
+                            g_running = false;
+                        }
+                    }
+                } else if (renderer.sl.mfgUnlockerLoaded) {
+                    ImGui::TextDisabled("MFG Unlocker active (Backspace: MFG menu)");
+                }
+            }
 
             const char* latItems[] = {"Off", "NVIDIA Reflex", "AMD Anti-Lag 2", "Reflex 2 (Latewarp)"};
             int latIdx = int(renderer.latencyMode);
@@ -448,6 +471,7 @@ struct CliOptions {
     bool forceSw = false;
     bool validation = false;
     bool paused = false;
+    int mfgUnlockerOverride = -1; // -1=config, 0=off, 1=on
     bool showHelp = false;
 };
 
@@ -468,6 +492,10 @@ static CliOptions parseCli(int argc, char** argv) {
             o.validation = true;
         } else if (a == "--paused") {
             o.paused = true;
+        } else if (a == "--mfg-unlocker") {
+            o.mfgUnlockerOverride = 1;
+        } else if (a == "--no-mfg-unlocker") {
+            o.mfgUnlockerOverride = 0;
         } else if (a == "--help" || a == "-h") {
             o.showHelp = true;
         } else if (a == "--width") {
@@ -585,10 +613,15 @@ int main(int argc, char** argv) {
         if (cli.headless) return 1;
     }
 
+    g_activeScenePath = scenePath;
+
     RendererInitOptions initOpts{};
     initOpts.forceSwBvh = cli.forceSw;
     initOpts.enableValidation = cli.validation;
     initOpts.headless = cli.headless;
+    initOpts.enableMfgUnlocker = !cli.headless && (
+        (cli.mfgUnlockerOverride >= 0) ? (cli.mfgUnlockerOverride != 0) : StreamlineBridge::readMfgUnlockerConfig()
+    );
 
     VulkanRenderer renderer;
 #ifdef _WIN32
@@ -730,6 +763,9 @@ int main(int argc, char** argv) {
     server.dlssSRSupported = renderer.sl.dlssSRSupported;
     server.dlssGSupported  = renderer.sl.dlssGSupported;
     server.dlssGMaxMult    = renderer.sl.dlssGMaxMult;
+    server.mfgUnlockerAvailable = renderer.sl.mfgUnlockerAvailable;
+    server.mfgUnlockerEnabled   = renderer.sl.mfgUnlockerEnabled;
+    server.mfgUnlockerLoaded    = renderer.sl.mfgUnlockerLoaded;
     server.reflexSupported = renderer.latency.reflex1Supported;
     server.antiLag2Supported = renderer.latency.antiLag2Supported;
     server.latewarpNgxSupported = renderer.latency.latewarpNgxReady;
@@ -755,6 +791,8 @@ int main(int argc, char** argv) {
         server.effectiveFrameGenMode = int(renderer.effectiveFrameGenMode());
         server.frameGenMult = renderer.frameGenMult;
         server.effectiveFrameGenMult = renderer.effectiveFrameGenMult();
+        server.mfgUnlockerEnabled = renderer.sl.mfgUnlockerEnabled;
+        server.mfgUnlockerLoaded = renderer.sl.mfgUnlockerLoaded;
         server.latencyMode = int(renderer.latencyMode);
         {
             std::lock_guard<std::mutex> lk(server.layerStateMtx);
@@ -858,6 +896,13 @@ int main(int argc, char** argv) {
         int reqFg = server.requestedFrameGenMode.exchange(-1);
         if (reqFg >= 0) {
             renderer.setFrameGenMode(FrameGenMode(reqFg));
+            syncReconstructToServer();
+        }
+        int reqMfg = server.requestedMfgUnlocker.exchange(-1);
+        if (reqMfg >= 0) {
+            bool en = (reqMfg != 0);
+            renderer.sl.mfgUnlockerEnabled = en;
+            StreamlineBridge::writeMfgUnlockerConfig(en);
             syncReconstructToServer();
         }
         int reqFgM = server.requestedFrameGenMult.exchange(-1);

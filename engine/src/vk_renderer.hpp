@@ -52,6 +52,7 @@ struct RendererInitOptions {
     bool forceSwBvh = false;
     bool enableValidation = false;
     bool headless = false;
+    bool enableMfgUnlocker = false;
 };
 
 class VulkanRenderer {
@@ -975,7 +976,7 @@ public:
 
         // 1. Initialize NVIDIA Streamline STRICTLY BEFORE vkCreateInstance!
         if (!headlessMode) {
-            sl.initPreVulkan();
+            sl.initPreVulkan(opts.enableMfgUnlocker);
         }
         if (!vk.loadLibrary(headlessMode ? nullptr : sl.getInterposedVkProcAddr(),
                             headlessMode ? nullptr : sl.getInterposerModule())) {
