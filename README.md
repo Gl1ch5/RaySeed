@@ -8,6 +8,18 @@
 **Minimal, agent-native Vulkan 1.2+ pure path tracing starter engine — with all Windows denoiser, upscaler, and frame-generation runtimes bundled out of the box.**  
 *Минималистичный стартовый движок с чистым Path Tracing на Vulkan 1.2+ для ИИ-агентов: система аддонов без правок ядра, glTF 2.0, процедурное небо Nishita, 4-слойный конвейер денойзинга/AA/FG (включая встроенные NRD, DLSS-RR/SR/G, MFG Unlocker для RTX 20/30, FSR + FG, XeSS) и экспорт готовой игры в одну команду.*
 
+![RaySeed Path-Traced Monorail Station](docs/screenshots/showcase_monorail_station.png)
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/showcase_skybridge.png" alt="RaySeed Skybridge Above Clouds" width="100%" /></td>
+    <td><img src="docs/screenshots/showcase_monorail_reflections.png" alt="RaySeed Glossy Reflections &amp; Glass" width="100%" /></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/showcase_atrium_shaft.png" alt="RaySeed Vertical Atrium Global Illumination" width="100%" /></td>
+    <td><img src="docs/screenshots/showcase_cloud_platform.png" alt="RaySeed Translucent Glass &amp; Cloud Platform" width="100%" /></td>
+  </tr>
+</table>
 ## Quick Start Prompt / Промпт для ИИ-агента
 
 **Русский:**
