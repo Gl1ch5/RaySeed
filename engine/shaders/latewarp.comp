@@ -9,6 +9,7 @@
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(r32f,  binding = 11) readonly  uniform image2D gDepth;
+layout(rgba8, binding = 23) readonly  uniform image2D imgHud;
 layout(rgba8, binding = 51) readonly  uniform image2D imgPreWarp;
 layout(rgba8, binding = 15) writeonly uniform image2D imgFinal;
 
@@ -43,7 +44,9 @@ void main() {
     // Reproject fresh-camera NDC ray back into rendered-frame clip space
     vec4 srcClip = ubo.latewarpReproj * vec4(ndc, depth, 1.0);
     if (srcClip.w <= 1e-4) {
-        imageStore(imgFinal, px, imageLoad(imgPreWarp, px));
+        vec3 baseCol = imageLoad(imgPreWarp, px).rgb;
+        vec4 hud = imageLoad(imgHud, px);
+        imageStore(imgFinal, px, vec4(mix(baseCol, hud.rgb, hud.a), 1.0));
         return;
     }
 
@@ -66,5 +69,8 @@ void main() {
         warped = acc / 9.0;
     }
 
+    // Composite unwarped HUD on top of the warped 3D scene
+    vec4 hud = imageLoad(imgHud, px);
+    warped = mix(warped, hud.rgb, hud.a);
     imageStore(imgFinal, px, vec4(warped, 1.0));
 }

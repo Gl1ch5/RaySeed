@@ -315,7 +315,7 @@ public:
         PROCESS_INFORMATION pi{};
         std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
         cmdBuf.push_back(L'\0');
-        if (!CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        if (!CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NEW_CONSOLE, nullptr, nullptr, &si, &pi)) {
             return false;
         }
         CloseHandle(pi.hThread);
@@ -387,9 +387,8 @@ public:
         pref.numPathsToPlugins = 1;
         pref.pathToLogsAndData = exeDirW.c_str();
         pref.logMessageCallback = &slLogCallback;
-        pref.flags = sl::PreferenceFlags::eUseFrameBasedResourceTagging
-                   | sl::PreferenceFlags::eAllowOTA
-                   | sl::PreferenceFlags::eLoadDownloadedPlugins;
+        // All Streamline/NGX plugins are bundled next to RaySeed.exe — skip slow OTA/ProgramData probing at startup
+        pref.flags = sl::PreferenceFlags::eUseFrameBasedResourceTagging;
         pref.featuresToLoad = features;
         pref.numFeaturesToLoad = 5;
         pref.applicationId = 231313132;
@@ -486,19 +485,22 @@ public:
             dlssSRSupported = (srSup == sl::Result::eOk);
         }
 
-        fn = nullptr;
-        if (pSlGetFeatureFunction(sl::kFeatureDLSS_G, "slDLSSGSetOptions", fn) == sl::Result::eOk && fn) {
-            pSlDLSSGSetOptions = reinterpret_cast<PFun_slDLSSGSetOptions*>(fn);
-        }
-        fn = nullptr;
-        if (pSlGetFeatureFunction(sl::kFeatureDLSS_G, "slDLSSGGetState", fn) == sl::Result::eOk && fn) {
-            pSlDLSSGGetState = reinterpret_cast<PFun_slDLSSGGetState*>(fn);
-        }
-        sl::Result fgSup = sl::Result::eErrorFeatureMissing;
-        if (pSlDLSSGSetOptions) {
-            fgSup = pSlIsFeatureSupported ? pSlIsFeatureSupported(sl::kFeatureDLSS_G, adapterInfo) : sl::Result::eErrorFeatureNotSupported;
-            dlssGSupported = (fgSup == sl::Result::eOk);
-            dlssGFallbackReason = dlssGSupported ? "" : slResultName(fgSup);
+        // Query DLSS-G feature support BEFORE fetching feature functions to avoid
+        // Streamline's "'kFeatureDLSS_G' context is missing" error on RTX 20/30 without MFG Unlocker.
+        sl::Result fgSup = pSlIsFeatureSupported
+            ? pSlIsFeatureSupported(sl::kFeatureDLSS_G, adapterInfo)
+            : sl::Result::eErrorFeatureNotSupported;
+        if (fgSup == sl::Result::eOk) {
+            fn = nullptr;
+            if (pSlGetFeatureFunction(sl::kFeatureDLSS_G, "slDLSSGSetOptions", fn) == sl::Result::eOk && fn) {
+                pSlDLSSGSetOptions = reinterpret_cast<PFun_slDLSSGSetOptions*>(fn);
+            }
+            fn = nullptr;
+            if (pSlGetFeatureFunction(sl::kFeatureDLSS_G, "slDLSSGGetState", fn) == sl::Result::eOk && fn) {
+                pSlDLSSGGetState = reinterpret_cast<PFun_slDLSSGGetState*>(fn);
+            }
+            dlssGSupported = (pSlDLSSGSetOptions != nullptr);
+            dlssGFallbackReason = dlssGSupported ? "" : "missing_dll";
             if (dlssGSupported && pSlDLSSGGetState) {
                 sl::DLSSGState fgState{};
                 if (pSlDLSSGGetState(viewport, fgState, nullptr) == sl::Result::eOk && fgState.numFramesToGenerateMax > 0) {
@@ -507,7 +509,7 @@ public:
             }
         } else {
             dlssGSupported = false;
-            dlssGFallbackReason = "missing_dll";
+            dlssGFallbackReason = slResultName(fgSup);
         }
 
         fn = nullptr;

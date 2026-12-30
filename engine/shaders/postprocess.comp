@@ -189,7 +189,11 @@ void main() {
     }
 
     #include "hook_post.glsl"
-    vec4 hud = imageLoad(imgHud, px);
-    outSrgb = mix(outSrgb, hud.rgb, hud.a);
+    // When Reflex 2 / Latewarp compute pass is active (bit 8), defer HUD compositing to latewarp.comp
+    // so only the 3D scene is warped and the HUD stays crisp and stationary.
+    if ((modeFlags & 256) == 0) {
+        vec4 hud = imageLoad(imgHud, px);
+        outSrgb = mix(outSrgb, hud.rgb, hud.a);
+    }
     imageStore(imgFinal, px, vec4(outSrgb, 1.0));
 }

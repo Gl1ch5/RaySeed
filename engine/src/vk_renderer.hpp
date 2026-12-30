@@ -21,6 +21,7 @@
   #include "backends/imgui_impl_vulkan.h"
 #endif
 #include <functional>
+#include <future>
 #include <array>
 #include <cstring>
 #include <filesystem>
@@ -90,6 +91,7 @@ public:
     VkDescriptorPool imguiDescPool = VK_NULL_HANDLE;
     bool imguiInitialized = false;
     bool swapchainNeedsRecreate = false;
+    VkPresentModeKHR swapPresentMode = VK_PRESENT_MODE_FIFO_KHR;
     VkSemaphore semImageAvail = VK_NULL_HANDLE;
     std::vector<VkSemaphore> semRenderDone;
 #endif
@@ -101,6 +103,7 @@ public:
     bool deviceLost = false;
     bool dlssResetPending = true;
     bool nrdResetPending = true;
+    bool nrdDeferred = false;
     bool taaResetPending = true;
     bool headlessMode = false;
     bool extAntiLag2Enabled = false;
@@ -373,20 +376,38 @@ public:
         return true;
     }
 
-    bool loadPbrPack(const std::string& path = "engine/assets/pbr/pbr_pack.bin") {
+    static std::vector<uint8_t> readFileBytesAsync(const std::string& path) {
+        std::vector<uint8_t> out;
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (!f.is_open()) return out;
+        auto sz = f.tellg();
+        if (sz <= 0) return out;
+        out.resize(size_t(sz));
+        f.seekg(0);
+        f.read(reinterpret_cast<char*>(out.data()), sz);
+        if (f.gcount() != sz) out.clear();
+        return out;
+    }
+
+    bool loadPbrPack(const std::string& path = "engine/assets/pbr/pbr_pack.bin",
+                     const std::vector<uint8_t>* preloadedFile = nullptr) {
         uint32_t layers = 5, baseSize = 4, mips = 1;
         std::vector<uint8_t> raw;
-        std::ifstream f(path, std::ios::binary);
         bool okFile = false;
-        if (f.is_open()) {
-            char magic[4] = {};
+        std::vector<uint8_t> localBuf;
+        const std::vector<uint8_t>* fileData = preloadedFile;
+        if (!fileData) {
+            localBuf = readFileBytesAsync(path);
+            fileData = &localBuf;
+        }
+        if (fileData && fileData->size() >= 20) {
+            const uint8_t* ptr = fileData->data();
             uint32_t ver = 0;
-            f.read(magic, 4);
-            f.read(reinterpret_cast<char*>(&ver), 4);
-            f.read(reinterpret_cast<char*>(&layers), 4);
-            f.read(reinterpret_cast<char*>(&baseSize), 4);
-            f.read(reinterpret_cast<char*>(&mips), 4);
-            if (f.good() && std::memcmp(magic, "APBR", 4) == 0 && ver == 1 &&
+            std::memcpy(&ver, ptr + 4, 4);
+            std::memcpy(&layers, ptr + 8, 4);
+            std::memcpy(&baseSize, ptr + 12, 4);
+            std::memcpy(&mips, ptr + 16, 4);
+            if (std::memcmp(ptr, "APBR", 4) == 0 && ver == 1 &&
                 layers >= 5 && layers <= 64 && baseSize >= 4 && baseSize <= 4096 && mips >= 1 && mips <= 13) {
                 size_t perLayerBytes = 0;
                 for (uint32_t m = 0; m < mips; ++m) {
@@ -394,20 +415,13 @@ public:
                     perLayerBytes += size_t(sz) * sz * 4;
                 }
                 size_t expectedBytes = 3 * size_t(layers) * perLayerBytes;
-                std::streamoff cur = f.tellg();
-                f.seekg(0, std::ios::end);
-                std::streamoff endPos = f.tellg();
-                size_t total = (endPos >= cur) ? size_t(endPos - cur) : 0;
+                size_t total = fileData->size() - 20;
                 if (expectedBytes > 0 && total >= expectedBytes) {
-                    f.seekg(cur);
-                    raw.resize(expectedBytes);
-                    f.read(reinterpret_cast<char*>(raw.data()), std::streamsize(expectedBytes));
-                    if (f.gcount() == std::streamsize(expectedBytes)) {
-                        okFile = true;
-                        std::cout << "[RaySeed PBR] Loaded Poly Haven PBR pack: " << path
-                                  << " (v" << ver << ", " << layers << " materials, " << baseSize << "x" << baseSize
-                                  << ", " << mips << " mip LODs)\n";
-                    }
+                    raw.assign(ptr + 20, ptr + 20 + expectedBytes);
+                    okFile = true;
+                    std::cout << "[RaySeed PBR] Loaded Poly Haven PBR pack: " << path
+                              << " (v" << ver << ", " << layers << " materials, " << baseSize << "x" << baseSize
+                              << ", " << mips << " mip LODs)\n";
                 } else {
                     std::cerr << "[RaySeed PBR] Invalid PBR pack size in " << path
                               << " (got " << total << " bytes, expected " << expectedBytes << ") — using fallback.\n";
@@ -709,16 +723,80 @@ public:
 
     bool reloadShaders() {
         vk.vkDeviceWaitIdle(device);
-        bool ok = true;
         std::string sdir = hwRtSupported ? (shaderDir + "/rt") : shaderDir;
-        ok &= loadSpvPipeline(sdir + "/gbuffer.comp.spv",          pipeGBuffer);
-        ok &= loadSpvPipeline(sdir + "/pathtrace.comp.spv",        pipePathTrace);
-        ok &= loadSpvPipeline(sdir + "/pt_denoise.comp.spv",       pipePtDenoise);
-        ok &= loadSpvPipeline(sdir + "/nrd_composite.comp.spv",    pipeNrdComposite);
-        ok &= loadSpvPipeline(sdir + "/taa.comp.spv",              pipeTaa);
-        ok &= loadSpvPipeline(sdir + "/auto_exposure.comp.spv",    pipeAutoExp);
-        ok &= loadSpvPipeline(sdir + "/postprocess.comp.spv",      pipePost);
-        ok &= loadSpvPipeline(sdir + "/latewarp.comp.spv",         pipeLatewarp);
+        struct ShaderJob {
+            std::string path;
+            VkPipeline* target;
+        };
+        ShaderJob jobs[8] = {
+            { sdir + "/gbuffer.comp.spv",       &pipeGBuffer },
+            { sdir + "/pathtrace.comp.spv",     &pipePathTrace },
+            { sdir + "/pt_denoise.comp.spv",    &pipePtDenoise },
+            { sdir + "/nrd_composite.comp.spv", &pipeNrdComposite },
+            { sdir + "/taa.comp.spv",           &pipeTaa },
+            { sdir + "/auto_exposure.comp.spv", &pipeAutoExp },
+            { sdir + "/postprocess.comp.spv",   &pipePost },
+            { sdir + "/latewarp.comp.spv",      &pipeLatewarp }
+        };
+
+        // Read all 8 SPIR-V binaries in parallel
+        std::array<std::future<std::vector<uint8_t>>, 8> futs;
+        for (size_t i = 0; i < 8; ++i) {
+            futs[i] = std::async(std::launch::async, readFileBytesAsync, jobs[i].path);
+        }
+
+        std::vector<VkShaderModule> mods;
+        std::vector<VkComputePipelineCreateInfo> cpcis;
+        std::vector<size_t> validIdx;
+        mods.reserve(8);
+        cpcis.reserve(8);
+        validIdx.reserve(8);
+        bool ok = true;
+
+        for (size_t i = 0; i < 8; ++i) {
+            std::vector<uint8_t> bytes = futs[i].get();
+            if (bytes.empty() || (bytes.size() % 4) != 0) {
+                std::cerr << "[RaySeed] Failed to open shader: " << jobs[i].path << "\n";
+                ok = false;
+                continue;
+            }
+            VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            smi.codeSize = bytes.size();
+            smi.pCode = reinterpret_cast<const uint32_t*>(bytes.data());
+            VkShaderModule mod = VK_NULL_HANDLE;
+            if (vk.vkCreateShaderModule(device, &smi, nullptr, &mod) != VK_SUCCESS) {
+                ok = false;
+                continue;
+            }
+            VkComputePipelineCreateInfo pci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            pci.layout = pipeLayout;
+            pci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            pci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            pci.stage.module = mod;
+            pci.stage.pName = "main";
+            mods.push_back(mod);
+            cpcis.push_back(pci);
+            validIdx.push_back(i);
+        }
+
+        // Compile all compute pipelines in a single batched Vulkan call (driver parallelizes + uses pipelineCache)
+        if (!cpcis.empty()) {
+            std::vector<VkPipeline> newPipes(cpcis.size(), VK_NULL_HANDLE);
+            VkResult r = vk.vkCreateComputePipelines(device, pipelineCache, uint32_t(cpcis.size()), cpcis.data(), nullptr, newPipes.data());
+            for (VkShaderModule m : mods) vk.vkDestroyShaderModule(device, m, nullptr);
+            if (r == VK_SUCCESS) {
+                for (size_t k = 0; k < validIdx.size(); ++k) {
+                    VkPipeline* dst = jobs[validIdx[k]].target;
+                    if (*dst) vk.vkDestroyPipeline(device, *dst, nullptr);
+                    *dst = newPipes[k];
+                }
+            } else {
+                ok = false;
+                for (VkPipeline p : newPipes) {
+                    if (p) vk.vkDestroyPipeline(device, p, nullptr);
+                }
+            }
+        }
         return ok;
     }
 
@@ -837,10 +915,15 @@ public:
 #ifdef _WIN32
         sl.configureDlssG(frameGenMode == FrameGenMode::DlssG, frameGenMult, headlessMode,
                           uint32_t(swapImages.size()), swapFormat, gDepth.format, gMotionVec.format, imgFinal.format);
-        // Switching to/from AMD FSR FG requires recreating the swapchain with/without FFX replacement swapchain
-        if (!headlessMode && fg.isFsrFgDllReady() &&
-            ((prev == FrameGenMode::FsrFg) != (frameGenMode == FrameGenMode::FsrFg))) {
-            swapchainNeedsRecreate = true;
+        // Switching to/from AMD FSR FG requires recreating the swapchain with/without FFX replacement swapchain.
+        // Switching to DLSS-G on a non-IMMEDIATE swapchain also recreates swapchain to disable VSync (SyncInterval=1 is unsupported by DLSS-G Vulkan).
+        if (!headlessMode) {
+            if (fg.isFsrFgDllReady() && ((prev == FrameGenMode::FsrFg) != (frameGenMode == FrameGenMode::FsrFg))) {
+                swapchainNeedsRecreate = true;
+            } else if (frameGenMode == FrameGenMode::DlssG && sl.dlssGSupported &&
+                       swapPresentMode != VK_PRESENT_MODE_IMMEDIATE_KHR) {
+                swapchainNeedsRecreate = true;
+            }
         }
 #else
         (void)prev;
@@ -916,6 +999,22 @@ public:
         syncRenderResolution();
     }
 
+    bool isNrdSupported() const {
+        return nrd.isAvailable() || (nrdDeferred && NrdBridge::isCompiled());
+    }
+
+    bool ensureNrdReady() {
+        if (nrd.isAvailable()) return true;
+        if (!nrdDeferred || !NrdBridge::isCompiled() || !device) return false;
+        nrdDeferred = false;
+        vk.vkDeviceWaitIdle(device);
+        bool ok = nrd.init(&vk, physDevice, device, renderW, renderH, pipelineCache);
+        if (!ok) {
+            std::cerr << "[RaySeed NRD] Deferred init failed — falling back to SVGF.\n";
+        }
+        return ok;
+    }
+
     void setReconstructMode(ReconstructMode mode) {
         if (reconstructMode == mode) return;
         reconstructMode = mode;
@@ -924,6 +1023,9 @@ public:
         dlssResetPending = true;
         nrdResetPending = true;
         syncRenderResolution();
+        if (reconstructMode == ReconstructMode::NrdReblur || reconstructMode == ReconstructMode::NrdRelax) {
+            ensureNrdReady();
+        }
         frameIndex = 0;
         const char* fb = "";
         if (reconstructMode == ReconstructMode::DlssRR && !sl.dlssRRSupported) fb = " (fallback -> SVGF)";
@@ -935,7 +1037,7 @@ public:
         if (reconstructMode == ReconstructMode::DlssRR && !sl.isDlssRRActive()) {
             return ReconstructMode::Svgf;
         }
-        if ((reconstructMode == ReconstructMode::NrdReblur || reconstructMode == ReconstructMode::NrdRelax) && !nrd.isAvailable()) {
+        if ((reconstructMode == ReconstructMode::NrdReblur || reconstructMode == ReconstructMode::NrdRelax) && !isNrdSupported()) {
             return ReconstructMode::Svgf;
         }
         return reconstructMode;
@@ -945,7 +1047,7 @@ public:
         if (reconstructMode == ReconstructMode::DlssRR && !sl.isDlssRRActive()) {
             return "dlss_rr_unavailable";
         }
-        if ((reconstructMode == ReconstructMode::NrdReblur || reconstructMode == ReconstructMode::NrdRelax) && !nrd.isAvailable()) {
+        if ((reconstructMode == ReconstructMode::NrdReblur || reconstructMode == ReconstructMode::NrdRelax) && !isNrdSupported()) {
             return "nrd_unavailable";
         }
         return "";
@@ -988,6 +1090,10 @@ public:
         nativeHwnd = hwnd;
 #endif
         validationEnabled = false;
+
+        // 0. Kick off background disk I/O (PBR texture pack + Vulkan pipeline cache) in parallel with Streamline & Vulkan init
+        auto pbrPackFut   = std::async(std::launch::async, readFileBytesAsync, std::string("engine/assets/pbr/pbr_pack.bin"));
+        auto pipeCacheFut = std::async(std::launch::async, readFileBytesAsync, std::string("engine/build/pipeline_cache.bin"));
 
         // 1. Initialize NVIDIA Streamline STRICTLY BEFORE vkCreateInstance!
         if (!headlessMode) {
@@ -1231,7 +1337,16 @@ public:
         vk.loadDevice(device);
         vk.vkGetDeviceQueue(device, queueFamily, 0, &queue);
 
-        // 2. Hand Vulkan device to Streamline, NRD, and AMD FSR Upscaler hook
+        // Load persistent VkPipelineCache early so NRD, XeSS, and RaySeed compute pipelines all share it
+        if (vk.vkCreatePipelineCache) {
+            std::vector<uint8_t> cacheBytes = pipeCacheFut.get();
+            VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+            pcci.initialDataSize = cacheBytes.size();
+            pcci.pInitialData = cacheBytes.empty() ? nullptr : cacheBytes.data();
+            vk.vkCreatePipelineCache(device, &pcci, nullptr, &pipelineCache);
+        }
+
+        // 2. Hand Vulkan device to Streamline, cross-vendor Upscaler/FG/Latency bridges, and (lazily) NRD
         if (!headlessMode) {
             sl.initPostVulkan(instance, physDevice, device, queueFamily, displayW, displayH, vk.usingStreamlineInterposer);
         } else {
@@ -1240,16 +1355,18 @@ public:
             sl.renderW = displayW;
             sl.renderH = displayH;
         }
-        nrd.init(&vk, physDevice, device, displayW, displayH);
-        upscaler.init(instance, physDevice, device);
+        upscaler.init(instance, physDevice, device, vk.vkGetDeviceProcAddr, pipelineCache);
         fg.init(instance, physDevice, device, vk.vkGetDeviceProcAddr, queue, queueFamily, headlessMode);
         latency.init(device, vk.vkGetDeviceProcAddr, sl, extAntiLag2Enabled, extNvLowLatency2Enabled, headlessMode);
 
         // Auto-select denoiser: DLSS-RR (Windows RTX) -> NRD REBLUR (if compiled) -> SVGF
+        // Defer NRD pipeline creation when DLSS-RR is active so startup stays instant on RTX GPUs!
+        nrdDeferred = false;
         if (sl.dlssRRSupported) {
             reconstructMode = ReconstructMode::DlssRR;
             upscalerMode = UpscalerMode::Off;
-        } else if (nrd.isAvailable()) {
+            nrdDeferred = NrdBridge::isCompiled();
+        } else if (NrdBridge::isCompiled()) {
             reconstructMode = ReconstructMode::NrdReblur;
             upscalerMode = UpscalerMode::Taa;
         } else {
@@ -1265,11 +1382,14 @@ public:
         sl.updateDlssResolution(reconstructMode);
         renderW = sl.renderW;
         renderH = sl.renderH;
-        if (nrd.isAvailable() && (nrd.width != renderW || nrd.height != renderH)) {
-            nrd.resize(renderW, renderH);
+        if (!nrdDeferred && NrdBridge::isCompiled()) {
+            nrd.init(&vk, physDevice, device, renderW, renderH, pipelineCache);
+            if (!nrd.isAvailable() && reconstructMode == ReconstructMode::NrdReblur) {
+                reconstructMode = ReconstructMode::Svgf;
+            }
         }
         std::cout << "[RaySeed] Pure Path Tracing v4.3 | Reconstruct: " << reconstructModeName(reconstructMode)
-                  << " | NRD: " << (nrd.isAvailable() ? "READY" : "OFF")
+                  << " | NRD: " << (nrd.isAvailable() ? "READY" : (nrdDeferred ? "READY (lazy)" : "OFF"))
                   << " | SPP: " << ptSpp << " | Bounces: " << ptBounces << "\n";
 
         VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -1286,23 +1406,6 @@ public:
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         vk.vkCreateFence(device, &fci, nullptr, &renderFence);
-
-        // Load persistent VkPipelineCache if present
-        if (vk.vkCreatePipelineCache) {
-            std::vector<uint8_t> cacheBytes;
-            if (std::ifstream cf("engine/build/pipeline_cache.bin", std::ios::binary | std::ios::ate); cf.is_open()) {
-                auto sz = cf.tellg();
-                if (sz > 0) {
-                    cacheBytes.resize(size_t(sz));
-                    cf.seekg(0);
-                    cf.read(reinterpret_cast<char*>(cacheBytes.data()), sz);
-                }
-            }
-            VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-            pcci.initialDataSize = cacheBytes.size();
-            pcci.pInitialData = cacheBytes.empty() ? nullptr : cacheBytes.data();
-            vk.vkCreatePipelineCache(device, &pcci, nullptr, &pipelineCache);
-        }
 
         // GPU Timestamp QueryPool (6 timestamps: start, post-GBuffer, post-PathTrace, post-Reconstruct, post-AutoExp, post-Post)
         {
@@ -1364,7 +1467,10 @@ public:
         createDisplayResTargets();
         createRenderResTargets();
         uploadHdriTexture("");
-        loadPbrPack();
+        {
+            std::vector<uint8_t> preloadedPbr = pbrPackFut.get();
+            loadPbrPack("engine/assets/pbr/pbr_pack.bin", preloadedPbr.empty() ? nullptr : &preloadedPbr);
+        }
         scanLutDirectory();
         loadLut3D(0);
         if (hwRtSupported) {
@@ -1402,11 +1508,21 @@ public:
         vk.vkGetPhysicalDeviceSurfacePresentModesKHR(physDevice, surface, &pmCount, nullptr);
         std::vector<VkPresentModeKHR> pms(pmCount);
         vk.vkGetPhysicalDeviceSurfacePresentModesKHR(physDevice, surface, &pmCount, pms.data());
+        bool fgWantsNoVsync = (frameGenMode == FrameGenMode::DlssG || frameGenMode == FrameGenMode::FsrFg);
         VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
-        for (auto pm : pms) {
-            if (pm == VK_PRESENT_MODE_MAILBOX_KHR) { presentMode = pm; break; }
-            if (pm == VK_PRESENT_MODE_IMMEDIATE_KHR) presentMode = pm;
+        if (fgWantsNoVsync) {
+            // DLSS-G on Vulkan does not support VSync (SyncInterval=1); prefer IMMEDIATE, fallback MAILBOX
+            for (auto pm : pms) {
+                if (pm == VK_PRESENT_MODE_IMMEDIATE_KHR) { presentMode = pm; break; }
+                if (pm == VK_PRESENT_MODE_MAILBOX_KHR) presentMode = pm;
+            }
+        } else {
+            for (auto pm : pms) {
+                if (pm == VK_PRESENT_MODE_MAILBOX_KHR) { presentMode = pm; break; }
+                if (pm == VK_PRESENT_MODE_IMMEDIATE_KHR) presentMode = pm;
+            }
         }
+        swapPresentMode = presentMode;
 
         uint32_t imgCount = caps.minImageCount + 1;
         if (caps.maxImageCount > 0 && imgCount > caps.maxImageCount) imgCount = caps.maxImageCount;
@@ -1706,6 +1822,11 @@ public:
         createDisplayResTargets();
         createRenderResTargets();
         if (nrd.isAvailable()) nrd.resize(renderW, renderH);
+        upscaler.onResolutionChanged();
+        if (frameGenMode == FrameGenMode::DlssG && sl.dlssGSupported) {
+            sl.configureDlssG(true, frameGenMult, headlessMode,
+                              uint32_t(swapImages.size()), swapFormat, gDepth.format, gMotionVec.format, imgFinal.format);
+        }
         updateAllDescriptorSets();
         if (hud) {
             hud->init(displayW, displayH, "engine/assets/fonts");
@@ -2171,11 +2292,14 @@ public:
         bool useSvgf   = (!useDlssRR && !useNrd && reconstructMode != ReconstructMode::Raw && env.debugMode == 0);
         UpscalerMode effUp = effectiveUpscalerMode();
         bool useDlssSR = (!useDlssRR && effUp == UpscalerMode::DlssSR && env.debugMode == 0);
+        bool useFsr    = (!useDlssRR && effUp == UpscalerMode::Fsr && env.debugMode == 0);
+        bool useXess   = (!useDlssRR && effUp == UpscalerMode::XeSS && env.debugMode == 0);
         bool useTaa    = (!useDlssRR && effUp == UpscalerMode::Taa && env.debugMode == 0);
-        bool useHdrOut = (useDlssRR || useNrd || useSvgf || useDlssSR);
+        bool useHdrOut = (useDlssRR || useNrd || useSvgf || useDlssSR || useFsr || useXess);
         bool useRelax  = (reconstructMode == ReconstructMode::NrdRelax);
         bool taaReadHdrIn = (!useDlssRR && !useNrd && !useSvgf);
         bool taaReset  = (taaResetPending || frameIndex == 0 || outReset);
+        bool latewarpActive = (env.debugMode == 0 && latency.isLatewarpShaderActive(latencyMode) && pipeLatewarp != VK_NULL_HANDLE);
 
         // Halton(2,3) subpixel jitter in [-0.5, 0.5] px ONLY when temporal reconstruction/AA is active and debugMode == 0
         bool needTemporalJitter = (useDlssRR || useDlssSR || useTaa ||
@@ -2202,15 +2326,17 @@ public:
         ubo.sunColor_fogDensity = Vec4(env.sunColor, 0.0f);
         ubo.skyTop_giStrength = Vec4(Vec3(env.hdriYaw, outJitterX, outJitterY), env.giStrength);
         // bit 0: read imgHdrOutput, bit 1: LODs, bit 2: Pure PT, bit 3: imgHdrOutput full-res,
-        // bit 4: NRD RELAX, bit 5: TAA reads imgHdrInput (RAW), bit 6: TAA reset, bit 7: useTaaOut
+        // bit 4: NRD RELAX, bit 5: TAA reads imgHdrInput (RAW), bit 6: TAA reset, bit 7: useTaaOut,
+        // bit 8: defer HUD composite to latewarp.comp (so Reflex 2 Frame Warp never warps HUD)
         int mfInt = (useHdrOut ? 1 : 0)
                   + (lodEnabled ? 2 : 0)
                   + 4
-                  + ((useDlssRR || useDlssSR) ? 8 : 0)
+                  + ((useDlssRR || useDlssSR || useFsr || useXess) ? 8 : 0)
                   + (useRelax ? 16 : 0)
                   + (taaReadHdrIn ? 32 : 0)
                   + (taaReset ? 64 : 0)
-                  + (useTaa ? 128 : 0);
+                  + (useTaa ? 128 : 0)
+                  + (latewarpActive ? 256 : 0);
         float modeFlags = float(mfInt);
         ubo.skyHorizon_reflStr = Vec4(Vec3(float(displayW), float(displayH), modeFlags), env.reflStrength);
         ubo.renderParams = Vec4(float(renderW), float(renderH), float(lastObjCount), float(lastLightCount));
@@ -2595,6 +2721,75 @@ public:
                 computeBarrier();
                 if (srOk) slConstantsSetThisFrame = true;
                 if (!srOk && uboBuf.mapped) {
+                    auto* uboPtr = static_cast<SceneUBO*>(uboBuf.mapped);
+                    int mf = int(uboPtr->skyHorizon_reflStr.z + 0.5f) & ~8;
+                    uboPtr->skyHorizon_reflStr.z = float(mf);
+                }
+            } else if ((effUp == UpscalerMode::Fsr && upscaler.isFsrAvailable()) ||
+                       (effUp == UpscalerMode::XeSS && upscaler.isXessAvailable())) {
+                // Ensure distinct input/output images (when denoiser wrote into imgHdrOutput, copy renderW x renderH into imgHdrInput)
+                if (reconstructMode != ReconstructMode::Raw) {
+                    transitionImage(cmdBuf, imgHdrOutput.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    transitionImage(cmdBuf, imgHdrInput.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    VkImageCopy cp{};
+                    cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    cp.extent = {renderW, renderH, 1};
+                    vk.vkCmdCopyImage(cmdBuf, imgHdrOutput.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                      imgHdrInput.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+                    transitionImage(cmdBuf, imgHdrOutput.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                                    VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                    transitionImage(cmdBuf, imgHdrInput.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                }
+                auto mkUpImg = [](const GpuImage& g) {
+                    UpscalerBridge::VkImageDesc d{};
+                    d.image = g.image; d.view = g.view; d.format = g.format;
+                    d.width = g.width; d.height = g.height;
+                    d.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+                    return d;
+                };
+                bool upOk = false;
+                if (effUp == UpscalerMode::Fsr) {
+                    float fovRad = cam.fovDeg * 3.14159265f / 180.0f;
+                    float frameMs = (gpuTimingsValid && gpuMsTotal > 0.1f) ? gpuMsTotal : 16.67f;
+                    upOk = upscaler.dispatchFsr(
+                        cmdBuf,
+                        mkUpImg(imgHdrInput), mkUpImg(imgHdrOutput),
+                        mkUpImg(gDepth), mkUpImg(gMotionVec), mkUpImg(gReactiveMask),
+                        renderW, renderH, displayW, displayH,
+                        jx, jy, frameMs, resetHist || dlssResetPending || frameIndex == 0, fovRad
+                    );
+                } else {
+                    // Intel XeSS Vulkan requires input images in SHADER_READ_ONLY_OPTIMAL and output in GENERAL
+                    GpuImage* xInputs[4] = {&imgHdrInput, &gDepth, &gMotionVec, &gReactiveMask};
+                    for (GpuImage* img : xInputs) {
+                        transitionImage(cmdBuf, img->image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                    }
+                    upOk = upscaler.dispatchXess(
+                        cmdBuf,
+                        mkUpImg(imgHdrInput), mkUpImg(imgHdrOutput),
+                        mkUpImg(gDepth), mkUpImg(gMotionVec), mkUpImg(gReactiveMask),
+                        renderW, renderH, displayW, displayH,
+                        upscalerPreset, jx, jy, resetHist || dlssResetPending || frameIndex == 0
+                    );
+                    for (GpuImage* img : xInputs) {
+                        transitionImage(cmdBuf, img->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                                        VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+                                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                    }
+                }
+                vk.vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &descSets[pingPong], 0, nullptr);
+                computeBarrier();
+                if (!upOk && uboBuf.mapped) {
                     auto* uboPtr = static_cast<SceneUBO*>(uboBuf.mapped);
                     int mf = int(uboPtr->skyHorizon_reflStr.z + 0.5f) & ~8;
                     uboPtr->skyHorizon_reflStr.z = float(mf);

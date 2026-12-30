@@ -212,7 +212,7 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
                 if (ImGui::SliderFloat("NRD Prepass Blur", &renderer.nrd.settings.prepassBlurRadius, 20.0f, 50.0f, "%.0f px")) {
                     renderer.nrdResetPending = true;
                 }
-                if (!renderer.nrd.isAvailable()) {
+                if (!renderer.isNrdSupported()) {
                     ImGui::TextDisabled("Effective: SVGF (NRD SDK not built)");
                 }
             } else if (renderer.reconstructMode == ReconstructMode::DlssRR) {
@@ -702,7 +702,7 @@ int main(int argc, char** argv) {
     addonHost.init(&scene, [&](const std::string& feat) -> bool {
         if (feat == "hw_rt") return renderer.hwRtSupported;
         if (feat == "dlss_rr") return renderer.sl.isDlssRRActive();
-        if (feat == "nrd") return renderer.nrd.isAvailable();
+        if (feat == "nrd") return renderer.isNrdSupported();
         if (feat == "fsr") return renderer.upscaler.isFsrAvailable();
         if (feat == "reactive_mask") return true;
         if (feat == "procedural_sky") return true;
@@ -787,7 +787,7 @@ int main(int argc, char** argv) {
     server.antiLag2Supported = renderer.latency.antiLag2Supported;
     server.latewarpNgxSupported = renderer.latency.latewarpNgxReady;
     server.latewarpShaderSupported = renderer.latency.latewarpShaderAvailable;
-    server.nrdSupported = renderer.nrd.isAvailable();
+    server.nrdSupported = renderer.isNrdSupported();
     server.fsrSupported = renderer.upscaler.isFsrAvailable();
     server.xessSupported = renderer.upscaler.isXessAvailable();
     server.fsrFgSupported = renderer.fg.isFsrFgAvailable();
@@ -1063,7 +1063,7 @@ int main(int argc, char** argv) {
                 hudState.rtBackendStatus = renderer.hwRtSupported ? "HW RT" : "SW-BVH";
                 const char* recLbl = reconstructModeName(renderer.reconstructMode);
                 if (renderer.reconstructMode == ReconstructMode::DlssRR && !renderer.sl.isDlssRRActive()) recLbl = "SVGF";
-                else if ((renderer.reconstructMode == ReconstructMode::NrdReblur || renderer.reconstructMode == ReconstructMode::NrdRelax) && !renderer.nrd.isAvailable()) recLbl = "SVGF";
+                else if ((renderer.reconstructMode == ReconstructMode::NrdReblur || renderer.reconstructMode == ReconstructMode::NrdRelax) && !renderer.isNrdSupported()) recLbl = "SVGF";
                 hudState.reconstructStatus = recLbl;
                 hudState.aaStatus = upscalerModeName(renderer.effectiveUpscalerMode());
                 hudState.fgStatus = (renderer.effectiveFrameGenMode() == FrameGenMode::Off)

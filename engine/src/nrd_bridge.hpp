@@ -63,6 +63,14 @@ public:
     uint32_t width = 0;
     uint32_t height = 0;
 
+    static bool isCompiled() {
+#ifdef RAYSEED_ENABLE_NRD
+        return true;
+#else
+        return false;
+#endif
+    }
+
     bool isAvailable() const {
 #ifdef RAYSEED_ENABLE_NRD
         return initialized && instance != nullptr;
@@ -78,6 +86,7 @@ public:
     VkApi* vk = nullptr;
     VkPhysicalDevice physDevice = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
+    VkPipelineCache pipeCache = VK_NULL_HANDLE;
     nrd::Instance* instance = nullptr;
 
     struct PoolTex {
@@ -209,11 +218,13 @@ public:
         tex.layout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
 
-    bool init(VkApi* vkApi, VkPhysicalDevice phys, VkDevice dev, uint32_t w, uint32_t h) {
+    bool init(VkApi* vkApi, VkPhysicalDevice phys, VkDevice dev, uint32_t w, uint32_t h,
+              VkPipelineCache cache = VK_NULL_HANDLE) {
         shutdown();
         vk = vkApi;
         physDevice = phys;
         device = dev;
+        pipeCache = cache;
         width = std::max(1u, w);
         height = std::max(1u, h);
 
@@ -290,12 +301,21 @@ public:
         vk->vkBindBufferMemory(device, constBuf, constMem, 0);
         vk->vkMapMemory(device, constMem, 0, bci.size, 0, &constMapped);
 
-        // 4. Pipelines from embedded SPIR-V shaders
+        // 4. Pipelines from embedded SPIR-V shaders (batched into a single vkCreateComputePipelines call with VkPipelineCache)
         pipelines.resize(desc.pipelinesNum);
+        std::vector<VkShaderModule> shaderMods(desc.pipelinesNum, VK_NULL_HANDLE);
+        std::vector<VkComputePipelineCreateInfo> cpcis(desc.pipelinesNum);
+        auto cleanupMods = [&]() {
+            for (VkShaderModule m : shaderMods) {
+                if (m) vk->vkDestroyShaderModule(device, m, nullptr);
+            }
+            shaderMods.clear();
+        };
         for (uint32_t p = 0; p < desc.pipelinesNum; ++p) {
             const nrd::PipelineDesc& pd = desc.pipelines[p];
             if (!pd.computeShaderSPIRV.bytecode || pd.computeShaderSPIRV.size == 0) {
                 std::cerr << "[RaySeed NRD] Pipeline " << p << " missing embedded SPIR-V (build NRD with -DNRD_EMBEDS_SPIRV_SHADERS=ON).\n";
+                cleanupMods();
                 shutdown();
                 return false;
             }
@@ -344,7 +364,7 @@ public:
             VkDescriptorSetLayoutCreateInfo dlRes{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
             dlRes.bindingCount = uint32_t(resBindings.size());
             dlRes.pBindings = resBindings.data();
-            if (vk->vkCreateDescriptorSetLayout(device, &dlRes, nullptr, &pe.descLayoutRes) != VK_SUCCESS) { shutdown(); return false; }
+            if (vk->vkCreateDescriptorSetLayout(device, &dlRes, nullptr, &pe.descLayoutRes) != VK_SUCCESS) { cleanupMods(); shutdown(); return false; }
 
             VkDescriptorSetLayout setLayouts[2] = { pe.descLayoutRes, VK_NULL_HANDLE };
             uint32_t setCount = 1;
@@ -352,7 +372,7 @@ public:
                 VkDescriptorSetLayoutCreateInfo dlCb{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
                 dlCb.bindingCount = uint32_t(cbBindings.size());
                 dlCb.pBindings = cbBindings.data();
-                if (vk->vkCreateDescriptorSetLayout(device, &dlCb, nullptr, &pe.descLayoutCb) != VK_SUCCESS) { shutdown(); return false; }
+                if (vk->vkCreateDescriptorSetLayout(device, &dlCb, nullptr, &pe.descLayoutCb) != VK_SUCCESS) { cleanupMods(); shutdown(); return false; }
                 setCount = 2;
                 setLayouts[pe.cbSpace & 1u] = pe.descLayoutCb;
                 setLayouts[pe.resSpace & 1u] = pe.descLayoutRes;
@@ -361,23 +381,29 @@ public:
             VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
             plci.setLayoutCount = setCount;
             plci.pSetLayouts = setLayouts;
-            if (vk->vkCreatePipelineLayout(device, &plci, nullptr, &pe.pipeLayout) != VK_SUCCESS) { shutdown(); return false; }
+            if (vk->vkCreatePipelineLayout(device, &plci, nullptr, &pe.pipeLayout) != VK_SUCCESS) { cleanupMods(); shutdown(); return false; }
 
             VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
             smci.codeSize = pd.computeShaderSPIRV.size;
             smci.pCode = reinterpret_cast<const uint32_t*>(pd.computeShaderSPIRV.bytecode);
-            VkShaderModule mod = VK_NULL_HANDLE;
-            if (vk->vkCreateShaderModule(device, &smci, nullptr, &mod) != VK_SUCCESS) { shutdown(); return false; }
+            if (vk->vkCreateShaderModule(device, &smci, nullptr, &shaderMods[p]) != VK_SUCCESS) { cleanupMods(); shutdown(); return false; }
 
             VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
             cpci.layout = pe.pipeLayout;
             cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
             cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-            cpci.stage.module = mod;
+            cpci.stage.module = shaderMods[p];
             cpci.stage.pName = desc.shaderEntryPoint ? desc.shaderEntryPoint : "main";
-            VkResult pr = vk->vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpci, nullptr, &pe.pipeline);
-            vk->vkDestroyShaderModule(device, mod, nullptr);
+            cpcis[p] = cpci;
+        }
+        if (!cpcis.empty()) {
+            std::vector<VkPipeline> createdPipes(cpcis.size(), VK_NULL_HANDLE);
+            VkResult pr = vk->vkCreateComputePipelines(device, pipeCache, uint32_t(cpcis.size()), cpcis.data(), nullptr, createdPipes.data());
+            cleanupMods();
             if (pr != VK_SUCCESS) { shutdown(); return false; }
+            for (uint32_t p = 0; p < desc.pipelinesNum; ++p) {
+                pipelines[p].pipeline = createdPipes[p];
+            }
         }
 
         // 5. Resettable per-frame descriptor pool
@@ -402,8 +428,40 @@ public:
 
     bool resize(uint32_t w, uint32_t h) {
         if (!vk || !device) return false;
+        w = std::max(1u, w);
+        h = std::max(1u, h);
         if (w == width && h == height && initialized) return true;
-        return init(vk, physDevice, device, w, h);
+        if (!initialized || !instance) {
+            return init(vk, physDevice, device, w, h, pipeCache);
+        }
+        // Fast resize: recreate ONLY permanent & transient pool textures — keep all compiled NRD pipelines!
+        vk->vkDeviceWaitIdle(device);
+        width = w;
+        height = h;
+        const nrd::InstanceDesc& desc = *nrd::GetInstanceDesc(*instance);
+        for (auto& t : permanentPool) destroyPoolTex(t);
+        permanentPool.assign(desc.permanentPoolSize, PoolTex{});
+        for (uint32_t i = 0; i < desc.permanentPoolSize; ++i) {
+            const auto& td = desc.permanentPool[i];
+            uint32_t tw = std::max(1u, width / std::max<uint16_t>(1, td.downsampleFactor));
+            uint32_t th = std::max(1u, height / std::max<uint16_t>(1, td.downsampleFactor));
+            if (!createPoolTex(permanentPool[i], tw, th, toVkFormat(td.format))) {
+                shutdown();
+                return false;
+            }
+        }
+        for (auto& t : transientPool) destroyPoolTex(t);
+        transientPool.assign(desc.transientPoolSize, PoolTex{});
+        for (uint32_t i = 0; i < desc.transientPoolSize; ++i) {
+            const auto& td = desc.transientPool[i];
+            uint32_t tw = std::max(1u, width / std::max<uint16_t>(1, td.downsampleFactor));
+            uint32_t th = std::max(1u, height / std::max<uint16_t>(1, td.downsampleFactor));
+            if (!createPoolTex(transientPool[i], tw, th, toVkFormat(td.format))) {
+                shutdown();
+                return false;
+            }
+        }
+        return true;
     }
 
     bool evaluate(VkCommandBuffer cmd, const NrdFrameInputs& in) {
@@ -629,7 +687,7 @@ public:
         initialized = false;
     }
 #else
-    bool init(VkApi*, VkPhysicalDevice, VkDevice, uint32_t w, uint32_t h) {
+    bool init(VkApi*, VkPhysicalDevice, VkDevice, uint32_t w, uint32_t h, VkPipelineCache = VK_NULL_HANDLE) {
         width = w; height = h; initialized = false;
         return false;
     }
