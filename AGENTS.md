@@ -5,6 +5,13 @@ Minimal, clean, **pure multi-bounce path tracing** engine built for AI agents to
 ## Opt-In Build Telemetry
 Telemetry in `Build.bat` and `engine/tools/report_event.ps1` is **opt-in**: nothing is sent unless `RAYSEED_TELEMETRY=1` is set (and `RAYSEED_NO_TELEMETRY=1` always disables it).
 
+## Agent Workflow & Best Practices (Read Before Coding)
+1. **Keep files small & modular:** Split gameplay, UI, physics, audio, and rendering helpers into small, focused source files/modules instead of one monolithic file. Keep each game's scenes, configs (`game.json`, `scene.json`), and assets isolated under `project/<game_name>/`.
+2. **Avoid modifying engine core unless strictly necessary:** Implement gameplay, HUD/ImGui, audio, physics, and custom passes via the addon system (`addons/<id>/` or `project/addons/<id>/` using `engine/include/rayseed_api.h`) and existing `recipes/`. Edit `engine/src/` only when the C ABI genuinely lacks a needed capability.
+3. **Create convenient user launchers (`.bat`):** For every new game or showcase scene, provide ready-to-use Windows `.bat` scripts (e.g. `Run_<Game>.bat` and `Export_<Game>.bat`) so the user can launch and export with a double-click.
+4. **Respect the 4-layer path-tracing pipeline:** Preserve NRD / DLSS-RR / TAA / FSR / XeSS / Frame Generation compatibility; avoid rebuilding TLAS/BVH or static geometry when only camera or uniforms change; update `prevModel` cleanly for moving meshes so Object Motion Vectors stay accurate; verify shader changes with `engine\Build_Shaders.bat` (or `F5` hot-reload).
+5. **Finish completely & verify before handoff:** Never leave placeholders, uncompiled code, or dead UI buttons. Always compile (`Build.bat`), run the scene, and validate via the HTTP API (`http://127.0.0.1:7777` — `/api/state` and `/api/screenshot` AOVs) before declaring a task done.
+
 ## Folder Layout
 ```
 AGENTS.md                  <- Read this first
@@ -58,7 +65,7 @@ Follow [`docs/OBSIDIAN_MONO.md`](docs/OBSIDIAN_MONO.md): strict monochrome (`S =
 - `GET /api/objects` — scene object list.
 - `GET /api/screenshot` — 24-bit BMP (`?pass=0..7` or `?pass=final|normals|albedo|roughness|depth|motion`, synchronized via `requestId`).
 - `POST /api/command` — actions:
-  - `setCamera`, `spawn`, `remove`, `reloadShaders`, `setDlss`, `setReconstructMode` (`raw|svgf|nrd_reblur|nrd_relax|dlss_rr`), `setUpscalerMode` (`off|taa|dlss_sr|fsr|xess`), `setFrameGenMode` (`off|dlss_g|fsr_fg|xess_fg`), `setLatencyMode` (`off|reflex|antilag2|latewarp`), `setSpp`, `setBounces`, `setDebug`
+  - `setCamera`, `spawn`, `remove`, `reloadShaders`, `setDlss`, `setReconstructMode` (`raw|svgf|nrd_reblur|nrd_relax|dlss_rr`), `setUpscalerMode` (`off|taa|dlss_sr|fsr|xess`), `setFrameGenMode` (`off|dlss_g|fsr_fg|xess_fg`), `setMfgUnlocker`, `setLatencyMode` (`off|reflex|antilag2|latewarp`), `setSpp`, `setBounces`, `setDebug`
   - `setEnv`: `infiniteGround`, `groundMaterial`, `sunIntensity`, `sunDir`, `exposure`, `hdriYaw`, `giStrength`, `reflStrength`, `sunSpecScale`, `hdriExposure`, `hazeDensity`, `bloomStrength`, `toneMapMode`, `skyMode` (`"hdri"` | `"procedural"`), `sunElevation`, `sunAzimuth`, `turbidity`, `lutName`, `lutIntensity`
   - `step`: `{"action":"step","dt":0.016,"frames":10}` — deterministic frame stepping (auto-pauses simulation; use `--paused` CLI flag to start paused)
   - `injectInput`: `{"action":"injectInput","key":"W","pressed":true,"mouseDx":10,"mouseDy":0}` — synthetic input
@@ -68,7 +75,7 @@ Follow [`docs/OBSIDIAN_MONO.md`](docs/OBSIDIAN_MONO.md): strict monochrome (`S =
 - **LMB / RMB / Esc:** lock / release mouse
 - **WASD + Space/E + Ctrl/Q/C + Shift:** noclip flight | **Wheel:** flight speed
 - **F11 / TAB:** Studio Controls (ImGui) | **H:** HUD | **Alt+Enter:** fullscreen | **F5:** hot-reload shaders
-- **F1–F4:** DLSS scale | **F6:** Reflex | **F7:** Reconstruct | **F8:** SPP | **1–8:** AOVs (incl. Depth & Motion Vectors)
+- **F1–F4:** DLSS scale | **F6:** Reflex | **F7:** Reconstruct | **F8:** SPP | **1–8:** AOVs (incl. Depth & Motion Vectors) | **Backspace:** MFG Unlocker overlay (when enabled)
 
 ## Testing on Linux (Headless / Lavapipe)
 AI agents and CI pipelines can build, unit-test, and render RaySeed natively on Linux without a display or physical GPU (using Mesa Lavapipe software Vulkan ICD):

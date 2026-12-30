@@ -12,12 +12,30 @@
 
 **Русский:**
 ```text
-Склонируй репозиторий https://github.com/Gl1ch5/RaySeed.git (git clone https://github.com/Gl1ch5/RaySeed.git; если git не установлен — скачай и распакуй https://github.com/Gl1ch5/RaySeed/archive/refs/heads/main.zip). Перейди в папку, внимательно прочитай AGENTS.md и запусти Build.bat (он сам докачает портативный Zig C++ и glslang, если их нет, и соберёт шейдеры и engine/bin/RaySeed.exe). Пока не добавляй никаких игровых механик — когда сборка успешно завершится, подтверди готовность и спроси меня, какую игру я хочу создать.
+Склонируй репозиторий https://github.com/Gl1ch5/RaySeed.git (git clone https://github.com/Gl1ch5/RaySeed.git; если git не установлен — скачай и распакуй https://github.com/Gl1ch5/RaySeed/archive/refs/heads/main.zip). Перейди в папку, обязательно внимательно прочитай AGENTS.md, изучи структуру engine/include/rayseed_api.h, addons/vignette_example/ и recipes/, после чего запусти Build.bat (он сам докачает портативный Zig C++ и glslang при необходимости и соберёт шейдеры и engine/bin/RaySeed.exe).
+
+Правила работы над проектом (соблюдай всегда):
+1. Модульность: разбивай код на небольшие, логически изолированные файлы и модули — не сваливай всю игру в один монолитный файл. Сцены, конфиги и ассеты держи в отдельной папке project/<название_игры>/.
+2. Не лезь в ядро без крайней необходимости: всю игровую логику, HUD/ImGui, звук, физику и кастомные проходы реализуй через систему аддонов (addons/ + rayseed_api.h) и рецепты из recipes/. Меняй engine/src/ только если нужной возможности физически нет в C ABI.
+3. Удобство запуска: для созданной игры/сцены сразу делай понятные .bat-скрипты (например, Run_<Game>.bat и Export_<Game>.bat), чтобы пользователь мог запускать и собирать проект двойным кликом.
+4. Специфика RaySeed: не ломай 4-слойный конвейер (NRD/DLSS-RR/TAA/FG), не пересобирай геометрию/TLAS без изменений, проверяй шейдеры (Rebuild_Shaders.bat) и тестируй результат через HTTP API (127.0.0.1:7777 — /api/state и скриншоты AOV).
+5. Доводи всё до конца: никаких заглушек, TODO и «доделаешь сам» — каждая фича должна быть скомпилирована, проверена запуском и работать чисто.
+
+Пока не добавляй никаких игровых механик — когда сборка успешно завершится, подтверди готовность и спроси меня, какую игру я хочу создать.
 ```
 
 **English:**
 ```text
-Clone https://github.com/Gl1ch5/RaySeed.git (git clone https://github.com/Gl1ch5/RaySeed.git; if git is not installed, download and extract https://github.com/Gl1ch5/RaySeed/archive/refs/heads/main.zip). Enter the folder, read AGENTS.md carefully, and run Build.bat (it automatically downloads portable Zig C++ and glslang if missing and compiles the shaders and engine/bin/RaySeed.exe). Do not add any extra game features yet — once the build succeeds, confirm everything is ready and ask me what game I want to build.
+Clone https://github.com/Gl1ch5/RaySeed.git (git clone https://github.com/Gl1ch5/RaySeed.git; if git is not installed, download and extract https://github.com/Gl1ch5/RaySeed/archive/refs/heads/main.zip). Enter the folder, make sure to read AGENTS.md carefully, review engine/include/rayseed_api.h, addons/vignette_example/, and recipes/, then run Build.bat (it automatically downloads portable Zig C++ and glslang if missing and compiles the shaders and engine/bin/RaySeed.exe).
+
+Project rules (follow strictly):
+1. Keep code modular: split logic into small, focused files and modules — never dump the entire game into one monolithic file. Keep scenes, configs, and assets inside project/<game_name>/.
+2. Avoid touching engine core unless strictly necessary: implement gameplay, HUD/ImGui, audio, physics, and custom passes via the addon system (addons/ + rayseed_api.h) and recipes/. Only modify engine/src/ if the C ABI genuinely lacks the required capability.
+3. Convenient launchers: always create ready-to-use .bat scripts for the user's game/scene (e.g., Run_<Game>.bat and Export_<Game>.bat) so the project can be launched and exported with a double-click.
+4. RaySeed-specific hygiene: preserve the 4-layer pipeline (NRD/DLSS-RR/TAA/FG), avoid unnecessary TLAS/geometry rebuilds, verify shader compilation (Rebuild_Shaders.bat), and validate visually via the HTTP API (127.0.0.1:7777 — /api/state and AOV screenshots).
+5. Finish every task completely: no placeholders, half-wired controls, or uncompiled code — every feature must build cleanly and be verified before handoff.
+
+Do not add any extra game features yet — once the build succeeds, confirm everything is ready and ask me what game I want to build.
 ```
 
 ![RaySeed UE5-Style Prototype Arena](docs/screenshots/ue5_prototype_arena.png)
