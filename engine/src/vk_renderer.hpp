@@ -78,6 +78,7 @@ public:
     std::string shaderDir = "shaders";
 
 #ifdef _WIN32
+    HWND nativeHwnd = nullptr;
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkFormat swapFormat = VK_FORMAT_B8G8R8A8_UNORM;
@@ -109,6 +110,9 @@ public:
     FrameGenMode frameGenMode = FrameGenMode::Off;
     int frameGenMult = 2;
     LatencyMode latencyMode = LatencyMode::Off;
+    bool latewarpMouseCaptured = false;
+    float latewarpMouseSens = 0.0022f;
+    float lastLatewarpDeg = 0.0f;
     bool validationEnabled = false;
 
     // Buffers
@@ -771,6 +775,14 @@ public:
         return 2;
     }
 
+    uint32_t consumePresentedFramesForTick() {
+        FrameGenMode eff = effectiveFrameGenMode();
+        if (eff == FrameGenMode::DlssG) {
+            return sl.pollDlssGPresentedFrames();
+        }
+        return uint32_t(std::max(1, effectiveFrameGenMult()));
+    }
+
     std::string frameGenFallbackReason() const {
         if (frameGenMode == FrameGenMode::Off) return "";
         if (headlessMode) return "headless";
@@ -972,6 +984,9 @@ public:
         displayH = renderH = h;
         shaderDir = shadersPath;
         headlessMode = opts.headless;
+#ifdef _WIN32
+        nativeHwnd = hwnd;
+#endif
         validationEnabled = false;
 
         // 1. Initialize NVIDIA Streamline STRICTLY BEFORE vkCreateInstance!
@@ -2734,6 +2749,40 @@ public:
                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         imgFinal.layout = VK_IMAGE_LAYOUT_GENERAL;
         vk.vkEndCommandBuffer(cmdBuf);
+
+        // Late-latch fresh mouse pose right before vkQueueSubmit for Reflex 2 / Frame Warp (latewarp.comp)
+        lastLatewarpDeg = 0.0f;
+        if (curDebugMode == 0 && latency.isLatewarpShaderActive(latencyMode) && pipeLatewarp && uboBuf.mapped) {
+            Mat4 reproj{};
+            reproj.m[0] = reproj.m[5] = reproj.m[10] = reproj.m[15] = 1.0f;
+#ifdef _WIN32
+            if (!headlessMode && nativeHwnd && latewarpMouseCaptured) {
+                RECT cr{};
+                if (GetClientRect(nativeHwnd, &cr) && (cr.right - cr.left) > 16 && (cr.bottom - cr.top) > 16) {
+                    POINT c{(cr.right - cr.left) / 2, (cr.bottom - cr.top) / 2};
+                    POINT cur{};
+                    if (GetCursorPos(&cur) && ScreenToClient(nativeHwnd, &cur)) {
+                        float dYaw = std::clamp(float(cur.x - c.x) * latewarpMouseSens, -0.12f, 0.12f);
+                        float dPitch = std::clamp(-float(cur.y - c.y) * latewarpMouseSens, -0.12f, 0.12f);
+                        if (std::abs(dYaw) > 1e-5f || std::abs(dPitch) > 1e-5f) {
+                            CameraDef freshCam = cam;
+                            freshCam.yaw += dYaw;
+                            freshCam.pitch = std::clamp(freshCam.pitch + dPitch, -1.53f, 1.53f);
+                            Vec3 fr, fu, ff;
+                            freshCam.getBasis(fr, fu, ff);
+                            float tanHalfFov = std::tan(freshCam.fovDeg * 0.5f * 3.14159265f / 180.0f);
+                            float aspect = float(displayW) / float(displayH);
+                            Mat4 freshVP = Mat4::lookAtPerspective(freshCam.position, fr, fu, ff, tanHalfFov, aspect);
+                            reproj = Mat4::mul(currVP, Mat4::inverse(freshVP));
+                            lastLatewarpDeg = std::sqrt(dYaw * dYaw + dPitch * dPitch) * (180.0f / 3.14159265f);
+                        }
+                    }
+                }
+            }
+#endif
+            std::memcpy(static_cast<uint8_t*>(uboBuf.mapped) + offsetof(SceneUBO, latewarpReproj),
+                        &reproj, sizeof(Mat4));
+        }
 
         sl.markRenderSubmitStart();
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};

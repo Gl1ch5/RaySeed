@@ -173,7 +173,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 #ifdef AETHER_ENABLE_IMGUI
-static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera& cam, AddonHost& addonHost, float fps, float ms) {
+static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera& cam, AddonHost& addonHost,
+                            float baseFps, float genFps, float baseMs, float outMs) {
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
@@ -182,7 +183,14 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
     ImGui::SetNextWindowSize(ImVec2(384, 580), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Studio Controls", &g_imguiOpen)) {
         ImGui::Text("%s", renderer.gpuName.c_str());
-        ImGui::TextDisabled("%.0f fps  %.1f ms  %s", fps, ms, renderer.hwRtSupported ? "HW RT" : "SW BVH");
+        FrameGenMode hdrEffFg = renderer.effectiveFrameGenMode();
+        int hdrEffMult = renderer.effectiveFrameGenMult();
+        if (hdrEffFg != FrameGenMode::Off && hdrEffMult > 1) {
+            ImGui::TextDisabled("%.0f base -> %.0f gen fps  (%.1f / %.1f ms)  %s",
+                                baseFps, genFps, baseMs, outMs, renderer.hwRtSupported ? "HW RT" : "SW BVH");
+        } else {
+            ImGui::TextDisabled("%.0f fps  %.1f ms  %s", baseFps, baseMs, renderer.hwRtSupported ? "HW RT" : "SW BVH");
+        }
         ImGui::TextDisabled("(%.1f, %.1f, %.1f)  %.1f m/s",
                             cam.position.x, cam.position.y, cam.position.z, cam.moveSpeed);
         if (ImGui::Button(g_isFullscreen ? "Exit fullscreen" : "Enter fullscreen", ImVec2(-1, 0))) {
@@ -259,9 +267,15 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
                 }
             }
             {
+                FrameGenMode effFg = renderer.effectiveFrameGenMode();
+                int effMult = renderer.effectiveFrameGenMult();
+                if (effFg != FrameGenMode::Off && effMult > 1) {
+                    ImGui::TextDisabled("FPS: %.0f base -> %.0f gen (%s %dx)",
+                                        baseFps, genFps, frameGenModeName(effFg), effMult);
+                }
                 std::string fgFb = renderer.frameGenFallbackReason();
                 if (!fgFb.empty()) {
-                    ImGui::TextDisabled("Effective FG: %s (%s)", frameGenModeName(renderer.effectiveFrameGenMode()), fgFb.c_str());
+                    ImGui::TextDisabled("Effective FG: %s (%s)", frameGenModeName(effFg), fgFb.c_str());
                 }
             }
             {
@@ -293,6 +307,9 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
                 renderer.setLatencyMode(LatencyMode(latIdx));
             }
             {
+                if (renderer.latencyMode == LatencyMode::Reflex2Latewarp) {
+                    ImGui::TextDisabled("Reflex 2 active: Reflex Boost + Frame Warp (%.2f deg)", renderer.lastLatewarpDeg);
+                }
                 std::string latFb = renderer.latencyFallbackReason();
                 if (!latFb.empty()) {
                     ImGui::TextDisabled("Effective Latency: %s (%s)", renderer.effectiveLatencyModeName().c_str(), latFb.c_str());
@@ -826,8 +843,9 @@ int main(int argc, char** argv) {
     auto tStart = std::chrono::steady_clock::now();
     auto tPrev = tStart;
     float simTime = 0.0f;
-    float fpsAccum = 0.0f, smoothFps = 60.0f, smoothMs = 16.6f, hudTimer = 1.0f;
+    float fpsAccum = 0.0f, smoothFps = 60.0f, smoothGenFps = 60.0f, smoothMs = 16.6f, smoothOutMs = 16.6f, hudTimer = 1.0f;
     int fpsFrames = 0;
+    uint64_t presentedFrames = 0;
     uint32_t slFrameIdx = 1;
 #ifdef _WIN32
     MSG msg{};
@@ -921,7 +939,13 @@ int main(int argc, char** argv) {
         if (reqBnc > 0) renderer.setPtBounces(reqBnc);
 
         if (g_setDlssMode >= 0) { renderer.setDlssMode(DlssMode(g_setDlssMode)); g_setDlssMode = -1; }
-        if (g_cycleReflex) { g_cycleReflex = false; renderer.setReflexMode(ReflexMode((int(renderer.sl.reflexMode) + 1) % 3)); }
+        if (g_cycleReflex) {
+            g_cycleReflex = false;
+            renderer.setLatencyMode(LatencyMode((int(renderer.latencyMode) + 1) % 4));
+#ifndef RAYSEED_SHIPPING
+            syncReconstructToServer();
+#endif
+        }
         if (g_cycleReconstruct) {
             g_cycleReconstruct = false;
             renderer.setReconstructMode(ReconstructMode((int(renderer.reconstructMode) + 1) % 5));
@@ -1015,7 +1039,7 @@ int main(int argc, char** argv) {
         bool drawImGui = false;
 #if defined(_WIN32) && defined(AETHER_ENABLE_IMGUI)
         drawImGui = (!cli.headless && g_imguiOpen && renderer.imguiInitialized);
-        if (drawImGui) drawStudioImGui(renderer, scene, cam, addonHost, smoothFps, smoothMs);
+        if (drawImGui) drawStudioImGui(renderer, scene, cam, addonHost, smoothFps, smoothGenFps, smoothMs, smoothOutMs);
 #endif
 
 #ifndef RAYSEED_SHIPPING
@@ -1023,8 +1047,12 @@ int main(int argc, char** argv) {
             hudTimer += wallDt;
             if (hudTimer >= 0.065f) {
                 hudTimer = 0.0f;
+                int curFgMult = renderer.effectiveFrameGenMult();
                 hudState.fps = smoothFps;
+                hudState.generatedFps = smoothGenFps;
                 hudState.frameMs = smoothMs;
+                hudState.outputFrameMs = smoothOutMs;
+                hudState.fgMult = (renderer.effectiveFrameGenMode() != FrameGenMode::Off) ? curFgMult : 1;
                 hudState.moveSpeed = cam.moveSpeed;
                 hudState.ptSpp = renderer.ptSpp;
                 hudState.ptBounces = renderer.ptBounces;
@@ -1078,6 +1106,8 @@ int main(int argc, char** argv) {
                 scene.env.debugMode = std::clamp(passOverride, 0, 7);
                 dbgGuard.active = true;
             }
+            renderer.latewarpMouseCaptured = (g_mouseCaptured && !g_imguiOpen);
+            renderer.latewarpMouseSens = cam.mouseSens;
             frameOk = renderer.renderFrame(scene, &hud, simTime, wantShot, drawImGui, advanceSim ? simDt : 0.0f, &addonHost);
 #ifndef RAYSEED_SHIPPING
             if (frameOk && wantShot) {
@@ -1107,19 +1137,30 @@ int main(int argc, char** argv) {
 #endif
 
         fpsAccum += wallDt;
-        if (frameOk) fpsFrames++;
+        if (frameOk) {
+            fpsFrames++;
+            presentedFrames += renderer.consumePresentedFramesForTick();
+        }
         if (fpsAccum >= 0.35f) {
             if (fpsFrames > 0) {
                 smoothFps = float(fpsFrames) / fpsAccum;
+                smoothGenFps = std::max(smoothFps, float(presentedFrames) / fpsAccum);
                 smoothMs = 1000.0f / std::max(smoothFps, 1e-3f);
+                smoothOutMs = 1000.0f / std::max(smoothGenFps, 1e-3f);
             } else {
                 smoothFps = 0.0f;
+                smoothGenFps = 0.0f;
                 smoothMs = fpsAccum * 1000.0f;
+                smoothOutMs = smoothMs;
             }
-            fpsAccum = 0.0f; fpsFrames = 0;
+            fpsAccum = 0.0f; fpsFrames = 0; presentedFrames = 0;
 #ifndef RAYSEED_SHIPPING
             server.currentFps = smoothFps;
+            server.generatedFps = smoothGenFps;
             server.currentFrameMs = smoothMs;
+            server.outputFrameMs = smoothOutMs;
+            server.frameGenActive = (renderer.effectiveFrameGenMode() != FrameGenMode::Off && renderer.effectiveFrameGenMult() > 1);
+            server.latewarpDeg = renderer.lastLatewarpDeg;
             server.renderW = renderer.renderW;
             server.renderH = renderer.renderH;
             server.displayW = renderer.displayW;

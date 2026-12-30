@@ -878,6 +878,18 @@ public:
         return enable;
     }
 
+    // Returns actual frames presented to display since the last poll (including DLSS-G / MFG generated frames)
+    uint32_t pollDlssGPresentedFrames() {
+        if (!isDlssGActive()) return 1u;
+        if (pSlDLSSGGetState) {
+            sl::DLSSGState st{};
+            if (pSlDLSSGGetState(viewport, st, nullptr) == sl::Result::eOk && st.numFramesActuallyPresented > 0) {
+                return st.numFramesActuallyPresented;
+            }
+        }
+        return uint32_t(std::max(1, dlssGActiveMult));
+    }
+
     // Tag HUDLess color (pre-ImGui) and, when DLSS-RR/SR did not run, supply camera constants + depth + motion vectors for DLSS-G
     void tagFrameForDlssG(VkCommandBuffer cmd,
                           bool constantsAlreadySet,
@@ -1065,6 +1077,7 @@ public:
     bool isDlssRRActive() const { return false; }
     bool isDlssSRActive() const { return false; }
     bool isDlssGActive() const { return false; }
+    uint32_t pollDlssGPresentedFrames() { return 1u; }
     void updateDlssSRResolution(UpscalerPreset = UpscalerPreset::NativeAA, bool = true) {
         renderW = displayW;
         renderH = displayH;

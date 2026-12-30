@@ -95,7 +95,11 @@ public:
 
     std::atomic<bool> running{false};
     std::atomic<float> currentFps{0.0f};
+    std::atomic<float> generatedFps{0.0f};
     std::atomic<float> currentFrameMs{0.0f};
+    std::atomic<float> outputFrameMs{0.0f};
+    std::atomic<bool> frameGenActive{false};
+    std::atomic<float> latewarpDeg{0.0f};
     std::atomic<bool> gpuTimingsValid{false};
     std::atomic<float> gpuMsGBuffer{0.0f}, gpuMsPathTrace{0.0f}, gpuMsReconstruct{0.0f};
     std::atomic<float> gpuMsAutoExp{0.0f}, gpuMsPost{0.0f}, gpuMsTotal{0.0f};
@@ -639,7 +643,12 @@ private:
             st["engine"] = Json("RaySeed");
             st["gpu"] = Json(gpuName);
             st["fps"] = Json(currentFps.load());
+            st["baseFps"] = Json(currentFps.load());
+            st["generatedFps"] = Json(generatedFps.load());
             st["frameMs"] = Json(currentFrameMs.load());
+            st["outputFrameMs"] = Json(outputFrameMs.load());
+            st["frameGenActive"] = Json(frameGenActive.load());
+            st["latewarpDeg"] = Json(latewarpDeg.load());
             st["frameId"] = Json(double(frameId.load()));
             st["renderW"] = Json(int(renderW.load()));
             st["renderH"] = Json(int(renderH.load()));

@@ -17,7 +17,10 @@ namespace aether {
 
 struct HudState {
     float fps = 0.0f;
+    float generatedFps = 0.0f;
     float frameMs = 0.0f;
+    float outputFrameMs = 0.0f;
+    int fgMult = 1;
     float moveSpeed = 7.5f;
     int ptSpp = 1;
     int ptBounces = 2;
@@ -97,9 +100,14 @@ public:
         {
             const int x = 24;
             std::ostringstream fpsS;
-            fpsS << std::fixed << std::setprecision(0) << st.fps << " fps";
             std::ostringstream msS;
-            msS << std::fixed << std::setprecision(1) << st.frameMs << " ms";
+            if (st.fgMult > 1 && st.generatedFps > 0.5f) {
+                fpsS << std::fixed << std::setprecision(0) << st.fps << " -> " << st.generatedFps << " fps";
+                msS << std::fixed << std::setprecision(1) << st.frameMs << " / " << st.outputFrameMs << " ms";
+            } else {
+                fpsS << std::fixed << std::setprecision(0) << st.fps << " fps";
+                msS << std::fixed << std::setprecision(1) << st.frameMs << " ms";
+            }
 
             std::ostringstream meta;
             meta << st.ptSpp << " spp   " << st.ptBounces << " bounces   "
