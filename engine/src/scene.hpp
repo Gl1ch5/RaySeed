@@ -285,6 +285,7 @@ public:
     std::vector<uint32_t> meshIndices;
     std::string sceneBaseDir;
     std::vector<std::string> loadedIncludes;
+    std::string uiHtmlPath;
     mutable std::mutex mtx;
 
     static std::string dirOfPath(const std::string& p) {
@@ -816,6 +817,11 @@ public:
         objects.clear();
         lights.clear();
         loadedIncludes.clear();
+        uiHtmlPath.clear();
+        if (root.has("ui")) {
+            std::string relUi = root["ui"].asStr("");
+            if (!relUi.empty()) uiHtmlPath = resolveRelPath(sceneBaseDir, relUi);
+        }
 
         applySceneChunkLocked(root, sceneBaseDir, 0, "");
 

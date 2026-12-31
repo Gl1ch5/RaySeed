@@ -1,5 +1,6 @@
 {
   "name": "RaySeed Universal Showcase",
+  "ui": "ui/hud.html",
   "camera": {
     "position": [0.0, 2.8, 9.5],
     "yaw": 0.0,

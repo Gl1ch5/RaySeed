@@ -1,13 +1,13 @@
 # AGENTS.md — RaySeed (Agent-Native Path Tracing Starter Engine)
 
-Minimal, clean, **pure multi-bounce path tracing** engine built for AI agents to turn into **any** game (FPS, open world, sandbox, racing, horror, puzzle) via modular addons without bloating the core.
+Minimal, clean, **pure multi-bounce path tracing** engine built for AI agents to turn into **any** game (FPS, open world, sandbox, racing, horror, puzzle) — freely extending both the engine core (`engine/src/`, `engine/shaders/`) and modular addons.
 
 ## Opt-In Build Telemetry
 Telemetry in `Build.bat` and `engine/tools/report_event.ps1` is **opt-in**: nothing is sent unless `RAYSEED_TELEMETRY=1` is set (and `RAYSEED_NO_TELEMETRY=1` always disables it).
 
 ## Agent Workflow & Best Practices (Read Before Coding)
 1. **Keep files small & modular:** Split gameplay, UI, physics, audio, and rendering helpers into small, focused source files/modules instead of one monolithic file. Keep each game's scenes, configs (`game.json`, `scene.json`), and assets isolated under `project/<game_name>/`.
-2. **Avoid modifying engine core unless strictly necessary:** Implement gameplay, HUD/ImGui, audio, physics, and custom passes via the addon system (`addons/<id>/` or `project/addons/<id>/` using `engine/include/rayseed_api.h`) and existing `recipes/`. Edit `engine/src/` only when the C ABI genuinely lacks a needed capability.
+2. **Freely evolve and extend the engine core:** Modify `engine/src/` and `engine/shaders/` directly whenever it improves rendering quality, performance, physics, audio, UI, or gameplay architecture. Use the addon system (`addons/<id>/` or `project/addons/<id>/` via `engine/include/rayseed_api.h`) when you want isolated hot-swappable modules, not as an artificial barrier against improving the core.
 3. **Create convenient user launchers (`.bat`):** For every new game or showcase scene, provide ready-to-use Windows `.bat` scripts (e.g. `Run_<Game>.bat` and `Export_<Game>.bat`) so the user can launch and export with a double-click.
 4. **Respect the 4-layer path-tracing pipeline:** Preserve NRD / DLSS-RR / TAA / FSR / XeSS / Frame Generation compatibility; avoid rebuilding TLAS/BVH or static geometry when only camera or uniforms change; update `prevModel` cleanly for moving meshes so Object Motion Vectors stay accurate; verify shader changes with `engine\Build_Shaders.bat` (or `F5` hot-reload).
 5. **Finish completely & verify before handoff:** Never leave placeholders, uncompiled code, or dead UI buttons. Always compile (`Build.bat`), run the scene, and validate via the HTTP API (`http://127.0.0.1:7777` — `/api/state` and `/api/screenshot` AOVs) before declaring a task done.
@@ -23,7 +23,7 @@ scripts/windows/           <- 20 Windows .bat launchers & optional SDK installer
 scripts/linux/             <- 20 Linux .sh launchers & optional SDK helpers (LF, +x)
 addons/                    <- Global Three.js-style addons (vignette_example included)
 recipes/                   <- Concise integration guides (miniaudio_3d, jolt_physics, fluid_smoke)
-engine/                    <- Minimal core (do not bake physics/audio/gameplay here)
+engine/                    <- Extensible C++17 / Vulkan 1.2 core (freely modify src/ & shaders/ when beneficial)
   include/rayseed_api.h    <- SOLE stable C ABI header for addons (versioned vtable)
   bin/                     <- RaySeed.exe + NVIDIA Streamline & DLSS-RR DLLs
   src/                     <- C++17 core (main.cpp, vk_renderer.hpp, scene.hpp, addon_host.hpp, gltf_loader.hpp)
