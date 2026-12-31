@@ -569,11 +569,36 @@ void main() {
         else nrdSpecHitT = max(cHit, 0.0);
     }
 
-    // Subtle aerial perspective haze when enabled
+    // Volumetric single-scattering god-rays + aerial perspective haze when enabled
     float hazeD = ubo.worldParams.w;
-    if (hazeD > 0.0 && linearDist > 40.0) {
-        float haze = 1.0 - exp(-max(linearDist - 40.0, 0.0) * hazeD);
-        hdr = mix(hdr, min(sampleHdri(-V), vec3(8.0)), clamp(haze, 0.0, 0.92));
+    if (hazeD > 0.0005) {
+        float marchDist = min(linearDist, 80.0);
+        if (marchDist > 1.0) {
+            vec3 rayDir = -V;
+            vec3 sunDir = normalize(ubo.sunDir_intensity.xyz);
+            vec3 sunRad = ubo.sunColor_fogDensity.rgb * ubo.sunDir_intensity.w;
+            float cosTheta = dot(rayDir, sunDir);
+            float g = 0.65;
+            float phase = (1.0 - g * g) / max(4.0 * PI * pow(1.0 + g * g - 2.0 * g * cosTheta, 1.5), 0.05);
+            const int VOL_STEPS = 4;
+            float stepLen = marchDist / float(VOL_STEPS);
+            float jOff = rand01(directSeed);
+            vec3 volScatter = vec3(0.0);
+            float sunMaxT = max(ubo.worldParams.x, 250.0);
+            for (int vs = 0; vs < VOL_STEPS; ++vs) {
+                float t = (float(vs) + jOff) * stepLen;
+                vec3 sp = ubo.camPos_fov.xyz + rayDir * t;
+                if (!traceShadow(sp, sunDir, sunMaxT)) {
+                    float tr = exp(-t * hazeD * 1.5);
+                    volScatter += sunRad * (phase * hazeD * stepLen * tr * 0.35);
+                }
+            }
+            hdr += volScatter;
+        }
+        if (linearDist > 40.0) {
+            float haze = 1.0 - exp(-max(linearDist - 40.0, 0.0) * hazeD);
+            hdr = mix(hdr, min(sampleHdri(-V), vec3(8.0)), clamp(haze, 0.0, 0.92));
+        }
     }
 
     int dbg = int(ubo.flags.x + 0.5);

@@ -14,6 +14,7 @@ struct RtGpuBuf {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkDeviceSize size = 0;
+    VkDeviceSize allocBytes = 0;
     void* mapped = nullptr;
     VkDeviceAddress deviceAddress = 0;
 };
@@ -57,6 +58,7 @@ public:
     VkQueue queue = VK_NULL_HANDLE;
     VkCommandPool cmdPool = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties memProps{};
+    uint64_t rtVramAllocatedBytes = 0;
 
     // 3 canonical unit BLASes: 0=Box, 1=Sphere, 2=Cylinder
     VkAccelerationStructureKHR blas[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
@@ -113,6 +115,8 @@ public:
 
         if (vk->vkAllocateMemory(device, &ai, nullptr, &b.memory) != VK_SUCCESS) return false;
         vk->vkBindBufferMemory(device, b.buffer, b.memory, 0);
+        b.allocBytes = req.size;
+        rtVramAllocatedBytes += uint64_t(req.size);
 
         if (props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
             vk->vkMapMemory(device, b.memory, 0, sz, 0, &b.mapped);
@@ -128,7 +132,12 @@ public:
     void destroyRtBuffer(RtGpuBuf& b) {
         if (b.mapped) { vk->vkUnmapMemory(device, b.memory); b.mapped = nullptr; }
         if (b.buffer) { vk->vkDestroyBuffer(device, b.buffer, nullptr); b.buffer = VK_NULL_HANDLE; }
-        if (b.memory) { vk->vkFreeMemory(device, b.memory, nullptr); b.memory = VK_NULL_HANDLE; }
+        if (b.memory) {
+            vk->vkFreeMemory(device, b.memory, nullptr);
+            b.memory = VK_NULL_HANDLE;
+            rtVramAllocatedBytes = (rtVramAllocatedBytes >= uint64_t(b.allocBytes)) ? (rtVramAllocatedBytes - uint64_t(b.allocBytes)) : 0;
+            b.allocBytes = 0;
+        }
         b.deviceAddress = 0;
     }
 

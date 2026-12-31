@@ -25,15 +25,92 @@ struct GltfMaterialData {
     float clearcoat = 0.0f;
 };
 
+struct GltfJointData {
+    std::string name;
+    int parentIndex = -1;
+    Mat4 inverseBindMatrix{};
+    Mat4 localBindMatrix{};
+};
+
+struct GltfAnimKeyframe {
+    float time = 0.0f;
+    Vec4 value{0, 0, 0, 1}; // xyz for translation/scale, xyzw for quat rotation
+};
+
+struct GltfAnimChannel {
+    int jointIndex = -1;
+    std::string path; // "translation", "rotation", "scale"
+    std::vector<GltfAnimKeyframe> keys;
+};
+
+struct GltfAnimClip {
+    std::string name;
+    float duration = 0.0f;
+    std::vector<GltfAnimChannel> channels;
+};
+
+struct GltfSkinVertex {
+    uint16_t joints[4]{0, 0, 0, 0};
+    float weights[4]{1.0f, 0.0f, 0.0f, 0.0f};
+};
+
 struct GltfMeshData {
     std::vector<Vec4> positions; // xyz = local pos, w = 0
     std::vector<Vec4> normals;   // xyz = unit normal, w = local material index
     std::vector<Vec4> uvs;       // xy = uv0, zw = 0
     std::vector<uint32_t> indices;
     std::vector<GltfMaterialData> materials;
+    std::vector<GltfJointData> joints;
+    std::vector<GltfSkinVertex> skinVerts;
+    std::vector<GltfAnimClip> animations;
     Vec3 aabbMin{ 1e30f,  1e30f,  1e30f};
     Vec3 aabbMax{-1e30f, -1e30f, -1e30f};
 };
+
+// CPU Linear-Blend Skinning evaluator (also feeds dynamic BLAS/BVH refit)
+inline void evaluateLinearBlendSkinning(const GltfMeshData& mesh,
+                                        const std::vector<Mat4>& jointWorldMats,
+                                        std::vector<Vec4>& outPositions,
+                                        std::vector<Vec4>& outNormals) {
+    outPositions = mesh.positions;
+    outNormals = mesh.normals;
+    if (mesh.joints.empty() || mesh.skinVerts.size() != mesh.positions.size() || jointWorldMats.size() < mesh.joints.size()) {
+        return;
+    }
+    std::vector<Mat4> skinMats(mesh.joints.size());
+    for (size_t j = 0; j < mesh.joints.size(); ++j) {
+        skinMats[j] = Mat4::mul(jointWorldMats[j], mesh.joints[j].inverseBindMatrix);
+    }
+    for (size_t vi = 0; vi < mesh.positions.size(); ++vi) {
+        const auto& sv = mesh.skinVerts[vi];
+        const Vec4& bp = mesh.positions[vi];
+        const Vec4& bn = mesh.normals[vi];
+        Vec3 sp{0, 0, 0}, sn{0, 0, 0};
+        float wSum = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            float w = sv.weights[k];
+            if (w <= 1e-5f || sv.joints[k] >= skinMats.size()) continue;
+            const Mat4& M = skinMats[sv.joints[k]];
+            Vec3 tp{
+                M.m[0] * bp.x + M.m[4] * bp.y + M.m[8]  * bp.z + M.m[12],
+                M.m[1] * bp.x + M.m[5] * bp.y + M.m[9]  * bp.z + M.m[13],
+                M.m[2] * bp.x + M.m[6] * bp.y + M.m[10] * bp.z + M.m[14]
+            };
+            Vec3 tn{
+                M.m[0] * bn.x + M.m[4] * bn.y + M.m[8]  * bn.z,
+                M.m[1] * bn.x + M.m[5] * bn.y + M.m[9]  * bn.z,
+                M.m[2] * bn.x + M.m[6] * bn.y + M.m[10] * bn.z
+            };
+            sp = sp + tp * w;
+            sn = sn + tn * w;
+            wSum += w;
+        }
+        if (wSum > 1e-4f) {
+            outPositions[vi] = Vec4(sp, bp.w);
+            outNormals[vi] = Vec4(normalize(sn), bn.w);
+        }
+    }
+}
 
 inline bool loadGltfMeshFile(const std::string& path, GltfMeshData& out, std::string* errOut = nullptr) {
     out = GltfMeshData{};
@@ -46,7 +123,75 @@ inline bool loadGltfMeshFile(const std::string& path, GltfMeshData& out, std::st
     }
     res = cgltf_load_buffers(&opts, data, path.c_str());
     if (res != cgltf_result_success) {
-        cgltf_free(data);
+        // Extract skeleton (first skin) and animation clips
+    if (data->skins_count > 0) {
+        const cgltf_skin& skin = data->skins[0];
+        out.joints.resize(skin.joints_count);
+        for (cgltf_size ji = 0; ji < skin.joints_count; ++ji) {
+            const cgltf_node* jn = skin.joints[ji];
+            GltfJointData& jd = out.joints[ji];
+            jd.name = (jn && jn->name) ? std::string(jn->name) : ("joint_" + std::to_string(ji));
+            jd.parentIndex = -1;
+            if (jn && jn->parent) {
+                for (cgltf_size pj = 0; pj < skin.joints_count; ++pj) {
+                    if (skin.joints[pj] == jn->parent) {
+                        jd.parentIndex = int(pj);
+                        break;
+                    }
+                }
+            }
+            if (skin.inverse_bind_matrices && ji < skin.inverse_bind_matrices->count) {
+                float ibm[16] = {};
+                cgltf_accessor_read_float(skin.inverse_bind_matrices, ji, ibm, 16);
+                for (int k = 0; k < 16; ++k) jd.inverseBindMatrix.m[k] = ibm[k];
+            }
+            if (jn) {
+                float lm[16] = {};
+                cgltf_node_transform_local(jn, lm);
+                for (int k = 0; k < 16; ++k) jd.localBindMatrix.m[k] = lm[k];
+            }
+        }
+
+        for (cgltf_size ai = 0; ai < data->animations_count; ++ai) {
+            const cgltf_animation& anim = data->animations[ai];
+            GltfAnimClip clip;
+            clip.name = anim.name ? std::string(anim.name) : ("anim_" + std::to_string(ai));
+            clip.duration = 0.0f;
+            for (cgltf_size ci = 0; ci < anim.channels_count; ++ci) {
+                const cgltf_animation_channel& ch = anim.channels[ci];
+                if (!ch.target_node || !ch.sampler || !ch.sampler->input || !ch.sampler->output) continue;
+                int jIdx = -1;
+                for (cgltf_size ji = 0; ji < skin.joints_count; ++ji) {
+                    if (skin.joints[ji] == ch.target_node) { jIdx = int(ji); break; }
+                }
+                if (jIdx < 0) continue;
+                GltfAnimChannel gc;
+                gc.jointIndex = jIdx;
+                int numComp = 3;
+                if (ch.target_path == cgltf_animation_path_type_translation) gc.path = "translation";
+                else if (ch.target_path == cgltf_animation_path_type_scale) gc.path = "scale";
+                else if (ch.target_path == cgltf_animation_path_type_rotation) { gc.path = "rotation"; numComp = 4; }
+                else continue;
+
+                cgltf_size kCount = ch.sampler->input->count;
+                if (ch.sampler->output->count < kCount) kCount = ch.sampler->output->count;
+                gc.keys.resize(kCount);
+                for (cgltf_size ki = 0; ki < kCount; ++ki) {
+                    float t = 0.0f;
+                    cgltf_accessor_read_float(ch.sampler->input, ki, &t, 1);
+                    float v[4] = {0, 0, 0, 1};
+                    cgltf_accessor_read_float(ch.sampler->output, ki, v, numComp);
+                    gc.keys[ki].time = t;
+                    gc.keys[ki].value = Vec4(v[0], v[1], v[2], v[3]);
+                    if (t > clip.duration) clip.duration = t;
+                }
+                if (!gc.keys.empty()) clip.channels.push_back(std::move(gc));
+            }
+            if (!clip.channels.empty()) out.animations.push_back(std::move(clip));
+        }
+    }
+
+    cgltf_free(data);
         if (errOut) *errOut = "cgltf_load_buffers failed: " + path;
         return false;
     }
@@ -118,11 +263,15 @@ inline bool loadGltfMeshFile(const std::string& path, GltfMeshData& out, std::st
             const cgltf_accessor* posAcc = nullptr;
             const cgltf_accessor* nrmAcc = nullptr;
             const cgltf_accessor* uvAcc  = nullptr;
+            const cgltf_accessor* jntAcc = nullptr;
+            const cgltf_accessor* wgtAcc = nullptr;
             for (cgltf_size ai = 0; ai < prim.attributes_count; ++ai) {
                 const auto& attr = prim.attributes[ai];
                 if (attr.type == cgltf_attribute_type_position) posAcc = attr.data;
                 else if (attr.type == cgltf_attribute_type_normal) nrmAcc = attr.data;
                 else if (attr.type == cgltf_attribute_type_texcoord && attr.index == 0) uvAcc = attr.data;
+                else if (attr.type == cgltf_attribute_type_joints && attr.index == 0) jntAcc = attr.data;
+                else if (attr.type == cgltf_attribute_type_weights && attr.index == 0) wgtAcc = attr.data;
             }
             if (!posAcc || posAcc->count == 0) continue;
 
@@ -136,6 +285,9 @@ inline bool loadGltfMeshFile(const std::string& path, GltfMeshData& out, std::st
             out.positions.resize(baseVert + vCount);
             out.normals.resize(baseVert + vCount);
             out.uvs.resize(baseVert + vCount);
+            if (data->skins_count > 0 || (jntAcc && wgtAcc)) {
+                out.skinVerts.resize(baseVert + vCount);
+            }
 
             for (size_t vi = 0; vi < vCount; ++vi) {
                 float p[3] = {0, 0, 0};
@@ -162,6 +314,21 @@ inline bool loadGltfMeshFile(const std::string& path, GltfMeshData& out, std::st
                     cgltf_accessor_read_float(uvAcc, vi, uv, 2);
                 }
                 out.uvs[baseVert + vi] = Vec4(uv[0], uv[1], 0.0f, 0.0f);
+
+                if (!out.skinVerts.empty()) {
+                    GltfSkinVertex sv{};
+                    if (jntAcc && vi < jntAcc->count) {
+                        cgltf_uint j[4] = {0, 0, 0, 0};
+                        cgltf_accessor_read_uint(jntAcc, vi, j, 4);
+                        for (int k = 0; k < 4; ++k) sv.joints[k] = uint16_t(j[k]);
+                    }
+                    if (wgtAcc && vi < wgtAcc->count) {
+                        float w[4] = {1, 0, 0, 0};
+                        cgltf_accessor_read_float(wgtAcc, vi, w, 4);
+                        for (int k = 0; k < 4; ++k) sv.weights[k] = w[k];
+                    }
+                    out.skinVerts[baseVert + vi] = sv;
+                }
             }
 
             size_t startIdx = out.indices.size();

@@ -39,6 +39,9 @@ cat > "$TMP_DIR/unit_tests.cpp" << 'EOF'
 #include "json_lite.hpp"
 #include "scene.hpp"
 #include "event_input.hpp"
+#include "html_ui.hpp"
+#include "physics_world.hpp"
+#include "audio_engine.hpp"
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -504,6 +507,104 @@ int main() {
         assert(cobjs.size() == 1);
     }
 
+    // Wave 4 & 5 tests: HTML/CSS UI engine, SimplePhysicsWorld, AudioEngine3D, glTF Linear-Blend Skinning
+    {
+        EventBus uiBus;
+        Ps1Hud testHud;
+        testHud.init(320, 180, "engine/assets/fonts");
+        html_ui::HtmlUiDocument uiDoc;
+        const std::string html = R"(
+            <style>
+              #panel { position: absolute; left: 10px; top: 10px; width: 200px; padding: 8px; background: rgba(15,15,18,0.85); border-radius: 6px; display: flex; flex-direction: column; gap: 6px; }
+              .btn { width: 120px; height: 28px; background: #26262c; color: #ffffff; border-radius: 4px; }
+              .btn:hover { background: #3f3f48; }
+            </style>
+            <div id="panel">
+              <span id="hp">HP: {{hp}}</span>
+              <button id="playBtn" class="btn" data-event="ui.play">START</button>
+            </div>
+        )";
+        assert(uiDoc.loadHtml(html));
+        uiDoc.setVar("hp", "95");
+        uiDoc.renderToHud(testHud);
+        size_t nonZeroAlpha = 0;
+        for (size_t i = 3; i < testHud.rgba.size(); i += 4) {
+            if (testHud.rgba[i] > 0) ++nonZeroAlpha;
+        }
+        assert(nonZeroAlpha > 500);
+        // Click inside panel/button area and confirm EventBus receives event
+        bool hitBtn = uiDoc.handlePointer(40.0f, 55.0f, true, &uiBus);
+        assert(hitBtn);
+        auto uiEvs = uiBus.recent(0, "ui.play");
+        assert(!uiEvs.empty());
+
+        // SimplePhysicsWorld: dynamic fall + bounce, trigger volume -> EventBus, sphereCast, moveCharacter
+        SimplePhysicsWorld phys;
+        phys.setGravity({0, -9.81f, 0});
+        phys.setGroundPlane(true, 0.0f);
+        PhysicsBodyDef ball{};
+        ball.objectId = 101;
+        ball.motion = BodyMotionType::Dynamic;
+        ball.isSphere = true;
+        ball.radius = 0.5f;
+        ball.position = {0, 3.0f, 0};
+        ball.restitution = 0.4f;
+        phys.upsertBody(ball);
+
+        PhysicsBodyDef trig{};
+        trig.objectId = 102;
+        trig.motion = BodyMotionType::Static;
+        trig.isTrigger = true;
+        trig.position = {0, 0.5f, 0};
+        trig.halfExtents = {2.0f, 1.0f, 2.0f};
+        phys.upsertBody(trig);
+
+        for (int f = 0; f < 90; ++f) phys.step(1.0f / 60.0f, &uiBus);
+        PhysicsBodyDef ballAfter{};
+        assert(phys.getBody(101, ballAfter));
+        assert(ballAfter.position.y >= 0.49f && ballAfter.position.y < 1.5f);
+        assert(!uiBus.recent(0, "physics.trigger").empty());
+
+        ShapeCastHit sch{};
+        assert(phys.sphereCast({0, 5, 0}, {0, -1, 0}, 0.2f, 10.0f, sch, 102));
+        assert(sch.objectId == 101);
+        bool grounded = false;
+        Vec3 moved = phys.moveCharacter(101, {0, -5.0f, 0}, 0.5f, 0.9f, grounded);
+        assert(grounded && moved.y >= 0.89f);
+
+        // AudioEngine3D: 3D right-ear panning & stereo mixdown
+        AudioEngine3D audio;
+        audio.setListener({0, 0, 0}, {0, 0, -1}, {1, 0, 0});
+        audio.registerSynthTone("ping", 440.0f, 0.1f);
+        uint32_t vid = audio.play3D("ping", {5.0f, 0.0f, 0.0f}, 1.0f, "sfx", false, 1.0f, 40.0f);
+        assert(vid > 0);
+        std::vector<float> stereo(1024 * 2, 0.0f);
+        audio.mixFrames(stereo.data(), 1024);
+        double eL = 0.0, eR = 0.0;
+        for (size_t i = 0; i < 1024; ++i) {
+            eL += std::fabs(stereo[i * 2]);
+            eR += std::fabs(stereo[i * 2 + 1]);
+        }
+        assert(eR > eL && eR > 1.0);
+
+        // glTF Linear-Blend Skinning
+        GltfMeshData sm;
+        sm.positions.push_back(Vec4(1, 0, 0, 0));
+        sm.normals.push_back(Vec4(0, 1, 0, 0));
+        GltfJointData jd;
+        jd.name = "root";
+        jd.inverseBindMatrix = Mat4{};
+        sm.joints.push_back(jd);
+        GltfSkinVertex sv;
+        sv.joints[0] = 0; sv.weights[0] = 1.0f;
+        sm.skinVerts.push_back(sv);
+        Mat4 moveJ{};
+        moveJ.m[13] = 5.0f;
+        std::vector<Vec4> outP, outN;
+        evaluateLinearBlendSkinning(sm, {moveJ}, outP, outN);
+        assert(std::fabs(outP[0].y - 5.0f) < 1e-4f);
+    }
+
     std::cout << "  OK: All C++ unit tests passed (objects=" << objs.size()
               << ", bvh_nodes=" << bvh.size() << ").\n";
     return 0;
@@ -727,7 +828,27 @@ try:
     assert inp.get("activeContext") == "vehicle", inp
     st2 = get_json("/api/state")
     assert st2.get("vramAllocatedMb", 0) > 0 and st2.get("inputContext") == "vehicle", st2
-    print("  OK: 4-layer fallback honesty, albedo AOV invariance & universal + Wave 2/3 HTTP API verified!")
+
+    # Verify Wave 4 & 5 HTTP API: HTML/CSS UI, Universal Physics, 3D Audio
+    assert post_cmd({
+        "action": "setUiHtml",
+        "html": "<style>#hud{position:absolute;left:8px;top:8px;width:160px;padding:6px;background:rgba(12,12,14,0.8);}</style><div id='hud'>SCORE {{score}}</div>"
+    }).get("ok") is True
+    assert post_cmd({"action": "setUiVar", "key": "score", "value": "420"}).get("ok") is True
+    ui_info = get_json("/api/ui")
+    assert ui_info.get("loaded") is True, ui_info
+    assert post_cmd({"action": "clearUi"}).get("ok") is True
+
+    assert post_cmd({"action": "setPhysicsGravity", "gravity": [0, -9.81, 0], "groundPlane": True, "groundY": 0.0}).get("ok") is True
+    assert post_cmd({"action": "addRigidBody", "objectId": sp1["id"], "motion": "dynamic", "mass": 2.0, "position": [0, 4, -6]}).get("ok") is True
+    assert post_cmd({"action": "applyImpulse", "objectId": sp1["id"], "impulse": [0, 5, 0]}).get("ok") is True
+
+    snd = post_cmd({"action": "playSound", "clip": "test_beep", "synthFreq": 520.0, "synthDuration": 0.2, "spatial": True, "position": [2, 0, -2]})
+    assert snd.get("ok") is True and snd.get("voiceId", 0) > 0, snd
+    assert post_cmd({"action": "setAudioVolume", "group": "sfx", "volume": 0.8}).get("ok") is True
+    aud = get_json("/api/audio")
+    assert aud.get("activeVoices", 0) >= 1, aud
+    print("  OK: 4-layer fallback honesty, albedo AOV invariance & universal + Wave 2/3/4/5 HTTP API verified!")
 finally:
     proc.send_signal(signal.SIGTERM)
     assert proc.wait(timeout=10) == 0

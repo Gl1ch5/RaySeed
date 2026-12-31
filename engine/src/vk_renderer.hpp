@@ -153,7 +153,9 @@ public:
     float gpuMsGBuffer = 0.0f, gpuMsPathTrace = 0.0f, gpuMsReconstruct = 0.0f;
     float gpuMsAutoExp = 0.0f, gpuMsPost = 0.0f, gpuMsTotal = 0.0f;
     uint64_t vramAllocatedBytes = 0;
-    float vramAllocatedMb() const { return float(double(vramAllocatedBytes) / (1024.0 * 1024.0)); }
+    float vramAllocatedMb() const {
+        return float(double(vramAllocatedBytes + rtAccel.rtVramAllocatedBytes) / (1024.0 * 1024.0));
+    }
     GpuImage imgHistRefl[2];
     GpuImage imgTaaHist[2];
     GpuImage imgRestirRes[2];

@@ -13,6 +13,10 @@
   #include "agent_server.hpp"
 #endif
 #include "hud_overlay.hpp"
+#include "event_input.hpp"
+#include "html_ui.hpp"
+#include "physics_world.hpp"
+#include "audio_engine.hpp"
 #include "rayseed_icon.hpp"
 #include "noclip_camera.hpp"
 #include "scene.hpp"
@@ -63,6 +67,9 @@ static bool g_cycleSpp = false;
 static float g_wheelDelta = 0.0f;
 static bool  g_addonKeys[256] = {};
 static bool  g_mouseButtons[3] = {};
+static float g_mousePosX = 0.0f;
+static float g_mousePosY = 0.0f;
+static bool  g_uiClickPending = false;
 static float g_frameMouseDx = 0.0f;
 static float g_frameMouseDy = 0.0f;
 
@@ -161,8 +168,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (d != 0) g_wheelDelta += (d > 0) ? 1.0f : -1.0f;
             }
             return 0;
+        case WM_MOUSEMOVE:
+            g_mousePosX = float(short(LOWORD(lp)));
+            g_mousePosY = float(short(HIWORD(lp)));
+            return 0;
         case WM_LBUTTONDOWN:
             g_mouseButtons[0] = true;
+            g_mousePosX = float(short(LOWORD(lp)));
+            g_mousePosY = float(short(HIWORD(lp)));
+            if (!g_imguiOpen && !g_mouseCaptured) g_uiClickPending = true;
             if (!g_imguiOpen && !g_mouseCaptured) setMouseCapture(hwnd, true);
             return 0;
         case WM_LBUTTONUP:
@@ -874,11 +888,23 @@ int main(int argc, char** argv) {
 
     EventBus eventBus;
     InputActionMap inputMap;
+    html_ui::HtmlUiDocument htmlUi;
+    SimplePhysicsWorld physicsWorld;
+    AudioEngine3D audioEngine;
+    addonHost.actionDownCheck = [&](const std::string& actName) -> bool {
+        return inputMap.isActionDown(actName);
+    };
+    addonHost.eventEmitFn = [&](const std::string& topic, const std::string& payload) -> uint64_t {
+        return eventBus.emit(topic, payload);
+    };
 #ifndef RAYSEED_SHIPPING
     AgentServer server;
     server.addonHost = &addonHost;
     server.eventBus = &eventBus;
     server.inputMap = &inputMap;
+    server.htmlUi = &htmlUi;
+    server.physicsWorld = &physicsWorld;
+    server.audioEngine = &audioEngine;
     server.vramAllocatedMb = renderer.vramAllocatedMb();
     int port = 7777;
     if (const char* p = std::getenv("RAYSEED_PORT")) {
@@ -1128,6 +1154,7 @@ int main(int argc, char** argv) {
             down = down || synKeys[ki];
 #endif
             g_addonKeys[ki] = (!g_imguiOpen) && down;
+            inputMap.setKeyState(ki, g_addonKeys[ki]);
         }
         if (!g_imguiOpen) {
 #ifdef _WIN32
@@ -1157,11 +1184,56 @@ int main(int argc, char** argv) {
         if (advanceSim) {
             simTime += simDt;
             cam.update(simDt, ni, scene);
+            // Step universal physics world and sync dynamic rigid bodies back to Scene
+            physicsWorld.step(simDt, &eventBus);
+            {
+                std::lock_guard<std::mutex> lk(scene.mtx);
+                bool anyMoved = false;
+                for (auto& o : scene.objects) {
+                    PhysicsBodyDef pb{};
+                    if (physicsWorld.getBody(o.id, pb) && pb.motion == BodyMotionType::Dynamic) {
+                        if (length(pb.position - o.position) > 1e-4f) {
+                            o.position = pb.position;
+                            anyMoved = true;
+                        }
+                    }
+                }
+                if (anyMoved) { scene.geometryDirty = true; scene.dirty = true; }
+            }
+            // Update 3D audio listener from camera basis
+            {
+                float cy = std::cos(cam.yaw), sy = std::sin(cam.yaw);
+                float cp = std::cos(cam.pitch), sp = std::sin(cam.pitch);
+                Vec3 fwd = normalize(Vec3(sy * cp, sp, -cy * cp));
+                Vec3 right = normalize(Vec3(cy, 0.0f, sy));
+                audioEngine.setListener(cam.position, fwd, right);
+            }
+            // Distance-culling refresh when camera moves significantly and scene uses maxDrawDist
+            {
+                static Vec3 lastCullCamPos = cam.position;
+                if (length(cam.position - lastCullCamPos) > 2.5f) {
+                    std::lock_guard<std::mutex> lk(scene.mtx);
+                    bool usesCull = false;
+                    for (const auto& o : scene.objects) {
+                        if (o.maxDrawDist > 0.0f) { usesCull = true; break; }
+                    }
+                    if (usesCull) scene.geometryDirty = true;
+                    lastCullCamPos = cam.position;
+                }
+            }
             addonHost.dispatchUpdate(simDt);
         } else {
             // Still sync camera override while paused without advancing physics/addons
             NoclipInput zeroNi{};
             cam.update(0.0f, zeroNi, scene);
+        }
+        // Dispatch pointer interaction to HTML/CSS UI overlay when cursor is free
+        if (!g_mouseCaptured && !g_imguiOpen && htmlUi.loaded) {
+            bool uiClick = g_uiClickPending;
+            g_uiClickPending = false;
+            htmlUi.handlePointer(g_mousePosX, g_mousePosY, uiClick, &eventBus);
+        } else {
+            g_uiClickPending = false;
         }
 
         bool drawImGui = false;
@@ -1200,7 +1272,11 @@ int main(int argc, char** argv) {
                 hudState.latencyStatus = renderer.effectiveLatencyModeName();
                 hudState.mouseCaptured = g_mouseCaptured;
                 hud.render(hudState);
+                if (htmlUi.loaded) htmlUi.renderToHud(hud);
             }
+        } else if (htmlUi.loaded) {
+            hud.render(hudState);
+            htmlUi.renderToHud(hud);
         }
 
         bool wantShot = server.screenshotRequested.exchange(false);

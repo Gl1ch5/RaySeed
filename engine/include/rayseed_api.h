@@ -105,7 +105,11 @@ typedef struct RaySeedAPI {
     int         (*add_tag)(uint32_t id, const char* tag);
     uint32_t    (*spawn_proc_mesh)(const char* spec_json);
 
-    void*       _reserved[32];
+    /* Input Actions & Event Bus hooks */
+    int         (*is_action_down)(const char* action_name);
+    uint64_t    (*emit_event)(const char* topic, const char* payload_json);
+
+    void*       _reserved[30];
 } RaySeedAPI;
 
 #ifdef __cplusplus

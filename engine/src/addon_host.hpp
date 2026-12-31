@@ -32,6 +32,8 @@ public:
     std::function<void(float&, float&)> mouseDeltaQuery;
     std::function<bool(int)> mouseButtonCheck;
     std::function<void(const CameraDef&)> onCameraChanged;
+    std::function<bool(const std::string&)> actionDownCheck;
+    std::function<uint64_t(const std::string&, const std::string&)> eventEmitFn;
     std::vector<UpdateEntry> updates;
     std::vector<ShutdownEntry> shutdowns;
     std::vector<ImguiEntry> imguis;
@@ -87,6 +89,8 @@ public:
         api.has_tag = &cbHasTag;
         api.add_tag = &cbAddTag;
         api.spawn_proc_mesh = &cbSpawnProcMesh;
+        api.is_action_down = &cbIsActionDown;
+        api.emit_event = &cbEmitEvent;
     }
 
     void shutdown() {
@@ -596,6 +600,18 @@ private:
 
     static uint32_t cbSpawnProcMesh(const char* spec_json) {
         return cbSpawnObject(spec_json);
+    }
+
+    static int cbIsActionDown(const char* action_name) {
+        auto* self = instance();
+        if (!self || !self->actionDownCheck || !action_name || !action_name[0]) return 0;
+        return self->actionDownCheck(action_name) ? 1 : 0;
+    }
+
+    static uint64_t cbEmitEvent(const char* topic, const char* payload_json) {
+        auto* self = instance();
+        if (!self || !self->eventEmitFn || !topic || !topic[0]) return 0;
+        return self->eventEmitFn(topic, payload_json ? payload_json : "{}");
     }
 };
 

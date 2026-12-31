@@ -17,6 +17,9 @@
 #include "json_lite.hpp"
 #include "scene.hpp"
 #include "event_input.hpp"
+#include "html_ui.hpp"
+#include "physics_world.hpp"
+#include "audio_engine.hpp"
 #include "addon_host.hpp"
 #include <algorithm>
 #include <atomic>
@@ -107,6 +110,9 @@ public:
     std::atomic<float> vramAllocatedMb{0.0f};
     EventBus* eventBus = nullptr;
     InputActionMap* inputMap = nullptr;
+    html_ui::HtmlUiDocument* htmlUi = nullptr;
+    SimplePhysicsWorld* physicsWorld = nullptr;
+    AudioEngine3D* audioEngine = nullptr;
     std::atomic<uint32_t> renderW{1280}, renderH{720}, displayW{1280}, displayH{720};
     std::atomic<int> dlssMode{1}, reflexMode{2}, reconstructMode{int(ReconstructMode::Svgf)}, effectiveReconstructMode{int(ReconstructMode::Svgf)}, fallbackReasonCode{0}, rrPreset{0}, ptSpp{1}, ptBounces{2};
     std::atomic<bool> paused{false};
@@ -826,6 +832,108 @@ private:
             ok["path"] = Json(path);
             return ok.dump();
         }
+        if (act == "setUiHtml" && self->htmlUi) {
+            std::string html = cmd["html"].asStr("");
+            std::string path = cmd["path"].asStr("");
+            bool loaded = false;
+            if (!html.empty()) loaded = self->htmlUi->loadHtml(html, path);
+            else if (!path.empty()) loaded = self->htmlUi->loadFile(path);
+            if (!loaded) {
+                Json err = Json::object(); err["ok"] = Json(false); err["error"] = Json("Failed to load HTML UI");
+                return err.dump();
+            }
+            ok["loaded"] = Json(true);
+            return ok.dump();
+        }
+        if (act == "setUiVar" && self->htmlUi) {
+            if (cmd.has("key")) {
+                self->htmlUi->setVar(cmd["key"].asStr(""), cmd["value"].asStr(""));
+            }
+            if (cmd.has("vars") && cmd["vars"].type == Json::Type::Object) {
+                for (const auto& kv : cmd["vars"].oval) {
+                    self->htmlUi->setVar(kv.first, kv.second.asStr(""));
+                }
+            }
+            return ok.dump();
+        }
+        if (act == "clearUi" && self->htmlUi) {
+            self->htmlUi->clear();
+            return ok.dump();
+        }
+        if (act == "addRigidBody" && self->physicsWorld) {
+            PhysicsBodyDef def{};
+            def.objectId = uint32_t(cmd["objectId"].asInt(0));
+            std::string objName = cmd["name"].asStr("");
+            if (self->scene) {
+                std::lock_guard<std::mutex> lk(self->scene->mtx);
+                for (const auto& o : self->scene->objects) {
+                    if ((def.objectId != 0 && o.id == def.objectId) || (!objName.empty() && o.name == objName)) {
+                        def.objectId = o.id;
+                        def.position = o.position;
+                        def.halfExtents = o.size * 0.5f;
+                        break;
+                    }
+                }
+            }
+            if (cmd.has("position")) def.position = jsonToVec3(cmd["position"], def.position);
+            if (cmd.has("velocity")) def.velocity = jsonToVec3(cmd["velocity"], def.velocity);
+            if (cmd.has("halfExtents")) def.halfExtents = jsonToVec3(cmd["halfExtents"], def.halfExtents);
+            std::string m = cmd["motion"].asStr("dynamic");
+            if (m == "static") def.motion = BodyMotionType::Static;
+            else if (m == "kinematic") def.motion = BodyMotionType::Kinematic;
+            else def.motion = BodyMotionType::Dynamic;
+            def.isTrigger = cmd["isTrigger"].asBool(false);
+            def.isSphere = cmd["isSphere"].asBool(false);
+            def.radius = cmd["radius"].asFloat(0.5f);
+            def.mass = cmd["mass"].asFloat(1.0f);
+            def.restitution = cmd["restitution"].asFloat(0.25f);
+            def.friction = cmd["friction"].asFloat(0.5f);
+            self->physicsWorld->upsertBody(def);
+            ok["objectId"] = Json(int(def.objectId));
+            return ok.dump();
+        }
+        if (act == "removeRigidBody" && self->physicsWorld) {
+            self->physicsWorld->removeBody(uint32_t(cmd["objectId"].asInt(0)));
+            return ok.dump();
+        }
+        if (act == "applyImpulse" && self->physicsWorld) {
+            uint32_t oid = uint32_t(cmd["objectId"].asInt(0));
+            Vec3 imp = jsonToVec3(cmd["impulse"], {0, 0, 0});
+            bool applied = self->physicsWorld->applyImpulse(oid, imp);
+            ok["applied"] = Json(applied);
+            return ok.dump();
+        }
+        if (act == "setPhysicsGravity" && self->physicsWorld) {
+            if (cmd.has("gravity")) self->physicsWorld->setGravity(jsonToVec3(cmd["gravity"], {0, -9.81f, 0}));
+            if (cmd.has("groundPlane")) self->physicsWorld->setGroundPlane(cmd["groundPlane"].asBool(true), cmd["groundY"].asFloat(0.0f));
+            return ok.dump();
+        }
+        if (act == "playSound" && self->audioEngine) {
+            std::string clip = cmd["clip"].asStr("beep");
+            if (cmd.has("wavPath")) {
+                self->audioEngine->loadWavClip(clip, cmd["wavPath"].asStr(""));
+            } else if (cmd.has("synthFreq")) {
+                self->audioEngine->registerSynthTone(clip, cmd["synthFreq"].asFloat(440.0f), cmd["synthDuration"].asFloat(0.25f));
+            }
+            bool spatial = cmd["spatial"].asBool(true);
+            float vol = cmd["volume"].asFloat(1.0f);
+            std::string group = cmd["group"].asStr(spatial ? "sfx" : "ui");
+            bool loop = cmd["loop"].asBool(false);
+            uint32_t vid = 0;
+            if (spatial) {
+                Vec3 pos = jsonToVec3(cmd["position"], {0, 0, 0});
+                vid = self->audioEngine->play3D(clip, pos, vol, group, loop,
+                                               cmd["minDist"].asFloat(1.0f), cmd["maxDist"].asFloat(40.0f));
+            } else {
+                vid = self->audioEngine->play2D(clip, vol, group, loop);
+            }
+            ok["voiceId"] = Json(int(vid));
+            return ok.dump();
+        }
+        if (act == "setAudioVolume" && self->audioEngine) {
+            self->audioEngine->setGroupVolume(cmd["group"].asStr("master"), cmd["volume"].asFloat(1.0f));
+            return ok.dump();
+        }
         if (self->addonHost) {
             std::string addonResp;
             if (self->addonHost->enqueueHttpCommand(act, body, addonResp)) {
@@ -1036,6 +1144,12 @@ private:
             sendHttp(cs, 200, "application/json", out.data(), out.size());
         } else if (method == "GET" && path == "/api/input") {
             std::string out = inputMap ? inputMap->toJson().dump() : "{}";
+            sendHttp(cs, 200, "application/json", out.data(), out.size());
+        } else if (method == "GET" && path == "/api/ui") {
+            std::string out = htmlUi ? htmlUi->toDebugJson().dump() : "{\"loaded\":false}";
+            sendHttp(cs, 200, "application/json", out.data(), out.size());
+        } else if (method == "GET" && path == "/api/audio") {
+            std::string out = audioEngine ? audioEngine->toStatusJson().dump() : "{\"activeVoices\":0}";
             sendHttp(cs, 200, "application/json", out.data(), out.size());
         } else if (method == "GET" && path.rfind("/api/screenshot", 0) == 0) {
             std::lock_guard<std::mutex> reqLk(screenshotReqMtx);
