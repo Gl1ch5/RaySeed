@@ -22,6 +22,8 @@ layout(rgba16f, binding = 45) writeonly uniform image2D gNrdDiffIn;
 layout(rgba16f, binding = 46) writeonly uniform image2D gNrdSpecIn;
 layout(rgba32f, binding = 52) readonly  uniform image2D gRestirPrev;
 layout(rgba32f, binding = 53) writeonly uniform image2D gRestirCurr;
+layout(rgba16f, binding = 54) readonly  uniform image2D gRestirGeomPrev;
+layout(rgba16f, binding = 55) writeonly uniform image2D gRestirGeomCurr;
 
 float ignNoise(vec2 p, uint frame) {
     vec2 pf = p + 5.588238 * float(frame & 255u);
@@ -150,13 +152,14 @@ void evalDirectNEE(vec3 p, vec3 N, vec3 V, vec3 F0, float rough,
     }
 }
 
-// Primary-hit Direct NEE with Temporal ReSTIR DI (reservoir ping-pong via gRestirPrev/gRestirCurr)
-void evalDirectNEEPrimary(ivec2 px, ivec2 dims, uint frame,
+// Primary-hit Direct NEE with Temporal + Spatial ReSTIR DI & geometric disocclusion rejection
+void evalDirectNEEPrimary(ivec2 px, ivec2 dims, uint frame, float linearDist,
                           vec3 p, vec3 N, vec3 V, vec3 F0, float rough,
                           inout uint seed,
                           out vec3 outDiff, out vec3 outSpec) {
     outDiff = vec3(0.0);
     outSpec = vec3(0.0);
+    imageStore(gRestirGeomCurr, px, vec4(N, linearDist));
 
     vec3 sunDir = normalize(ubo.sunDir_intensity.xyz);
     vec3 sunRad = ubo.sunColor_fogDensity.rgb * ubo.sunDir_intensity.w;
@@ -252,43 +255,59 @@ void evalDirectNEEPrimary(ivec2 px, ivec2 dims, uint frame,
     float combW = winPHat * currW; // M_curr = 1.0 effective RIS sample
     float combM = 1.0;
 
-    // Step 2: Temporal reservoir reuse via motion-vector reprojection
+    // Step 2: Temporal + 4-neighbor spatial reservoir reuse with normal/depth disocclusion rejection
     if (frame > 0u) {
         vec2 mv = imageLoad(gMotionVec, px).xy;
         vec2 prevUv = (vec2(px) + 0.5) / vec2(dims) + mv;
         if (prevUv.x >= 0.0 && prevUv.x < 1.0 && prevUv.y >= 0.0 && prevUv.y < 1.0) {
-            ivec2 prevPx = clamp(ivec2(prevUv * vec2(dims)), ivec2(0), dims - ivec2(1));
-            vec4 prevRes = imageLoad(gRestirPrev, prevPx);
-            int prevIdx = int(prevRes.x + 0.5);
-            float prevW = prevRes.y;
-            float prevM = min(prevRes.z, 20.0);
-            if (prevIdx >= 0 && prevIdx < lCount && prevM > 0.0 && prevW > 0.0 && !isnan(prevW) && !isinf(prevW)) {
-                GpuLight plt = lights[prevIdx];
-                vec3 toL = plt.pos_radius.xyz - p;
-                float dist = length(toL);
-                if (dist < plt.pos_radius.w && dist > 0.05) {
-                    vec3 L = toL / dist;
-                    float lndl = max(dot(N, L), 0.0);
-                    if (lndl > 0.001) {
-                        float spotFactor = 1.0;
-                        if (plt.dir_type.w > 0.5) {
-                            spotFactor = smoothstep(plt.extra.y, plt.extra.x, dot(-L, normalize(plt.dir_type.xyz)));
-                        }
-                        if (spotFactor > 0.001) {
-                            float att = pow(clamp(1.0 - dist / plt.pos_radius.w, 0.0, 1.0), 2.0) / (1.0 + dist * dist * 0.35);
-                            vec3 rad = plt.color_intensity.rgb * plt.color_intensity.w * att * spotFactor;
-                            float pHatPrev = dot(rad, vec3(0.2126, 0.7152, 0.0722)) * lndl;
-                            if (pHatPrev > 1e-6) {
-                                float wPrev = pHatPrev * prevW * prevM;
-                                combW += wPrev;
-                                combM += prevM;
-                                if (rand01(seed) * combW < wPrev) {
-                                    winIdx = prevIdx;
-                                    winPHat = pHatPrev;
-                                    winRad = rad;
-                                    winL = L;
-                                    winDist = dist;
-                                    winNdl = lndl;
+            ivec2 basePrevPx = clamp(ivec2(prevUv * vec2(dims)), ivec2(0), dims - ivec2(1));
+            for (int tap = 0; tap < 5; ++tap) {
+                ivec2 samplePx = basePrevPx;
+                float mCap = 20.0;
+                if (tap > 0) {
+                    float ang = rand01(seed) * 6.2831853;
+                    float radPx = sqrt(rand01(seed)) * 10.0;
+                    samplePx = clamp(basePrevPx + ivec2(round(vec2(cos(ang), sin(ang)) * radPx)),
+                                     ivec2(0), dims - ivec2(1));
+                    mCap = 8.0; // softer weight for spatial neighbors
+                }
+                vec4 prevGeom = imageLoad(gRestirGeomPrev, samplePx);
+                if (prevGeom.w <= 0.0) continue;
+                if (dot(N, prevGeom.xyz) < 0.85) continue;
+                if (abs(linearDist - prevGeom.w) > max(linearDist, 0.1) * 0.12) continue;
+
+                vec4 prevRes = imageLoad(gRestirPrev, samplePx);
+                int prevIdx = int(prevRes.x + 0.5);
+                float prevW = prevRes.y;
+                float prevM = min(prevRes.z, mCap);
+                if (prevIdx >= 0 && prevIdx < lCount && prevM > 0.0 && prevW > 0.0 && !isnan(prevW) && !isinf(prevW)) {
+                    GpuLight plt = lights[prevIdx];
+                    vec3 toL = plt.pos_radius.xyz - p;
+                    float dist = length(toL);
+                    if (dist < plt.pos_radius.w && dist > 0.05) {
+                        vec3 L = toL / dist;
+                        float lndl = max(dot(N, L), 0.0);
+                        if (lndl > 0.001) {
+                            float spotFactor = 1.0;
+                            if (plt.dir_type.w > 0.5) {
+                                spotFactor = smoothstep(plt.extra.y, plt.extra.x, dot(-L, normalize(plt.dir_type.xyz)));
+                            }
+                            if (spotFactor > 0.001) {
+                                float att = pow(clamp(1.0 - dist / plt.pos_radius.w, 0.0, 1.0), 2.0) / (1.0 + dist * dist * 0.35);
+                                vec3 rad = plt.color_intensity.rgb * plt.color_intensity.w * att * spotFactor;
+                                float pHatPrev = dot(rad, vec3(0.2126, 0.7152, 0.0722)) * lndl;
+                                if (pHatPrev > 1e-6) {
+                                    float wPrev = pHatPrev * prevW * prevM;
+                                    combW += wPrev;
+                                    combM += prevM;
+                                    if (rand01(seed) * combW < wPrev) {
+                                        winIdx = prevIdx;
+                                        winPHat = pHatPrev;
+                                        winRad = rad;
+                                        winL = L;
+                                        winDist = dist;
+                                        winNdl = lndl;
+                                    }
                                 }
                             }
                         }
@@ -427,8 +446,9 @@ void main() {
         imageStore(imgHdrInput,  px, vec4(sampleHdri(rd), 1.0));
         imageStore(gSpecHitDist, px, vec4(MAX_DIST, 0.0, 0.0, 0.0));
         imageStore(gNrdDiffIn,   px, vec4(0.0));
-        imageStore(gNrdSpecIn,   px, vec4(0.0));
-        imageStore(gRestirCurr,  px, vec4(-1.0, 0.0, 0.0, 0.0));
+        imageStore(gNrdSpecIn,      px, vec4(0.0));
+        imageStore(gRestirCurr,     px, vec4(-1.0, 0.0, 0.0, 0.0));
+        imageStore(gRestirGeomCurr, px, vec4(0.0, 0.0, 0.0, -1.0));
         return;
     }
 
@@ -451,7 +471,7 @@ void main() {
     uint directSeed = hashU32(uint(px.x) * 1973u + uint(px.y) * 9277u + frame * 26699u + 911u);
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
     vec3 directDiff, directSpec;
-    evalDirectNEEPrimary(px, dims, frame, p, N, V, F0, rough, directSeed, directDiff, directSpec);
+    evalDirectNEEPrimary(px, dims, frame, linearDist, p, N, V, F0, rough, directSeed, directDiff, directSpec);
 
     float NdotV = clamp(dot(N, V), 0.0, 1.0);
     vec3 F = F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(1.0 - NdotV, 5.0);

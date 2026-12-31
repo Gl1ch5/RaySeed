@@ -352,6 +352,7 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
             ImGui::Text("AutoExposure: %5.2f ms", renderer.gpuMsAutoExp);
             ImGui::Text("PostProcess : %5.2f ms", renderer.gpuMsPost);
             ImGui::Text("Total GPU   : %5.2f ms", renderer.gpuMsTotal);
+            ImGui::Text("VRAM Alloc  : %5.1f MB", renderer.vramAllocatedMb());
         }
 
         if (ImGui::CollapsingHeader("Lighting, Sky & World", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -428,10 +429,29 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
             static int selIdx = 0;
             static std::string saveStatus;
             bool triggerSave = false;
+            // Viewport click-to-pick when editor overlay is open and click is outside ImGui windows
+            ImGuiIO& ioPick = ImGui::GetIO();
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ioPick.WantCaptureMouse &&
+                renderer.displayW > 0 && renderer.displayH > 0) {
+                float nx = (ioPick.MousePos.x / float(renderer.displayW)) * 2.0f - 1.0f;
+                float ny = 1.0f - (ioPick.MousePos.y / float(renderer.displayH)) * 2.0f;
+                float aspect = float(renderer.displayW) / float(renderer.displayH);
+                float tanHalf = std::tan(cam.fovDeg * 0.5f * 3.14159265f / 180.0f);
+                Vec3 fwd, right, up;
+                cam.getBasis(fwd, right, up);
+                Vec3 rd = normalize(fwd + right * (nx * aspect * tanHalf) + up * (ny * tanHalf));
+                RaycastHit rh{};
+                if (scene.raycast(cam.position, rd, 500.0f, 0xFFFFFFFFu, rh)) {
+                    std::lock_guard<std::mutex> lk(scene.mtx);
+                    for (int i = 0; i < int(scene.objects.size()); ++i) {
+                        if (scene.objects[i].id == rh.objectId) { selIdx = i; break; }
+                    }
+                }
+            }
             {
                 std::lock_guard<std::mutex> lk(scene.mtx);
                 int objCount = int(scene.objects.size());
-                ImGui::Text("Objects: %d / %zu", objCount, MAX_OBJECTS);
+                ImGui::Text("Objects: %d / %zu (click viewport to pick)", objCount, MAX_OBJECTS);
                 if (objCount > 0) {
                     if (selIdx < 0 || selIdx >= objCount) selIdx = 0;
                     const char* curLabel = scene.objects[selIdx].name.c_str();
@@ -445,6 +465,8 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
                         ImGui::EndCombo();
                     }
                     auto& obj = scene.objects[selIdx];
+                    if (!obj.sourceChunkPath.empty()) ImGui::Text("Chunk: %s", obj.sourceChunkPath.c_str());
+                    if (!obj.prefabPath.empty())      ImGui::Text("Prefab: %s", obj.prefabPath.c_str());
                     bool changed = false;
                     if (ImGui::Checkbox("Visible", &obj.visible)) { changed = true; scene.resetHistory = true; }
                     float pos[3] = {obj.position.x, obj.position.y, obj.position.z};
@@ -453,6 +475,7 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
                     if (ImGui::DragFloat3("Position", pos, 0.05f)) { obj.position = {pos[0], pos[1], pos[2]}; changed = true; }
                     if (ImGui::DragFloat3("Rotation", rot, 0.02f)) { obj.rotation = {rot[0], rot[1], rot[2]}; changed = true; }
                     if (ImGui::DragFloat3("Scale",    scl, 0.05f)) { obj.size     = {scl[0], scl[1], scl[2]}; changed = true; }
+                    if (ImGui::DragFloat("Max Draw Dist", &obj.maxDrawDist, 1.0f, 0.0f, 2000.0f, "%.0f m")) { changed = true; }
                     if (changed) { scene.dirty = true; scene.geometryDirty = true; }
                 }
             }
@@ -849,9 +872,14 @@ int main(int argc, char** argv) {
         return ok ? 0 : 1;
     }
 
+    EventBus eventBus;
+    InputActionMap inputMap;
 #ifndef RAYSEED_SHIPPING
     AgentServer server;
     server.addonHost = &addonHost;
+    server.eventBus = &eventBus;
+    server.inputMap = &inputMap;
+    server.vramAllocatedMb = renderer.vramAllocatedMb();
     int port = 7777;
     if (const char* p = std::getenv("RAYSEED_PORT")) {
         int pv = std::atoi(p);
@@ -1277,6 +1305,7 @@ int main(int argc, char** argv) {
             server.gpuMsAutoExp     = renderer.gpuMsAutoExp;
             server.gpuMsPost        = renderer.gpuMsPost;
             server.gpuMsTotal       = renderer.gpuMsTotal;
+            server.vramAllocatedMb  = renderer.vramAllocatedMb();
 #endif
         }
 

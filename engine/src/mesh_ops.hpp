@@ -1184,45 +1184,117 @@ inline ProcMesh polygonsToMesh(const std::vector<Polygon>& polys) {
     return m;
 }
 
+inline bool polyOverlapsAabb(const Polygon& p, const Vec3& bmin, const Vec3& bmax) {
+    Vec3 pmin(1e30f, 1e30f, 1e30f), pmax(-1e30f, -1e30f, -1e30f);
+    for (const auto& v : p.verts) {
+        pmin.x = std::min(pmin.x, v.x); pmin.y = std::min(pmin.y, v.y); pmin.z = std::min(pmin.z, v.z);
+        pmax.x = std::max(pmax.x, v.x); pmax.y = std::max(pmax.y, v.y); pmax.z = std::max(pmax.z, v.z);
+    }
+    return !(pmax.x < bmin.x || pmin.x > bmax.x ||
+             pmax.y < bmin.y || pmin.y > bmax.y ||
+             pmax.z < bmin.z || pmin.z > bmax.z);
+}
+
 inline ProcMesh booleanOp(const ProcMesh& aMesh, const ProcMesh& bMesh, const std::string& op) {
     auto pa = meshToPolygons(aMesh);
     auto pb = meshToPolygons(bMesh);
     if (pa.empty()) return (op == "union") ? bMesh : ProcMesh{};
     if (pb.empty()) return (op == "intersect") ? ProcMesh{} : aMesh;
 
-    Node a, b;
-    a.build(pa);
-    b.build(pb);
-    if (op == "union") {
-        a.clipTo(b);
-        b.clipTo(a);
-        b.invert();
-        b.clipTo(a);
-        b.invert();
-        std::vector<Polygon> bp; b.allPolygons(bp);
-        a.build(bp);
-    } else if (op == "subtract") {
-        a.invert();
-        a.clipTo(b);
-        b.clipTo(a);
-        b.invert();
-        b.clipTo(a);
-        b.invert();
-        std::vector<Polygon> bp; b.allPolygons(bp);
-        a.build(bp);
-        a.invert();
-    } else if (op == "intersect") {
-        a.invert();
-        b.clipTo(a);
-        b.invert();
-        a.clipTo(b);
-        b.clipTo(a);
-        std::vector<Polygon> bp; b.allPolygons(bp);
-        a.build(bp);
-        a.invert();
+    // Fast whole-mesh AABB reject
+    const float epsPad = 1e-3f;
+    Vec3 aMin = aMesh.aabbMin - Vec3(epsPad, epsPad, epsPad);
+    Vec3 aMax = aMesh.aabbMax + Vec3(epsPad, epsPad, epsPad);
+    Vec3 bMin = bMesh.aabbMin - Vec3(epsPad, epsPad, epsPad);
+    Vec3 bMax = bMesh.aabbMax + Vec3(epsPad, epsPad, epsPad);
+    bool aabbDisjoint = (aMax.x < bMin.x || aMin.x > bMax.x ||
+                         aMax.y < bMin.y || aMin.y > bMax.y ||
+                         aMax.z < bMin.z || aMin.z > bMax.z);
+    if (aabbDisjoint) {
+        if (op == "union") {
+            ProcMesh res = aMesh;
+            res.append(bMesh);
+            res.computeBounds();
+            return res;
+        }
+        if (op == "subtract") return aMesh;
+        return ProcMesh{};
     }
+
+    // Per-polygon AABB pre-filtering: only polygons overlapping the other operand's AABB enter BSP clipping
+    std::vector<Polygon> paHit, paPass, pbHit, pbPass;
+    paHit.reserve(pa.size());
+    pbHit.reserve(pb.size());
+    for (const auto& p : pa) {
+        if (polyOverlapsAabb(p, bMin, bMax)) paHit.push_back(p);
+        else paPass.push_back(p);
+    }
+    for (const auto& p : pb) {
+        if (polyOverlapsAabb(p, aMin, aMax)) pbHit.push_back(p);
+        else pbPass.push_back(p);
+    }
+
+    // Guard against O(N^2) stalls on heavily subdivided meshes
+    constexpr size_t MAX_CSG_POLYGONS = 6000;
+    if (paHit.size() + pbHit.size() > MAX_CSG_POLYGONS) {
+        if (op == "union") {
+            ProcMesh res = aMesh;
+            res.append(bMesh);
+            res.computeBounds();
+            return res;
+        }
+        return (op == "subtract") ? aMesh : ProcMesh{};
+    }
+
     std::vector<Polygon> out;
-    a.allPolygons(out);
+    if (!paHit.empty() && !pbHit.empty()) {
+        Node a, b;
+        a.build(paHit);
+        b.build(pbHit);
+        if (op == "union") {
+            a.clipTo(b);
+            b.clipTo(a);
+            b.invert();
+            b.clipTo(a);
+            b.invert();
+            std::vector<Polygon> bp; b.allPolygons(bp);
+            a.build(bp);
+        } else if (op == "subtract") {
+            a.invert();
+            a.clipTo(b);
+            b.clipTo(a);
+            b.invert();
+            b.clipTo(a);
+            b.invert();
+            std::vector<Polygon> bp; b.allPolygons(bp);
+            a.build(bp);
+            a.invert();
+        } else if (op == "intersect") {
+            a.invert();
+            b.clipTo(a);
+            b.invert();
+            a.clipTo(b);
+            b.clipTo(a);
+            std::vector<Polygon> bp; b.allPolygons(bp);
+            a.build(bp);
+            a.invert();
+        }
+        a.allPolygons(out);
+    } else {
+        if (op == "union") {
+            out.insert(out.end(), paHit.begin(), paHit.end());
+            out.insert(out.end(), pbHit.begin(), pbHit.end());
+        } else if (op == "subtract") {
+            out.insert(out.end(), paHit.begin(), paHit.end());
+        }
+    }
+
+    if (op == "union") {
+        out.insert(out.end(), paPass.begin(), paPass.end());
+        out.insert(out.end(), pbPass.begin(), pbPass.end());
+    } else if (op == "subtract") {
+        out.insert(out.end(), paPass.begin(), paPass.end());
+    }
     return polygonsToMesh(out);
 }
 

@@ -38,6 +38,7 @@ cat > "$TMP_DIR/unit_tests.cpp" << 'EOF'
 #include "math_types.hpp"
 #include "json_lite.hpp"
 #include "scene.hpp"
+#include "event_input.hpp"
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -442,14 +443,65 @@ int main() {
             }
         }
         assert(foundAnchor && foundPole);
-        // Verify compact toJson() emits prefab reference instead of duplicating child objects
-        std::string serialized = msc2.toJson().dump();
-        assert(serialized.find("\"prefab\"") != std::string::npos);
-        assert(serialized.find("rayseed_test_prefab.json") != std::string::npos);
-        assert(serialized.find("\"street\"") != std::string::npos);
+        // Verify modular toJson() preserves "includes" without duplicating chunk-owned objects,
+        // while flattened toJson(true) emits the prefab reference cleanly
+        std::string modularJson = msc2.toJson(false).dump();
+        assert(modularJson.find("\"includes\"") != std::string::npos);
+        assert(modularJson.find("rayseed_test_chunk.json") != std::string::npos);
+        assert(modularJson.find("\"lamp_inst\"") == std::string::npos);
+        std::string flatJson = msc2.toJson(true).dump();
+        assert(flatJson.find("\"prefab\"") != std::string::npos);
+        assert(flatJson.find("rayseed_test_prefab.json") != std::string::npos);
+        assert(flatJson.find("\"street\"") != std::string::npos);
         std::remove(prefPath.c_str());
         std::remove(chunkPath.c_str());
         std::remove(mainScenePath.c_str());
+    }
+
+    // Wave 3 tests: EventBus, InputActionMap, distance culling (maxDrawDist)
+    {
+        EventBus bus;
+        int hits = 0;
+        uint64_t sid = bus.subscribe("door.open", [&](const BusEvent& ev) {
+            if (ev.payloadJson.find("42") != std::string::npos) hits++;
+        });
+        uint64_t seq = bus.emit("door.open", "{\"id\":42}");
+        assert(seq == 1 && hits == 1);
+        auto rec = bus.recent(0, "door.open");
+        assert(rec.size() == 1 && rec[0].seq == 1);
+        assert(bus.unsubscribe(sid));
+        bus.emit("door.open", "{\"id\":42}");
+        assert(hits == 1);
+
+        InputActionMap imap;
+        imap.bindAction("vehicle", "boost", 'B');
+        imap.setContext("vehicle");
+        imap.beginFrame();
+        imap.setKeyState('B', true);
+        assert(imap.isActionDown("boost") && imap.wasActionPressed("boost"));
+        imap.beginFrame();
+        assert(imap.isActionDown("boost") && !imap.wasActionPressed("boost"));
+        imap.setKeyState('W', true); // falls back to "default" context
+        assert(imap.getAxis("move_forward", "move_backward") > 0.5f);
+
+        Scene cullSc;
+        cullSc.camera.position = {0, 0, 0};
+        ObjectDef farObj;
+        farObj.id = cullSc.nextObjectId++;
+        farObj.name = "far_prop";
+        farObj.type = "box";
+        farObj.position = {0, 0, -50};
+        farObj.size = {1, 1, 1};
+        farObj.maxDrawDist = 20.0f;
+        cullSc.objects.push_back(farObj);
+        std::vector<GpuObject> cobjs; std::vector<GpuMaterial> cmats;
+        std::vector<GpuLight> clts; std::vector<GpuBvhNode> cbvh;
+        CameraDef ccam{}; EnvironmentDef cenv{};
+        cullSc.packGpuBuffers(cobjs, cmats, clts, cbvh, ccam, cenv);
+        assert(cobjs.empty());
+        cullSc.objects[0].maxDrawDist = 100.0f;
+        cullSc.packGpuBuffers(cobjs, cmats, clts, cbvh, ccam, cenv);
+        assert(cobjs.size() == 1);
     }
 
     std::cout << "  OK: All C++ unit tests passed (objects=" << objs.size()
@@ -659,11 +711,23 @@ try:
     assert pf_resp.get("ok") is True and pf_resp.get("id", 0) > 0, pf_resp
     os.remove(prefab_tmp)
 
-    objs_list = get_json("/api/objects")
+    objs_list = get_json("/api/objects?full=1")
     objs_arr = objs_list if isinstance(objs_list, list) else objs_list.get("objects", [])
-    names = [o["name"] for o in objs_arr]
-    assert "api_sculpted" in names and "api_pf" in names and "api_pf/top" in names, names
-    print("  OK: 4-layer fallback honesty, albedo AOV invariance & universal + Wave 2 HTTP API verified!")
+    by_name = {o["name"]: o for o in objs_arr}
+    assert "api_sculpted" in by_name and "api_pf" in by_name and "api_pf/top" in by_name, list(by_name.keys())
+    assert by_name["api_sculpted"].get("components", {}).get("health", {}).get("hp") == 100, by_name["api_sculpted"]
+
+    # Verify Wave 3 HTTP API: EventBus, InputActionMap & VRAM telemetry
+    assert post_cmd({"action": "emitEvent", "topic": "quest.start", "payload": {"id": 7}}).get("ok") is True
+    evs = get_json("/api/events?topic=quest.start")
+    assert isinstance(evs, list) and len(evs) >= 1 and evs[-1]["payload"]["id"] == 7, evs
+    assert post_cmd({"action": "setInputContext", "context": "vehicle"}).get("ok") is True
+    assert post_cmd({"action": "bindAction", "context": "vehicle", "name": "handbrake", "key": 32}).get("ok") is True
+    inp = get_json("/api/input")
+    assert inp.get("activeContext") == "vehicle", inp
+    st2 = get_json("/api/state")
+    assert st2.get("vramAllocatedMb", 0) > 0 and st2.get("inputContext") == "vehicle", st2
+    print("  OK: 4-layer fallback honesty, albedo AOV invariance & universal + Wave 2/3 HTTP API verified!")
 finally:
     proc.send_signal(signal.SIGTERM)
     assert proc.wait(timeout=10) == 0

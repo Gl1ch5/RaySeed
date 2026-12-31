@@ -40,6 +40,7 @@ struct GpuImage {
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     uint32_t width = 0;
     uint32_t height = 0;
+    VkDeviceSize allocBytes = 0;
 };
 
 struct GpuBuffer {
@@ -47,6 +48,7 @@ struct GpuBuffer {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     void* mapped = nullptr;
     VkDeviceSize size = 0;
+    VkDeviceSize allocBytes = 0;
 };
 
 struct RendererInitOptions {
@@ -150,9 +152,12 @@ public:
     bool gpuTimingsValid = false;
     float gpuMsGBuffer = 0.0f, gpuMsPathTrace = 0.0f, gpuMsReconstruct = 0.0f;
     float gpuMsAutoExp = 0.0f, gpuMsPost = 0.0f, gpuMsTotal = 0.0f;
+    uint64_t vramAllocatedBytes = 0;
+    float vramAllocatedMb() const { return float(double(vramAllocatedBytes) / (1024.0 * 1024.0)); }
     GpuImage imgHistRefl[2];
     GpuImage imgTaaHist[2];
     GpuImage imgRestirRes[2];
+    GpuImage imgRestirGeom[2];
     GpuImage imgHdrInput;
     GpuImage gRrAlbedo;
     GpuImage gRrSpecAlbedo;
@@ -270,6 +275,8 @@ public:
         if (vk.vkAllocateMemory(device, &ai, nullptr, &buf.memory) != VK_SUCCESS) return false;
         vk.vkBindBufferMemory(device, buf.buffer, buf.memory, 0);
         buf.size = sz;
+        buf.allocBytes = mr.size;
+        vramAllocatedBytes += uint64_t(mr.size);
         if (mapIt) {
             vk.vkMapMemory(device, buf.memory, 0, sz, 0, &buf.mapped);
         }
@@ -279,7 +286,12 @@ public:
     void destroyBuffer(GpuBuffer& buf) {
         if (buf.mapped) { vk.vkUnmapMemory(device, buf.memory); buf.mapped = nullptr; }
         if (buf.buffer) { vk.vkDestroyBuffer(device, buf.buffer, nullptr); buf.buffer = VK_NULL_HANDLE; }
-        if (buf.memory) { vk.vkFreeMemory(device, buf.memory, nullptr); buf.memory = VK_NULL_HANDLE; }
+        if (buf.memory) {
+            vk.vkFreeMemory(device, buf.memory, nullptr);
+            buf.memory = VK_NULL_HANDLE;
+            vramAllocatedBytes = (vramAllocatedBytes >= uint64_t(buf.allocBytes)) ? (vramAllocatedBytes - uint64_t(buf.allocBytes)) : 0;
+            buf.allocBytes = 0;
+        }
     }
 
     bool createImage2D(GpuImage& img, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage) {
@@ -313,6 +325,8 @@ public:
         img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
         img.width = w;
         img.height = h;
+        img.allocBytes = mr.size;
+        vramAllocatedBytes += uint64_t(mr.size);
         return true;
     }
 
@@ -323,7 +337,12 @@ public:
     void destroyImage(GpuImage& img) {
         if (img.view) { vk.vkDestroyImageView(device, img.view, nullptr); img.view = VK_NULL_HANDLE; }
         if (img.image) { vk.vkDestroyImage(device, img.image, nullptr); img.image = VK_NULL_HANDLE; }
-        if (img.memory) { vk.vkFreeMemory(device, img.memory, nullptr); img.memory = VK_NULL_HANDLE; }
+        if (img.memory) {
+            vk.vkFreeMemory(device, img.memory, nullptr);
+            img.memory = VK_NULL_HANDLE;
+            vramAllocatedBytes = (vramAllocatedBytes >= uint64_t(img.allocBytes)) ? (vramAllocatedBytes - uint64_t(img.allocBytes)) : 0;
+            img.allocBytes = 0;
+        }
         img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
 
@@ -1855,8 +1874,10 @@ public:
         createStorageImage(imgHistRefl[1], renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(imgTaaHist[0],  renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(imgTaaHist[1],  renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(imgRestirRes[0],renderW, renderH, VK_FORMAT_R32G32B32A32_SFLOAT);
-        createStorageImage(imgRestirRes[1],renderW, renderH, VK_FORMAT_R32G32B32A32_SFLOAT);
+        createStorageImage(imgRestirRes[0], renderW, renderH, VK_FORMAT_R32G32B32A32_SFLOAT);
+        createStorageImage(imgRestirRes[1], renderW, renderH, VK_FORMAT_R32G32B32A32_SFLOAT);
+        createStorageImage(imgRestirGeom[0],renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgRestirGeom[1],renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(imgHdrInput,    renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(gRrAlbedo,      renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(gRrSpecAlbedo,  renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
@@ -1886,6 +1907,8 @@ public:
         destroyImage(imgTaaHist[1]);
         destroyImage(imgRestirRes[0]);
         destroyImage(imgRestirRes[1]);
+        destroyImage(imgRestirGeom[0]);
+        destroyImage(imgRestirGeom[1]);
         destroyImage(imgHdrInput);
         destroyImage(gRrAlbedo);
         destroyImage(gRrSpecAlbedo);
@@ -1949,7 +1972,7 @@ public:
         bindings.push_back({40, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         bindings.push_back({41, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         bindings.push_back({42, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
-        for (uint32_t i = 43; i <= 53; ++i) {
+        for (uint32_t i = 43; i <= 55; ++i) {
             bindings.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         }
 
@@ -1966,7 +1989,7 @@ public:
         std::vector<VkDescriptorPoolSize> sizes = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 84},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 104},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 112},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 28}
         };
         if (hwRtSupported) {
@@ -2001,7 +2024,7 @@ public:
                 {bvhBuf.buffer, 0, bvhBuf.size}
             };
 
-            VkImageView imgViews[33] = {
+            VkImageView imgViews[35] = {
                 gAlbedoMetal.view, gNormalRough.view, gWorldPosDepth.view, gEmissiveCoat.view, // 4..7
                 imgDummy.view, imgDummy.view, imgDummy.view,                                   // 8..10 (unused)
                 gDepth.view, gMotionVec.view, gReactiveMask.view, imgDummy.view,               // 11..14
@@ -2011,11 +2034,12 @@ public:
                 gRrAlbedo.view, gRrSpecAlbedo.view, gRrNormals.view, gRrRoughness.view, gSpecHitDist.view, // 29..33
                 gNrdViewZ.view, gNrdNormalRough.view, gNrdDiffIn.view, gNrdSpecIn.view, gNrdDiffOut.view, gNrdSpecOut.view, // 43..48
                 imgTaaHist[inIdx].view, imgTaaHist[outIdx].view, imgPreWarp.view,              // 49..51
-                imgRestirRes[inIdx].view, imgRestirRes[outIdx].view                            // 52..53
+                imgRestirRes[inIdx].view, imgRestirRes[outIdx].view,                           // 52..53
+                imgRestirGeom[inIdx].view, imgRestirGeom[outIdx].view                          // 54..55
             };
-            uint32_t imgBindings[33] = {4,5,6,7, 8,9,10, 11,12,13,14, 15, 17,18, 21,22,23, 29,30,31,32,33, 43,44,45,46,47,48, 49,50,51, 52,53};
-            VkDescriptorImageInfo iInfos[33]{};
-            for (int i = 0; i < 33; ++i) iInfos[i] = {VK_NULL_HANDLE, imgViews[i], VK_IMAGE_LAYOUT_GENERAL};
+            uint32_t imgBindings[35] = {4,5,6,7, 8,9,10, 11,12,13,14, 15, 17,18, 21,22,23, 29,30,31,32,33, 43,44,45,46,47,48, 49,50,51, 52,53, 54,55};
+            VkDescriptorImageInfo iInfos[35]{};
+            for (int i = 0; i < 35; ++i) iInfos[i] = {VK_NULL_HANDLE, imgViews[i], VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo hdriInfo{hdriSampler, imgHdri.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorImageInfo pbrInfos[3] = {
                 {pbrSampler, imgPbrAlbedo.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -2023,7 +2047,7 @@ public:
                 {pbrSampler, imgPbrRough.view,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
             };
 
-            std::vector<VkWriteDescriptorSet> writes(hwRtSupported ? 53 : 51);
+            std::vector<VkWriteDescriptorSet> writes(hwRtSupported ? 55 : 53);
             uint32_t wi = 0;
             uint32_t bufBindings[5] = {0, 1, 2, 3, 28};
             for (int i = 0; i < 5; ++i) {
@@ -2035,7 +2059,7 @@ public:
                 writes[wi].pBufferInfo = &bInfos[i];
                 wi++;
             }
-            for (int i = 0; i < 33; ++i) {
+            for (int i = 0; i < 35; ++i) {
                 writes[wi].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 writes[wi].dstSet = descSets[p];
                 writes[wi].dstBinding = imgBindings[i];
@@ -2463,7 +2487,8 @@ public:
         ensureGeneral(imgHdrInput);    ensureGeneral(imgHdrOutput);
         ensureGeneral(imgHud);         ensureGeneral(imgFinal);
         ensureGeneral(imgTaaHist[0]);  ensureGeneral(imgTaaHist[1]);
-        ensureGeneral(imgRestirRes[0]);ensureGeneral(imgRestirRes[1]);
+        ensureGeneral(imgRestirRes[0]); ensureGeneral(imgRestirRes[1]);
+        ensureGeneral(imgRestirGeom[0]);ensureGeneral(imgRestirGeom[1]);
         ensureGeneral(imgPreWarp);
         ensureGeneral(gRrAlbedo);      ensureGeneral(gRrSpecAlbedo);
         ensureGeneral(gRrNormals);     ensureGeneral(gRrRoughness);

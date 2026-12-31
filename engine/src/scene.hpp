@@ -55,6 +55,8 @@ struct ObjectDef {
     uint32_t layerMask = 0xFFFFFFFFu;
     std::string prefabPath;
     std::string procSpecJson;
+    std::string sourceChunkPath;
+    float maxDrawDist = 0.0f; // 0 = unlimited; >0 enables distance culling in packGpuBuffers
     std::vector<std::string> tags;
     std::unordered_map<std::string, std::string> components;
     Vec3 prevWorldPos{0, 0, 0};
@@ -178,6 +180,7 @@ public:
     std::vector<Vec4> meshUvs;
     std::vector<uint32_t> meshIndices;
     std::string sceneBaseDir;
+    std::vector<std::string> loadedIncludes;
     mutable std::mutex mtx;
 
     static std::string dirOfPath(const std::string& p) {
@@ -340,6 +343,7 @@ public:
         o.solid = jo["solid"].asBool(true);
         o.visible = jo["visible"].asBool(true);
         if (jo.has("layerMask")) o.layerMask = uint32_t(jo["layerMask"].asInt(-1));
+        if (jo.has("maxDrawDist")) o.maxDrawDist = std::max(0.0f, jo["maxDrawDist"].asFloat(0.0f));
         if (jo.has("tags") && jo["tags"].isArray()) {
             for (const auto& jt : jo["tags"].aval) {
                 std::string ts = jt.asStr("");
@@ -572,12 +576,13 @@ public:
         return true;
     }
 
-    void applySceneChunkLocked(const Json& chunk, const std::string& baseDir, int depth = 0) {
+    void applySceneChunkLocked(const Json& chunk, const std::string& baseDir, int depth = 0, const std::string& chunkTag = "") {
         if (depth > 8 || !chunk.isObject()) return;
         if (chunk.has("includes") && chunk["includes"].isArray()) {
             for (const auto& inc : chunk["includes"].aval) {
                 std::string rel = inc.asStr("");
                 if (rel.empty()) continue;
+                if (depth == 0) loadedIncludes.push_back(rel);
                 std::string resolved = resolveRelPath(baseDir, rel);
                 std::ifstream inf(resolved);
                 if (!inf.is_open()) {
@@ -587,7 +592,7 @@ public:
                 std::stringstream iss; iss << inf.rdbuf();
                 try {
                     Json sub = Json::parse(iss.str());
-                    applySceneChunkLocked(sub, dirOfPath(resolved), depth + 1);
+                    applySceneChunkLocked(sub, dirOfPath(resolved), depth + 1, rel);
                 } catch (const std::exception& e) {
                     std::cerr << "[RaySeed] Failed parsing include " << rel << ": " << e.what() << "\n";
                 }
@@ -644,6 +649,7 @@ public:
         if (chunk["objects"].isArray()) {
             for (const auto& jo : chunk["objects"].aval) {
                 if (objects.size() >= MAX_OBJECTS) break;
+                size_t beforeCount = objects.size();
                 if (jo.has("prefab") && !jo["prefab"].asStr("").empty()) {
                     uint32_t rootId = 0;
                     std::string perr;
@@ -657,6 +663,11 @@ public:
                         objects.push_back(std::move(o));
                     } else {
                         std::cerr << "[RaySeed] Skipping invalid scene object: " << oerr << "\n";
+                    }
+                }
+                if (!chunkTag.empty()) {
+                    for (size_t idx = beforeCount; idx < objects.size(); ++idx) {
+                        objects[idx].sourceChunkPath = chunkTag;
                     }
                 }
             }
@@ -695,8 +706,9 @@ public:
 
         objects.clear();
         lights.clear();
+        loadedIncludes.clear();
 
-        applySceneChunkLocked(root, sceneBaseDir, 0);
+        applySceneChunkLocked(root, sceneBaseDir, 0, "");
 
         // Resolve deferred parent names across all loaded objects & includes
         for (auto& o : objects) {
@@ -1134,10 +1146,15 @@ public:
         return true;
     }
 
-    Json toJson() const {
+    Json toJson(bool includeChunkObjects = false) const {
         std::lock_guard<std::mutex> lock(mtx);
         Json root = Json::object();
         root["title"] = Json(title);
+        if (!loadedIncludes.empty() && !includeChunkObjects) {
+            Json jinc = Json::array();
+            for (const auto& inc : loadedIncludes) jinc.push(Json(inc));
+            root["includes"] = jinc;
+        }
 
         Json jc = Json::object();
         jc["position"] = vec3ToJson(camera.position);
@@ -1194,6 +1211,7 @@ public:
 
         Json jobjs = Json::array();
         for (const auto& o : objects) {
+            if (!includeChunkObjects && !o.sourceChunkPath.empty()) continue;
             // If this object belongs to a prefab anchor, skip emitting its expanded children separately
             if (o.parentId != 0) {
                 const ObjectDef* p = findObjectByIdLocked(o.parentId);
@@ -1217,6 +1235,7 @@ public:
             if (!o.solid) jo["solid"] = Json(false);
             if (!o.visible) jo["visible"] = Json(false);
             if (o.layerMask != 0xFFFFFFFFu) jo["layerMask"] = Json(int(o.layerMask));
+            if (o.maxDrawDist > 0.0f) jo["maxDrawDist"] = Json(o.maxDrawDist);
             if (o.parentId != 0) {
                 if (const ObjectDef* p = findObjectByIdLocked(o.parentId)) {
                     jo["parent"] = Json(p->name);
@@ -1324,6 +1343,7 @@ public:
             if (o.isGroupAnchor || !isObjectEffectivelyVisibleLocked(o)) continue;
             Vec3 wPos, wRot, wSize;
             computeWorldTransformLocked(o, wPos, wRot, wSize);
+            if (o.maxDrawDist > 0.0f && length(wPos - camera.position) > o.maxDrawDist) continue;
             int pType = primTypeToInt(o.type);
             GpuObject go{};
             go.pos_type = Vec4(wPos, float(pType));

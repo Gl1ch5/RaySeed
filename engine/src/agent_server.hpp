@@ -16,6 +16,7 @@
 
 #include "json_lite.hpp"
 #include "scene.hpp"
+#include "event_input.hpp"
 #include "addon_host.hpp"
 #include <algorithm>
 #include <atomic>
@@ -103,6 +104,9 @@ public:
     std::atomic<bool> gpuTimingsValid{false};
     std::atomic<float> gpuMsGBuffer{0.0f}, gpuMsPathTrace{0.0f}, gpuMsReconstruct{0.0f};
     std::atomic<float> gpuMsAutoExp{0.0f}, gpuMsPost{0.0f}, gpuMsTotal{0.0f};
+    std::atomic<float> vramAllocatedMb{0.0f};
+    EventBus* eventBus = nullptr;
+    InputActionMap* inputMap = nullptr;
     std::atomic<uint32_t> renderW{1280}, renderH{720}, displayW{1280}, displayH{720};
     std::atomic<int> dlssMode{1}, reflexMode{2}, reconstructMode{int(ReconstructMode::Svgf)}, effectiveReconstructMode{int(ReconstructMode::Svgf)}, fallbackReasonCode{0}, rrPreset{0}, ptSpp{1}, ptBounces{2};
     std::atomic<bool> paused{false};
@@ -679,6 +683,34 @@ private:
             ok["triangles"] = Json(int(pm.indices.size() / 3));
             return ok.dump();
         }
+        if (act == "emitEvent" && self->eventBus) {
+            std::string topic = cmd["topic"].asStr("");
+            if (topic.empty()) {
+                Json err = Json::object(); err["ok"] = Json(false); err["error"] = Json("Missing topic");
+                return err.dump();
+            }
+            std::string payload = cmd.has("payload") ? cmd["payload"].dump() : "{}";
+            uint64_t seq = self->eventBus->emit(topic, payload);
+            ok["seq"] = Json(int(seq));
+            return ok.dump();
+        }
+        if (act == "setInputContext" && self->inputMap) {
+            std::string ctx = cmd["context"].asStr("default");
+            self->inputMap->setContext(ctx);
+            ok["context"] = Json(self->inputMap->getContext());
+            return ok.dump();
+        }
+        if (act == "bindAction" && self->inputMap) {
+            std::string ctx = cmd["context"].asStr("default");
+            std::string action = cmd["name"].asStr(cmd["actionName"].asStr(""));
+            int keyCode = cmd["key"].asInt(0);
+            if (action.empty() || keyCode <= 0) {
+                Json err = Json::object(); err["ok"] = Json(false); err["error"] = Json("Missing name or key");
+                return err.dump();
+            }
+            self->inputMap->bindAction(ctx, action, keyCode);
+            return ok.dump();
+        }
         if (act == "remove" && self->scene) {
             std::lock_guard<std::mutex> lk(self->scene->mtx);
             std::string name = cmd["name"].asStr("");
@@ -925,6 +957,8 @@ private:
             timings["PostProcess"]  = Json(gpuMsPost.load());
             timings["Total"]        = Json(gpuMsTotal.load());
             st["gpuPassTimingsMs"]  = timings;
+            st["vramAllocatedMb"]   = Json(vramAllocatedMb.load());
+            if (inputMap) st["inputContext"] = Json(inputMap->getContext());
             if (scene) {
                 std::lock_guard<std::mutex> lk(scene->mtx);
                 st["title"] = Json(scene->title);
@@ -936,7 +970,8 @@ private:
             }
             std::string out = st.dump();
             sendHttp(cs, 200, "application/json", out.data(), out.size());
-        } else if (method == "GET" && path == "/api/objects") {
+        } else if (method == "GET" && (path == "/api/objects" || path.rfind("/api/objects?", 0) == 0)) {
+            bool full = (path.find("full=1") != std::string::npos || path.find("full=true") != std::string::npos);
             Json arr = Json::array();
             if (scene) {
                 std::lock_guard<std::mutex> lk(scene->mtx);
@@ -953,10 +988,54 @@ private:
                         for (const auto& t : o.tags) jt.push(Json(t));
                         jo["tags"] = jt;
                     }
+                    if (full) {
+                        jo["size"] = vec3ToJson(o.size);
+                        jo["rotation"] = vec3ToJson(o.rotation);
+                        if (o.maxDrawDist > 0.0f) jo["maxDrawDist"] = Json(o.maxDrawDist);
+                        if (!o.sourceChunkPath.empty()) jo["sourceChunk"] = Json(o.sourceChunkPath);
+                        if (!o.procSpecJson.empty()) {
+                            try { jo["procSpec"] = Json::parse(o.procSpecJson); } catch (...) {}
+                        }
+                        if (!o.components.empty()) {
+                            Json jc = Json::object();
+                            for (const auto& kv : o.components) {
+                                try { jc[kv.first] = Json::parse(kv.second); }
+                                catch (...) { jc[kv.first] = Json(kv.second); }
+                            }
+                            jo["components"] = jc;
+                        }
+                    }
                     arr.push(jo);
                 }
             }
             std::string out = arr.dump();
+            sendHttp(cs, 200, "application/json", out.data(), out.size());
+        } else if (method == "GET" && (path == "/api/events" || path.rfind("/api/events?", 0) == 0)) {
+            uint64_t sinceSeq = 0;
+            std::string topic;
+            size_t sq = path.find("since=");
+            if (sq != std::string::npos) sinceSeq = uint64_t(std::strtoull(path.c_str() + sq + 6, nullptr, 10));
+            size_t tq = path.find("topic=");
+            if (tq != std::string::npos) {
+                topic = path.substr(tq + 6);
+                size_t amp = topic.find('&');
+                if (amp != std::string::npos) topic = topic.substr(0, amp);
+            }
+            Json arr = Json::array();
+            if (eventBus) {
+                for (const auto& ev : eventBus->recent(sinceSeq, topic)) {
+                    Json je = Json::object();
+                    je["seq"] = Json(int(ev.seq));
+                    je["topic"] = Json(ev.topic);
+                    try { je["payload"] = Json::parse(ev.payloadJson); }
+                    catch (...) { je["payload"] = Json(ev.payloadJson); }
+                    arr.push(je);
+                }
+            }
+            std::string out = arr.dump();
+            sendHttp(cs, 200, "application/json", out.data(), out.size());
+        } else if (method == "GET" && path == "/api/input") {
+            std::string out = inputMap ? inputMap->toJson().dump() : "{}";
             sendHttp(cs, 200, "application/json", out.data(), out.size());
         } else if (method == "GET" && path.rfind("/api/screenshot", 0) == 0) {
             std::lock_guard<std::mutex> reqLk(screenshotReqMtx);
