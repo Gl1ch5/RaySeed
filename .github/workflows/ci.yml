@@ -115,8 +115,10 @@ jobs:
             glslang-tools spirv-tools libvulkan1 mesa-vulkan-drivers
 
       - name: Install DirectXShaderCompiler (dxc) for Linux
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          DXC_URL=$(curl -sL https://api.github.com/repos/microsoft/DirectXShaderCompiler/releases/latest \
+          DXC_URL=$(curl -sL -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/microsoft/DirectXShaderCompiler/releases/latest \
             | python3 -c 'import sys,json; rel=json.load(sys.stdin); print(next(a["browser_download_url"] for a in rel["assets"] if "linux_dxc" in a["name"] and a["name"].endswith(".tar.gz")))')
           echo "Downloading $DXC_URL"
           curl -sL "$DXC_URL" -o /tmp/dxc.tar.gz

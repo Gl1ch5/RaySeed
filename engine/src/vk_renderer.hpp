@@ -2658,9 +2658,6 @@ public:
             VkDeviceSize need = std::max<VkDeviceSize>(sizeof(uint32_t) * 6, VkDeviceSize(indices.size()) * sizeof(uint32_t));
             if (swMeshIndexBuf.size < need) {
                 destroyBuffer(swMeshIndexBuf);
-        destroyBuffer(rasterVB);
-        destroyBuffer(rasterIB);
-        if (rasterRenderPass) { vk.vkDestroyRenderPass(device, rasterRenderPass, nullptr); rasterRenderPass = VK_NULL_HANDLE; }
                 createBuffer(swMeshIndexBuf, need, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hostProps);
             }
             std::memcpy(swMeshIndexBuf.mapped, indices.data(), indices.size() * sizeof(uint32_t));
@@ -3800,6 +3797,9 @@ public:
         destroyBuffer(swMeshNormalBuf);
         destroyBuffer(swMeshUvBuf);
         destroyBuffer(swMeshIndexBuf);
+        destroyBuffer(rasterVB);
+        destroyBuffer(rasterIB);
+        if (rasterRenderPass) { vk.vkDestroyRenderPass(device, rasterRenderPass, nullptr); rasterRenderPass = VK_NULL_HANDLE; }
 #ifdef _WIN32
         destroySwapchainViewsAndFramebuffers();
         if (imguiRenderPass) vk.vkDestroyRenderPass(device, imguiRenderPass, nullptr);
