@@ -354,18 +354,47 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
             }
 
             const char* lightModes[] = {
-                "Path Tracing (RT GI + Refl)",
+                "Path Tracing (Full RT)",
+                "Hybrid RTX (Cyberpunk Raster + RT)",
                 "Screen-Space (GTAO + SSR + SSGI)",
                 "Raster Only (Direct + Sky)"
             };
-            if (ImGui::Combo("Lighting Mode", &renderer.lightingMode, lightModes, 3)) {
+            if (ImGui::Combo("Lighting Mode", &renderer.lightingMode, lightModes, 4)) {
                 renderer.restirResetPending = true;
                 renderer.dlssResetPending = true;
                 renderer.nrdResetPending = true;
                 renderer.taaResetPending = true;
             }
             if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Instant A/B comparison:\n0: Full multi-bounce Path Tracing\n1: Raster + Screen-Space GTAO, SSR & SSGI (no RT bounces)\n2: Raster Direct + flat sky ambient/skybox only");
+                ImGui::SetTooltip("Instant A/B comparison:\n0: Full multi-bounce Path Tracing (RT primary + bounces)\n1: Cyberpunk-style Hybrid RTX (Hardware Raster G-Buffer + selective 1-bounce RT)\n2: Screen-Space GTAO, SSR & SSGI (no RT bounces)\n3: Raster Direct + flat sky ambient/skybox only");
+            }
+            if (renderer.lightingMode == 1) {
+                ImGui::Indent(12.0f);
+                const char* hybridPresets[] = {
+                    "Medium (RTAO + Sky)",
+                    "Ultra (0.5 rpp 1-Bounce GI)",
+                    "Psycho (1 rpp 1-Bounce GI)"
+                };
+                if (ImGui::Combo("Hybrid GI Preset", &renderer.hybridPreset, hybridPresets, 3)) {
+                    renderer.dlssResetPending = true;
+                    renderer.nrdResetPending = true;
+                }
+                if (ImGui::Checkbox("RT Shadows", &renderer.hybridRtShadows)) {
+                    renderer.dlssResetPending = true;
+                    renderer.nrdResetPending = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Checkbox("RT Reflections", &renderer.hybridRtRefl)) {
+                    renderer.dlssResetPending = true;
+                    renderer.nrdResetPending = true;
+                }
+                if (renderer.hybridRtRefl) {
+                    ImGui::SliderFloat("Refl Roughness Cutoff", &renderer.hybridRoughCutoff, 0.10f, 0.95f, "%.2f");
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Surfaces smoother than this trace 1-bounce RT reflections; rougher surfaces use fast SSR/sky fallback.");
+                    }
+                }
+                ImGui::Unindent(12.0f);
             }
             int spp = renderer.ptSpp;
             if (ImGui::SliderInt("SPP", &spp, 1, 8)) renderer.setPtSpp(spp);

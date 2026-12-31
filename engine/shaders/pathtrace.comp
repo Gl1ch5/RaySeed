@@ -416,7 +416,7 @@ void evalDirectNEE(vec3 p, vec3 N, vec3 V, vec3 F0, float rough,
 
 // Primary-hit Direct NEE with Temporal + Spatial ReSTIR DI (RTXDI-aligned: Z-motion depth check, permutation sampling, DLSS-RR decorrelation)
 void evalDirectNEEPrimary(ivec2 px, ivec2 dims, uint frame, float viewZ, float expectedPrevZ,
-                          bool restirDiEnabled, bool restirReset, bool dlssRrActive,
+                          bool restirDiEnabled, bool restirReset, bool dlssRrActive, bool rtShadows,
                           vec3 p, vec3 N, vec3 V, vec3 F0, float rough,
                           inout uint seed,
                           out vec3 outDiff, out vec3 outSpec) {
@@ -429,7 +429,7 @@ void evalDirectNEEPrimary(ivec2 px, ivec2 dims, uint frame, float viewZ, float e
     float NdotV = max(dot(N, V), 0.001);
     float ndl = max(dot(N, sunDir), 0.0);
     float sunMaxT = max(ubo.worldParams.x, 250.0);
-    if (ndl > 0.001 && !traceShadow(p + N * 0.015, sunDir, sunMaxT)) {
+    if (ndl > 0.001 && (!rtShadows || !traceShadow(p + N * 0.015, sunDir, sunMaxT))) {
         outDiff += sunRad * ndl * INV_PI;
         vec3 H = normalize(V + sunDir);
         float D = distributionGGX(N, H, max(rough, 0.04));
@@ -458,7 +458,7 @@ void evalDirectNEEPrimary(ivec2 px, ivec2 dims, uint frame, float viewZ, float e
                     if (lt.dir_type.w > 0.5) {
                         spotFactor = smoothstep(lt.extra.y, lt.extra.x, dot(-L, normalize(lt.dir_type.xyz)));
                     }
-                    if (spotFactor > 0.001 && !traceShadow(p + N * 0.015, L, dist - 0.05)) {
+                    if (spotFactor > 0.001 && (!rtShadows || !traceShadow(p + N * 0.015, L, dist - 0.05))) {
                         float att = pow(clamp(1.0 - dist / lt.pos_radius.w, 0.0, 1.0), 2.0) / (1.0 + dist * dist * 0.35);
                         vec3 rad = lt.color_intensity.rgb * lt.color_intensity.w * att * spotFactor;
                         outDiff += rad * lndl * INV_PI;
@@ -593,7 +593,7 @@ void evalDirectNEEPrimary(ivec2 px, ivec2 dims, uint frame, float viewZ, float e
         shadeIdx = initIdx; shadeW = initW; shadeRad = initRad; shadeL = initL; shadeDist = initDist; shadeNdl = initNdl;
     }
     if (shadeIdx >= 0 && shadeW > 0.0) {
-        if (!traceShadow(p + N * 0.015, shadeL, shadeDist - 0.05)) {
+        if (!rtShadows || !traceShadow(p + N * 0.015, shadeL, shadeDist - 0.05)) {
             vec3 rad = shadeRad * shadeW;
             outDiff += rad * shadeNdl * INV_PI;
             vec3 H = normalize(V + shadeL);
@@ -761,20 +761,26 @@ void main() {
     int maxBounces = clamp(int(ubo.postParams.y + 0.5), 1, 4);
 
     int modeFlags = int(ubo.skyHorizon_reflStr.z + 0.5);
-    bool ptEnabled       = ((modeFlags & 4)    != 0);
-    bool ssEnabled       = ((modeFlags & 8192) != 0);
-    bool useRelax        = ((modeFlags & 16)   != 0);
-    bool restirGiEnabled = ((modeFlags & 512)  != 0);
-    bool restirDiEnabled = ((modeFlags & 1024) != 0);
-    bool restirReset     = ((modeFlags & 2048) != 0);
-    bool dlssRrActive    = ((modeFlags & 4096) != 0);
+    bool ptEnabled       = ((modeFlags & 4)      != 0);
+    bool ssEnabled       = ((modeFlags & 8192)   != 0);
+    bool hybridEnabled   = ((modeFlags & 16384)  != 0);
+    int  hybridPreset    = (modeFlags >> 15) & 3; // 0=Medium(RTAO), 1=Ultra(0.5rpp 1-bounce GI), 2=Psycho(1rpp 1-bounce GI)
+    bool hybridRtShadows = ((modeFlags & 131072) != 0);
+    bool hybridRtRefl    = ((modeFlags & 262144) != 0);
+    float hybridRoughCut = clamp(ubo.flags.z, 0.05, 0.98);
+    bool useRelax        = ((modeFlags & 16)     != 0);
+    bool restirGiEnabled = ((modeFlags & 512)    != 0);
+    bool restirDiEnabled = ((modeFlags & 1024)   != 0);
+    bool restirReset     = ((modeFlags & 2048)   != 0);
+    bool dlssRrActive    = ((modeFlags & 4096)   != 0);
+    bool useRtShadows    = hybridEnabled ? hybridRtShadows : true;
     float viewZ = imageLoad(gNrdViewZ, px).r;
     float expectedPrevZ = (ubo.prevViewProj * vec4(p, 1.0)).w;
 
     uint directSeed = hashU32(uint(px.x) * 1973u + uint(px.y) * 9277u + frame * 26699u + 911u);
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
     vec3 directDiff, directSpec;
-    evalDirectNEEPrimary(px, dims, frame, viewZ, expectedPrevZ, restirDiEnabled, restirReset, dlssRrActive,
+    evalDirectNEEPrimary(px, dims, frame, viewZ, expectedPrevZ, restirDiEnabled, restirReset, dlssRrActive, useRtShadows,
                          p, N, V, F0, rough, directSeed, directDiff, directSpec);
 
     float NdotV = clamp(dot(N, V), 0.0, 1.0);
@@ -968,6 +974,96 @@ void main() {
         }
     }
 
+    } else if (hybridEnabled) {
+        // Cyberpunk 2077-style Hybrid RTX: Hardware Raster G-Buffer + selective 1-bounce RT effects
+        bool hasSsHistory = (!restirReset && frame > 0u);
+        vec3 skyUp = min(sampleHdri(N), vec3(4.0));
+        vec3 skyHemi = mix(vec3(0.14, 0.15, 0.18), skyUp, clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
+
+        // 1. Diffuse GI / RTAO (Medium = 2-ray RTAO, Ultra = 0.5 rpp checkerboard 1-bounce GI, Psycho = 1 rpp 1-bounce GI)
+        if (ubo.skyTop_giStrength.w > 0.001) {
+            if (hybridPreset == 0) {
+                float aoVis = 0.0;
+                for (int a = 0; a < 2; ++a) {
+                    float au1 = fract(ign1 + float(a) * 0.7548776662);
+                    float au2 = fract(ign2 + float(a) * 0.5698402909);
+                    vec3 aDir = sampleCosineHemisphere(N, au1, au2);
+                    if (!traceShadow(p + N * 0.015, aDir, 2.5)) {
+                        aoVis += 1.0;
+                    }
+                }
+                float rtao = 0.18 + 0.82 * (aoVis * 0.5);
+                diffGI = skyHemi * 0.32 * rtao * ubo.skyTop_giStrength.w;
+                diffDistAccum += (aoVis > 0.5) ? 2.5 : 0.75;
+                diffSamples += 1.0;
+            } else {
+                bool traceGiRay = (hybridPreset >= 2) || (((px.x + px.y + int(frame)) & 1) == 0);
+                if (traceGiRay) {
+                    vec3 diffDir = sampleCosineHemisphere(N, ign1, ign2);
+                    float dHit = MAX_DIST;
+                    vec3 dRad = traceIndirectPath(p + N * 0.015, diffDir, 1, seed, dHit);
+                    diffGI = dRad * ubo.skyTop_giStrength.w;
+                    diffDistAccum += max(dHit, 0.0);
+                    diffSamples += 1.0;
+                } else {
+                    vec3 aDir = sampleCosineHemisphere(N, ign1, ign2);
+                    float aoVis = traceShadow(p + N * 0.015, aDir, 2.5) ? 0.20 : 1.0;
+                    diffGI = skyHemi * 0.32 * aoVis * ubo.skyTop_giStrength.w;
+                    diffDistAccum += (aoVis > 0.5) ? 2.5 : 0.75;
+                    diffSamples += 1.0;
+                }
+            }
+        }
+
+        // 2. Specular Reflections: 1-bounce GGX RT below roughness cutoff, SSR + skybox fallback above cutoff or when RT Refl OFF
+        vec3 reflDir = reflect(-V, N);
+        vec3 skyRefl = mix(min(sampleHdri(reflDir), vec3(6.0)), skyHemi, clamp(rough * rough, 0.0, 1.0));
+        vec3 fallbackSpec = skyRefl * (1.0 - rough * 0.75) * 0.35;
+        specRefl = fallbackSpec * ubo.skyHorizon_reflStr.w;
+
+        if (ubo.skyHorizon_reflStr.w > 0.001) {
+            if (hybridRtRefl && rough <= hybridRoughCut) {
+                vec3 specDir;
+                float specWeightFactor = 1.0;
+                if (rough < 0.04) {
+                    specDir = reflDir;
+                } else {
+                    vec3 H = sampleGGXHalfVector(N, rough, ign1, ign2);
+                    specDir = reflect(-V, H);
+                    if (dot(specDir, N) > 0.001) {
+                        float NdotV_s = max(dot(N, V), 0.001);
+                        float NdotH_s = max(dot(N, H), 0.001);
+                        float VdotH_s = max(dot(V, H), 0.001);
+                        float G_s = geometrySmith(N, V, specDir, rough);
+                        specWeightFactor = clamp((G_s * VdotH_s) / max(NdotV_s * NdotH_s, 0.001), 0.0, 2.0);
+                    } else {
+                        specWeightFactor = 0.0;
+                    }
+                }
+                if (specWeightFactor > 0.0) {
+                    float sHit = MAX_DIST;
+                    specRefl = traceIndirectPath(p + N * 0.015, specDir, 1, seed, sHit) * specWeightFactor * ubo.skyHorizon_reflStr.w;
+                    specDistAccum += max(sHit, 0.0);
+                    specSamples += 1.0;
+                }
+            } else if (rough < 0.82) {
+                vec3 sDir = reflDir;
+                if (rough >= 0.04) {
+                    vec3 H = sampleGGXHalfVector(N, rough * 0.65, ign1, ign2);
+                    vec3 rCand = reflect(-V, H);
+                    if (dot(rCand, N) > 0.02) sDir = rCand;
+                }
+                ivec2 sHitPx; float sHitDist; float sFade;
+                if (screenSpaceTrace(p + N * 0.03, sDir, 45.0, 24, 0.22, ign2, dims, sHitPx, sHitDist, sFade)) {
+                    vec3 ssrRad = sampleScreenRadiance(sHitPx, dims, hasSsHistory);
+                    float roughFade = clamp(1.0 - smoothstep(0.45, 0.82, rough), 0.0, 1.0);
+                    specRefl = mix(fallbackSpec, ssrRad, sFade * roughFade) * ubo.skyHorizon_reflStr.w;
+                    specDistAccum += sHitDist;
+                    specSamples += 1.0;
+                }
+            }
+        }
+        imageStore(gRestirGiMetaCurr, px, vec4(0.0));
     } else if (ssEnabled) {
         // Screen-Space Mode (GTAO + SSR + SSGI) for A/B comparison against Path Tracing (zero RT bounces)
         bool hasSsHistory = (!restirReset && frame > 0u);
@@ -1046,7 +1142,8 @@ void main() {
         float coatStr = clamp(emCoat.a - 2.0, 0.0, 1.0);
         float coatF = (0.04 + 0.96 * pow(1.0 - NdotV, 5.0)) * coatStr;
         float cHit = MAX_DIST;
-        vec3 coatRefl = ptEnabled ? (traceIndirectPath(p + N * 0.012, reflect(-V, N), min(maxBounces, 2), seed, cHit) * ubo.skyHorizon_reflStr.w) : (min(sampleHdri(reflect(-V, N)), vec3(6.0)) * 0.35 * ubo.skyHorizon_reflStr.w);
+        bool rtCoat = ptEnabled || (hybridEnabled && hybridRtRefl);
+        vec3 coatRefl = rtCoat ? (traceIndirectPath(p + N * 0.012, reflect(-V, N), ptEnabled ? min(maxBounces, 2) : 1, seed, cHit) * ubo.skyHorizon_reflStr.w) : (min(sampleHdri(reflect(-V, N)), vec3(6.0)) * 0.35 * ubo.skyHorizon_reflStr.w);
         float coatAtten = 1.0 - coatF * 0.5;
         hdr = hdr * coatAtten + coatRefl * coatF;
         vec3 nrdDiffF, nrdSpecF;
@@ -1100,7 +1197,7 @@ void main() {
 
     // modeFlags, useRelax, viewZ already loaded at top of main()
 
-    if (ssEnabled) {
+    if (ssEnabled || hybridEnabled) {
         imageStore(gRestirGiCurr, px, vec4(clamp(max(hdr, vec3(0.0)), vec3(0.0), vec3(16.0)), 1.0));
     }
     imageStore(imgHdrInput,  px, vec4(max(hdr, vec3(0.0)), 1.0));

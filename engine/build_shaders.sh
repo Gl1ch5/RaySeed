@@ -56,6 +56,9 @@ fi
 mkdir -p "$SCRIPT_DIR/shaders/rt"
 SHADERS=(
     gbuffer.comp
+    raster_gbuffer.vert
+    raster_gbuffer.frag
+    raster_gbuf_resolve.comp
     pathtrace.comp
     pt_denoise.comp
     nrd_composite.comp
