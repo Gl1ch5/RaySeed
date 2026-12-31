@@ -61,6 +61,10 @@ static bool g_cycleReflex = false;
 static bool g_cycleReconstruct = false;
 static bool g_cycleSpp = false;
 static float g_wheelDelta = 0.0f;
+static bool  g_addonKeys[256] = {};
+static bool  g_mouseButtons[3] = {};
+static float g_frameMouseDx = 0.0f;
+static float g_frameMouseDy = 0.0f;
 
 static void handleSignal(int) {
     g_running.store(false);
@@ -158,14 +162,29 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_LBUTTONDOWN:
+            g_mouseButtons[0] = true;
             if (!g_imguiOpen && !g_mouseCaptured) setMouseCapture(hwnd, true);
             return 0;
+        case WM_LBUTTONUP:
+            g_mouseButtons[0] = false;
+            return 0;
         case WM_RBUTTONDOWN:
+            g_mouseButtons[1] = true;
             if (!g_imguiOpen) setMouseCapture(hwnd, false);
+            return 0;
+        case WM_RBUTTONUP:
+            g_mouseButtons[1] = false;
+            return 0;
+        case WM_MBUTTONDOWN:
+            g_mouseButtons[2] = true;
+            return 0;
+        case WM_MBUTTONUP:
+            g_mouseButtons[2] = false;
             return 0;
         case WM_KILLFOCUS:
             setMouseCapture(hwnd, false);
             std::memset(g_keys, 0, sizeof(g_keys));
+            std::memset(g_mouseButtons, 0, sizeof(g_mouseButtons));
             return 0;
         default:
             return DefWindowProcA(hwnd, msg, wp, lp);
@@ -404,6 +423,50 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
             ImGui::SliderFloat("Move Speed", &cam.moveSpeed, 1.0f, 80.0f, "%.1f m/s");
             ImGui::SliderFloat("FOV", &cam.fovDeg, 35.0f, 110.0f, "%.0f deg");
             if (ImGui::Button("Reload shaders", ImVec2(-1, 0))) g_reloadShaders = true;
+        }
+        if (ImGui::CollapsingHeader("Scene Inspector")) {
+            static int selIdx = 0;
+            static std::string saveStatus;
+            bool triggerSave = false;
+            {
+                std::lock_guard<std::mutex> lk(scene.mtx);
+                int objCount = int(scene.objects.size());
+                ImGui::Text("Objects: %d / %zu", objCount, MAX_OBJECTS);
+                if (objCount > 0) {
+                    if (selIdx < 0 || selIdx >= objCount) selIdx = 0;
+                    const char* curLabel = scene.objects[selIdx].name.c_str();
+                    if (ImGui::BeginCombo("Object", curLabel)) {
+                        for (int i = 0; i < objCount; ++i) {
+                            bool isSel = (i == selIdx);
+                            std::string itemLabel = scene.objects[i].name + "##obj_" + std::to_string(scene.objects[i].id);
+                            if (ImGui::Selectable(itemLabel.c_str(), isSel)) selIdx = i;
+                            if (isSel) ImGui::SetItemDefaultFocus();
+                        }
+                        ImGui::EndCombo();
+                    }
+                    auto& obj = scene.objects[selIdx];
+                    bool changed = false;
+                    if (ImGui::Checkbox("Visible", &obj.visible)) { changed = true; scene.resetHistory = true; }
+                    float pos[3] = {obj.position.x, obj.position.y, obj.position.z};
+                    float rot[3] = {obj.rotation.x, obj.rotation.y, obj.rotation.z};
+                    float scl[3] = {obj.size.x, obj.size.y, obj.size.z};
+                    if (ImGui::DragFloat3("Position", pos, 0.05f)) { obj.position = {pos[0], pos[1], pos[2]}; changed = true; }
+                    if (ImGui::DragFloat3("Rotation", rot, 0.02f)) { obj.rotation = {rot[0], rot[1], rot[2]}; changed = true; }
+                    if (ImGui::DragFloat3("Scale",    scl, 0.05f)) { obj.size     = {scl[0], scl[1], scl[2]}; changed = true; }
+                    if (changed) { scene.dirty = true; scene.geometryDirty = true; }
+                }
+            }
+            if (!g_activeScenePath.empty() && ImGui::Button("Save Scene", ImVec2(-1, 0))) {
+                triggerSave = true;
+            }
+            if (triggerSave) {
+                std::string serr;
+                if (scene.saveToFile(g_activeScenePath, &serr)) saveStatus = "Saved: " + g_activeScenePath;
+                else saveStatus = "Save failed: " + serr;
+            }
+            if (!saveStatus.empty()) {
+                ImGui::TextUnformatted(saveStatus.c_str());
+            }
         }
         if (addonHost.hasImguiHooks() && ImGui::CollapsingHeader("Addons", ImGuiTreeNodeFlags_DefaultOpen)) {
             addonHost.dispatchImgui();
@@ -724,6 +787,26 @@ int main(int argc, char** argv) {
     NoclipCamera cam;
     cam.initFromScene(scene.camera);
 
+    addonHost.inputKeyCheck = [](int k) -> bool {
+        return (k >= 0 && k < 256) ? g_addonKeys[k] : false;
+    };
+    addonHost.mouseDeltaQuery = [](float& dx, float& dy) {
+        dx = g_frameMouseDx;
+        dy = g_frameMouseDy;
+    };
+    addonHost.mouseButtonCheck = [](int b) -> bool {
+        return (b >= 0 && b < 3) ? g_mouseButtons[b] : false;
+    };
+    addonHost.onCameraChanged = [&](const CameraDef& c) {
+        cam.position = c.position;
+        cam.yaw = c.yaw;
+        cam.pitch = c.pitch;
+        cam.roll = c.roll;
+        cam.fovDeg = c.fovDeg;
+        cam.lastFovDeg = c.fovDeg;
+        cam.velocity = {0, 0, 0};
+    };
+
     // =========================================================================
     // Headless Finite-Frame Offscreen Render Mode (--headless --frames N > 0)
     // =========================================================================
@@ -981,12 +1064,17 @@ int main(int argc, char** argv) {
 
         if (std::abs(g_wheelDelta) > 0.0f) { cam.adjustSpeed(g_wheelDelta); g_wheelDelta = 0.0f; hudTimer = 1.0f; }
 
+        g_frameMouseDx = 0.0f;
+        g_frameMouseDy = 0.0f;
 #ifdef _WIN32
         if (!cli.headless && g_mouseCaptured && !g_imguiOpen) {
             RECT cr; GetClientRect(hwnd, &cr);
             POINT c{(cr.right - cr.left) / 2, (cr.bottom - cr.top) / 2};
             POINT cur; GetCursorPos(&cur); ScreenToClient(hwnd, &cur);
-            cam.addMouseDelta(float(cur.x - c.x), float(cur.y - c.y));
+            float mdx = float(cur.x - c.x), mdy = float(cur.y - c.y);
+            g_frameMouseDx += mdx;
+            g_frameMouseDy += mdy;
+            cam.addMouseDelta(mdx, mdy);
             POINT scr = c; ClientToScreen(hwnd, &scr);
             SetCursorPos(scr.x, scr.y);
         }
@@ -998,9 +1086,21 @@ int main(int argc, char** argv) {
         float synDx = 0.0f, synDy = 0.0f;
         server.consumeSyntheticInput(synKeys, synDx, synDy);
         if (std::abs(synDx) > 0.0f || std::abs(synDy) > 0.0f) {
+            g_frameMouseDx += synDx;
+            g_frameMouseDy += synDy;
             cam.addMouseDelta(synDx, synDy);
         }
 #endif
+        for (int ki = 0; ki < 256; ++ki) {
+            bool down = false;
+#ifdef _WIN32
+            down = down || g_keys[ki];
+#endif
+#ifndef RAYSEED_SHIPPING
+            down = down || synKeys[ki];
+#endif
+            g_addonKeys[ki] = (!g_imguiOpen) && down;
+        }
         if (!g_imguiOpen) {
 #ifdef _WIN32
             ni.forward  = g_keys['W'];

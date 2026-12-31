@@ -78,7 +78,25 @@ typedef struct RaySeedAPI {
     int         (*ui_checkbox)(const char* label, int* value);
 
     void        (*on_shutdown)(RaySeedShutdownFn fn, void* ud);
-    void*       _reserved[15];
+
+    /* Universal scene, hierarchy, camera, input, raycast, persistence & UI hooks */
+    int         (*get_transform)(uint32_t id, float out_pos[3], float out_rot[3], float out_scale[3]);
+    uint32_t    (*find_object)(const char* name);
+    int         (*set_parent)(uint32_t child_id, uint32_t parent_id);
+    int         (*set_visible)(uint32_t id, int visible);
+    int         (*set_material)(uint32_t id, const char* material_name);
+    int         (*get_camera)(float out_pos[3], float* out_yaw, float* out_pitch, float* out_roll, float* out_fov_deg);
+    int         (*set_camera)(const float pos[3], float yaw, float pitch, float roll, float fov_deg);
+    int         (*is_key_down)(int key_code);
+    void        (*get_mouse_delta)(float* out_dx, float* out_dy);
+    int         (*is_mouse_button_down)(int button);
+    int         (*raycast)(const float origin[3], const float dir[3], float max_dist, uint32_t layer_mask,
+                           uint32_t* out_obj_id, float* out_dist, float out_pos[3], float out_normal[3]);
+    int         (*save_scene)(const char* path);
+    int         (*ui_button)(const char* label);
+    int         (*ui_drag_float3)(const char* label, float value[3], float speed);
+
+    void*       _reserved[1];
 } RaySeedAPI;
 
 #ifdef __cplusplus

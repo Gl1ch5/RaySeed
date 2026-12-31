@@ -45,6 +45,7 @@ vec3 sampleGGXHalfVector(vec3 N, float rough, float u1, float u2) {
 }
 
 void evalDirectNEE(vec3 p, vec3 N, vec3 V, vec3 F0, float rough,
+                   inout uint seed,
                    out vec3 outDiff, out vec3 outSpec) {
     outDiff = vec3(0.0);
     outSpec = vec3(0.0);
@@ -64,29 +65,84 @@ void evalDirectNEE(vec3 p, vec3 N, vec3 V, vec3 F0, float rough,
     }
 
     int lCount = int(ubo.renderParams.w);
-    for (int li = 0; li < lCount; ++li) {
-        GpuLight lt = lights[li];
-        vec3 toL = lt.pos_radius.xyz - p;
-        float dist = length(toL);
-        if (dist < lt.pos_radius.w && dist > 0.05) {
-            vec3 L = toL / dist;
-            float lndl = max(dot(N, L), 0.0);
-            if (lndl > 0.001) {
-                float spotFactor = 1.0;
-                if (lt.dir_type.w > 0.5) {
-                    spotFactor = smoothstep(lt.extra.y, lt.extra.x, dot(-L, normalize(lt.dir_type.xyz)));
-                }
-                if (spotFactor > 0.001 && !traceShadow(p + N * 0.015, L, dist - 0.05)) {
-                    float att = pow(clamp(1.0 - dist / lt.pos_radius.w, 0.0, 1.0), 2.0) / (1.0 + dist * dist * 0.35);
-                    vec3 rad = lt.color_intensity.rgb * lt.color_intensity.w * att * spotFactor;
-                    outDiff += rad * lndl * INV_PI;
-                    vec3 H = normalize(V + L);
-                    float D = distributionGGX(N, H, max(rough, 0.04));
-                    float G = geometrySmith(N, V, L, max(rough, 0.04));
-                    vec3  F = fresnelSchlick(max(dot(H, V), 0.0), F0);
-                    outSpec += rad * ((D * G * F) / max(4.0 * NdotV * lndl, 0.001)) * lndl;
+    if (lCount <= 0) return;
+
+    if (lCount <= 4) {
+        // Exact direct evaluation for small light counts (zero variance)
+        for (int li = 0; li < lCount; ++li) {
+            GpuLight lt = lights[li];
+            vec3 toL = lt.pos_radius.xyz - p;
+            float dist = length(toL);
+            if (dist < lt.pos_radius.w && dist > 0.05) {
+                vec3 L = toL / dist;
+                float lndl = max(dot(N, L), 0.0);
+                if (lndl > 0.001) {
+                    float spotFactor = 1.0;
+                    if (lt.dir_type.w > 0.5) {
+                        spotFactor = smoothstep(lt.extra.y, lt.extra.x, dot(-L, normalize(lt.dir_type.xyz)));
+                    }
+                    if (spotFactor > 0.001 && !traceShadow(p + N * 0.015, L, dist - 0.05)) {
+                        float att = pow(clamp(1.0 - dist / lt.pos_radius.w, 0.0, 1.0), 2.0) / (1.0 + dist * dist * 0.35);
+                        vec3 rad = lt.color_intensity.rgb * lt.color_intensity.w * att * spotFactor;
+                        outDiff += rad * lndl * INV_PI;
+                        vec3 H = normalize(V + L);
+                        float D = distributionGGX(N, H, max(rough, 0.04));
+                        float G = geometrySmith(N, V, L, max(rough, 0.04));
+                        vec3  F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+                        outSpec += rad * ((D * G * F) / max(4.0 * NdotV * lndl, 0.001)) * lndl;
+                    }
                 }
             }
+        }
+    } else {
+        // Resampled Importance Sampling (RIS) for many-light scenes (scales to 256+ lights with 1 shadow ray)
+        int M = min(lCount, 16);
+        float weightSum = 0.0;
+        int winIdx = -1;
+        float winPHat = 0.0;
+        vec3 winRad = vec3(0.0);
+        vec3 winL = vec3(0.0);
+        float winDist = 0.0;
+        float winNdl = 0.0;
+
+        for (int ci = 0; ci < M; ++ci) {
+            int li = int(min(floor(rand01(seed) * float(lCount)), float(lCount - 1)));
+            GpuLight lt = lights[li];
+            vec3 toL = lt.pos_radius.xyz - p;
+            float dist = length(toL);
+            if (dist >= lt.pos_radius.w || dist <= 0.05) continue;
+            vec3 L = toL / dist;
+            float lndl = max(dot(N, L), 0.0);
+            if (lndl <= 0.001) continue;
+            float spotFactor = 1.0;
+            if (lt.dir_type.w > 0.5) {
+                spotFactor = smoothstep(lt.extra.y, lt.extra.x, dot(-L, normalize(lt.dir_type.xyz)));
+            }
+            if (spotFactor <= 0.001) continue;
+            float att = pow(clamp(1.0 - dist / lt.pos_radius.w, 0.0, 1.0), 2.0) / (1.0 + dist * dist * 0.35);
+            vec3 rad = lt.color_intensity.rgb * lt.color_intensity.w * att * spotFactor;
+            float pHat = dot(rad, vec3(0.2126, 0.7152, 0.0722)) * lndl;
+            if (pHat <= 1e-6) continue;
+            float w = pHat * float(lCount); // pHat / sourcePdf (sourcePdf = 1 / lCount)
+            weightSum += w;
+            if (rand01(seed) * weightSum < w) {
+                winIdx = li;
+                winPHat = pHat;
+                winRad = rad;
+                winL = L;
+                winDist = dist;
+                winNdl = lndl;
+            }
+        }
+        if (winIdx >= 0 && winPHat > 1e-6 && !traceShadow(p + N * 0.015, winL, winDist - 0.05)) {
+            float risW = weightSum / (float(M) * winPHat);
+            vec3 rad = winRad * risW;
+            outDiff += rad * winNdl * INV_PI;
+            vec3 H = normalize(V + winL);
+            float D = distributionGGX(N, H, max(rough, 0.04));
+            float G = geometrySmith(N, V, winL, max(rough, 0.04));
+            vec3  F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+            outSpec += rad * ((D * G * F) / max(4.0 * NdotV * winNdl, 0.001)) * winNdl;
         }
     }
 }
@@ -140,7 +196,7 @@ vec3 traceIndirectPath(vec3 ro, vec3 rd, int maxBounces, inout uint seed, out fl
         vec3 V = -rd;
         vec3 F0 = mix(vec3(0.04), alb, met);
         vec3 dDiff, dSpec;
-        evalDirectNEE(hp, hn, V, F0, rgh, dDiff, dSpec);
+        evalDirectNEE(hp, hn, V, F0, rgh, seed, dDiff, dSpec);
         float ndv = clamp(dot(hn, V), 0.0, 1.0);
         vec3 F = F0 + (vec3(1.0) - F0) * pow(1.0 - ndv, 5.0);
         rad += throughput * (em + alb * (1.0 - met) * (vec3(1.0) - F) * dDiff + dSpec);
@@ -221,9 +277,10 @@ void main() {
     int spp = clamp(int(ubo.flags.y + 0.5), 1, 8);
     int maxBounces = clamp(int(ubo.postParams.y + 0.5), 1, 4);
 
+    uint directSeed = hashU32(uint(px.x) * 1973u + uint(px.y) * 9277u + frame * 26699u + 911u);
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
     vec3 directDiff, directSpec;
-    evalDirectNEE(p, N, V, F0, rough, directDiff, directSpec);
+    evalDirectNEE(p, N, V, F0, rough, directSeed, directDiff, directSpec);
 
     float NdotV = clamp(dot(N, V), 0.0, 1.0);
     vec3 F = F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(1.0 - NdotV, 5.0);

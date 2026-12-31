@@ -252,6 +252,80 @@ int main() {
         assert(!parseLatencyMode("bogus_lat", lm));
     }
 
+    // Universal core tests: raised caps, parent-child hierarchy, visibility, raycast, scene JSON round-trip
+    {
+        static_assert(MAX_OBJECTS == 2048, "MAX_OBJECTS must be 2048");
+        static_assert(MAX_MATERIALS == 512, "MAX_MATERIALS must be 512");
+        static_assert(MAX_LIGHTS == 256, "MAX_LIGHTS must be 256");
+        static_assert(MAX_BVH_NODES == 4096, "MAX_BVH_NODES must be 4096");
+
+        Scene usc;
+        ObjectDef parent;
+        parent.id = usc.nextObjectId++;
+        parent.name = "rig_root";
+        parent.type = "box";
+        parent.position = {10.0f, 0.0f, 0.0f};
+        parent.size = {1.0f, 1.0f, 1.0f};
+        parent.hasPrevTransform = true;
+        parent.prevPosition = parent.position;
+
+        ObjectDef child;
+        child.id = usc.nextObjectId++;
+        child.name = "rig_child";
+        child.type = "sphere";
+        child.parentId = parent.id;
+        child.position = {2.0f, 0.0f, 0.0f};
+        child.size = {1.0f, 1.0f, 1.0f};
+        child.layerMask = 0x2u;
+
+        usc.objects.push_back(parent);
+        usc.objects.push_back(child);
+
+        std::vector<GpuObject> uobjs;
+        std::vector<GpuMaterial> umats;
+        std::vector<GpuLight> ults;
+        std::vector<GpuBvhNode> ubvh;
+        std::vector<Mat4> umotions;
+        CameraDef ucam{};
+        EnvironmentDef uenv{};
+
+        usc.packGpuBuffers(uobjs, umats, ults, ubvh, ucam, uenv, &umotions);
+        assert(uobjs.size() == 2);
+        // Find child in packed objects -> world pos should be (12, 0, 0)
+        bool foundChildWorld = false;
+        for (const auto& go : uobjs) {
+            if (int(go.pos_type.w + 0.5f) == 1) {
+                assert(std::fabs(go.pos_type.x - 12.0f) < 1e-4f);
+                foundChildWorld = true;
+            }
+        }
+        assert(foundChildWorld);
+
+        // Raycast hits child at (12, 0, 0) with radius 1 from (12, 0, 5) towards -Z
+        RaycastHit rh{};
+        assert(usc.raycast({12.0f, 0.0f, 5.0f}, {0.0f, 0.0f, -1.0f}, 20.0f, 0x2u, rh));
+        assert(rh.objectId == child.id);
+        assert(std::fabs(rh.distance - 4.0f) < 1e-3f);
+        // Layer mask mismatch must miss
+        assert(!usc.raycast({12.0f, 0.0f, 5.0f}, {0.0f, 0.0f, -1.0f}, 20.0f, 0x4u, rh));
+
+        // Hiding parent hides both parent and child
+        usc.objects[0].visible = false;
+        usc.packGpuBuffers(uobjs, umats, ults, ubvh, ucam, uenv, &umotions);
+        assert(uobjs.empty());
+        usc.objects[0].visible = true;
+
+        // Scene JSON round-trip preserves hierarchy
+        const std::string rtPath = "/tmp/rayseed_roundtrip_test.json";
+        std::string serr;
+        assert(usc.saveToFile(rtPath, &serr) && serr.empty());
+        Scene usc2;
+        assert(usc2.loadFromFile(rtPath, serr) && serr.empty());
+        assert(usc2.objects.size() == 2);
+        assert(usc2.objects[1].parentId == usc2.objects[0].id);
+        std::remove(rtPath.c_str());
+    }
+
     std::cout << "  OK: All C++ unit tests passed (objects=" << objs.size()
               << ", bvh_nodes=" << bvh.size() << ").\n";
     return 0;
@@ -409,7 +483,23 @@ try:
     assert post_cmd({"action": "step", "dt": 0.016, "frames": 1}).get("ok") is True
     albedo_off = get_bytes("/api/screenshot?pass=albedo")
     assert albedo_on == albedo_off, "FAIL: Albedo AOV differed between TAA+Latewarp ON vs OFF!"
-    print("  OK: 4-layer fallback honesty & albedo AOV invariance verified!")
+
+    # Verify new universal HTTP API commands: spawn + setParent + raycast + setVisible + saveScene
+    sp1 = post_cmd({"action": "spawn", "name": "api_parent", "type": "box", "position": [0, 2, -6], "size": [1, 1, 1]})
+    assert sp1.get("ok") is True and sp1.get("id", 0) > 0, sp1
+    sp2 = post_cmd({"action": "spawn", "name": "api_child", "type": "sphere", "position": [3, 0, 0], "size": [0.5, 0.5, 0.5]})
+    assert sp2.get("ok") is True and sp2.get("id", 0) > 0, sp2
+    assert post_cmd({"action": "setParent", "id": sp2["id"], "parentId": sp1["id"]}).get("ok") is True
+    rc = post_cmd({"action": "raycast", "origin": [3, 2, 0], "dir": [0, 0, -1], "maxDist": 50})
+    assert rc.get("ok") is True and rc.get("hit") is True and rc.get("objectId") == sp2["id"], rc
+    assert post_cmd({"action": "setVisible", "id": sp1["id"], "visible": False}).get("ok") is True
+    rc_hidden = post_cmd({"action": "raycast", "origin": [3, 2, 0], "dir": [0, 0, -1], "maxDist": 50})
+    assert rc_hidden.get("ok") is True and rc_hidden.get("hit") is False, rc_hidden
+    save_tmp = "/tmp/rayseed_api_save_test.json"
+    assert post_cmd({"action": "saveScene", "path": save_tmp}).get("ok") is True
+    assert os.path.isfile(save_tmp)
+    os.remove(save_tmp)
+    print("  OK: 4-layer fallback honesty, albedo AOV invariance & universal HTTP API verified!")
 finally:
     proc.send_signal(signal.SIGTERM)
     assert proc.wait(timeout=10) == 0

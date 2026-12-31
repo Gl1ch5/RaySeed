@@ -595,6 +595,113 @@ private:
             self->scene->geometryDirty = true; self->scene->dirty = true; self->scene->resetHistory = true;
             return ok.dump();
         }
+        if (act == "setParent" && self->scene) {
+            std::lock_guard<std::mutex> lk(self->scene->mtx);
+            uint32_t cid = uint32_t(cmd["id"].asInt(0));
+            if (cid == 0 && cmd.has("name")) {
+                std::string n = cmd["name"].asStr("");
+                for (const auto& o : self->scene->objects) if (o.name == n) { cid = o.id; break; }
+            }
+            uint32_t pid = uint32_t(cmd["parentId"].asInt(0));
+            if (pid == 0 && cmd.has("parent")) {
+                std::string pn = cmd["parent"].asStr("");
+                for (const auto& o : self->scene->objects) if (o.name == pn) { pid = o.id; break; }
+            }
+            bool found = false;
+            if (cid != 0 && cid != pid) {
+                bool cycle = false;
+                uint32_t cur = pid;
+                for (int d = 0; d < 16 && cur != 0; ++d) {
+                    if (cur == cid) { cycle = true; break; }
+                    const ObjectDef* p = self->scene->findObjectByIdLocked(cur);
+                    if (!p) break;
+                    cur = p->parentId;
+                }
+                if (!cycle && (pid == 0 || self->scene->findObjectByIdLocked(pid) != nullptr)) {
+                    for (auto& o : self->scene->objects) {
+                        if (o.id == cid) {
+                            o.parentId = pid;
+                            self->scene->geometryDirty = true; self->scene->dirty = true;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!found) {
+                Json err = Json::object(); err["ok"] = Json(false); err["error"] = Json("Invalid child or parent object");
+                return err.dump();
+            }
+            ok["id"] = Json(int(cid)); ok["parentId"] = Json(int(pid));
+            return ok.dump();
+        }
+        if (act == "setVisible" && self->scene) {
+            std::lock_guard<std::mutex> lk(self->scene->mtx);
+            uint32_t cid = uint32_t(cmd["id"].asInt(0));
+            std::string n = cmd["name"].asStr("");
+            bool vis = cmd["visible"].asBool(true);
+            bool found = false;
+            for (auto& o : self->scene->objects) {
+                if ((cid != 0 && o.id == cid) || (!n.empty() && o.name == n)) {
+                    o.visible = vis;
+                    self->scene->geometryDirty = true; self->scene->dirty = true; self->scene->resetHistory = true;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                Json err = Json::object(); err["ok"] = Json(false); err["error"] = Json("Object not found");
+                return err.dump();
+            }
+            return ok.dump();
+        }
+        if (act == "setMaterial" && self->scene) {
+            std::lock_guard<std::mutex> lk(self->scene->mtx);
+            uint32_t cid = uint32_t(cmd["id"].asInt(0));
+            std::string n = cmd["name"].asStr("");
+            std::string mat = cmd["material"].asStr("");
+            bool found = false;
+            for (auto& o : self->scene->objects) {
+                if ((cid != 0 && o.id == cid) || (!n.empty() && o.name == n)) {
+                    o.material = mat.empty() ? "default" : mat;
+                    o.hasMaterialOverride = !mat.empty();
+                    self->scene->geometryDirty = true; self->scene->dirty = true;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                Json err = Json::object(); err["ok"] = Json(false); err["error"] = Json("Object not found");
+                return err.dump();
+            }
+            return ok.dump();
+        }
+        if (act == "raycast" && self->scene) {
+            Vec3 origin = jsonToVec3(cmd["origin"], self->scene->camera.position);
+            Vec3 dir = jsonToVec3(cmd["dir"], {0, 0, -1});
+            float maxDist = cmd["maxDist"].asFloat(500.0f);
+            uint32_t mask = cmd.has("layerMask") ? uint32_t(cmd["layerMask"].asInt(-1)) : 0xFFFFFFFFu;
+            RaycastHit hit{};
+            bool didHit = self->scene->raycast(origin, dir, maxDist, mask, hit);
+            ok["hit"] = Json(didHit);
+            if (didHit) {
+                ok["objectId"] = Json(int(hit.objectId));
+                ok["distance"] = Json(hit.distance);
+                ok["position"] = vec3ToJson(hit.position);
+                ok["normal"] = vec3ToJson(hit.normal);
+            }
+            return ok.dump();
+        }
+        if (act == "saveScene" && self->scene) {
+            std::string path = cmd["path"].asStr("");
+            std::string serr;
+            if (!self->scene->saveToFile(path, &serr)) {
+                Json err = Json::object(); err["ok"] = Json(false); err["error"] = Json(serr);
+                return err.dump();
+            }
+            ok["path"] = Json(path);
+            return ok.dump();
+        }
         if (self->addonHost) {
             std::string addonResp;
             if (self->addonHost->enqueueHttpCommand(act, body, addonResp)) {
@@ -743,8 +850,11 @@ private:
                 std::lock_guard<std::mutex> lk(scene->mtx);
                 for (const auto& o : scene->objects) {
                     Json jo = Json::object();
+                    jo["id"] = Json(int(o.id));
                     jo["name"] = Json(o.name); jo["type"] = Json(o.type);
                     jo["position"] = vec3ToJson(o.position); jo["material"] = Json(o.material);
+                    jo["parentId"] = Json(int(o.parentId));
+                    jo["visible"] = Json(o.visible);
                     arr.push(jo);
                 }
             }

@@ -28,6 +28,10 @@ public:
 
     Scene* scene = nullptr;
     std::function<bool(const std::string&)> featureCheck;
+    std::function<bool(int)> inputKeyCheck;
+    std::function<void(float&, float&)> mouseDeltaQuery;
+    std::function<bool(int)> mouseButtonCheck;
+    std::function<void(const CameraDef&)> onCameraChanged;
     std::vector<UpdateEntry> updates;
     std::vector<ShutdownEntry> shutdowns;
     std::vector<ImguiEntry> imguis;
@@ -63,6 +67,20 @@ public:
         api.ui_slider_float = &cbUiSliderFloat;
         api.ui_checkbox = &cbUiCheckbox;
         api.on_shutdown = &cbOnShutdown;
+        api.get_transform = &cbGetTransform;
+        api.find_object = &cbFindObject;
+        api.set_parent = &cbSetParent;
+        api.set_visible = &cbSetVisible;
+        api.set_material = &cbSetMaterial;
+        api.get_camera = &cbGetCamera;
+        api.set_camera = &cbSetCamera;
+        api.is_key_down = &cbIsKeyDown;
+        api.get_mouse_delta = &cbGetMouseDelta;
+        api.is_mouse_button_down = &cbIsMouseButtonDown;
+        api.raycast = &cbRaycast;
+        api.save_scene = &cbSaveScene;
+        api.ui_button = &cbUiButton;
+        api.ui_drag_float3 = &cbUiDragFloat3;
     }
 
     void shutdown() {
@@ -319,6 +337,183 @@ private:
         return 0;
 #else
         (void)label; (void)value; return 0;
+#endif
+    }
+
+    static int cbGetTransform(uint32_t id, float out_pos[3], float out_rot[3], float out_scale[3]) {
+        auto* self = instance();
+        if (!self || !self->scene || id == 0) return 0;
+        std::lock_guard<std::mutex> lk(self->scene->mtx);
+        for (const auto& o : self->scene->objects) {
+            if (o.id == id) {
+                if (out_pos)   { out_pos[0] = o.position.x; out_pos[1] = o.position.y; out_pos[2] = o.position.z; }
+                if (out_rot)   { out_rot[0] = o.rotation.x; out_rot[1] = o.rotation.y; out_rot[2] = o.rotation.z; }
+                if (out_scale) { out_scale[0] = o.size.x;   out_scale[1] = o.size.y;   out_scale[2] = o.size.z; }
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    static uint32_t cbFindObject(const char* name) {
+        auto* self = instance();
+        if (!self || !self->scene || !name) return 0;
+        std::lock_guard<std::mutex> lk(self->scene->mtx);
+        for (const auto& o : self->scene->objects) {
+            if (o.name == name) return o.id;
+        }
+        return 0;
+    }
+
+    static int cbSetParent(uint32_t child_id, uint32_t parent_id) {
+        auto* self = instance();
+        if (!self || !self->scene || child_id == 0 || child_id == parent_id) return 0;
+        std::lock_guard<std::mutex> lk(self->scene->mtx);
+        if (parent_id != 0 && !self->scene->findObjectByIdLocked(parent_id)) return 0;
+        // Cycle check: ensure child_id is not an ancestor of parent_id
+        uint32_t cur = parent_id;
+        for (int depth = 0; depth < 16 && cur != 0; ++depth) {
+            if (cur == child_id) return 0;
+            const ObjectDef* p = self->scene->findObjectByIdLocked(cur);
+            if (!p) break;
+            cur = p->parentId;
+        }
+        for (auto& o : self->scene->objects) {
+            if (o.id == child_id) {
+                o.parentId = parent_id;
+                self->scene->dirty = true;
+                self->scene->geometryDirty = true;
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    static int cbSetVisible(uint32_t id, int visible) {
+        auto* self = instance();
+        if (!self || !self->scene || id == 0) return 0;
+        std::lock_guard<std::mutex> lk(self->scene->mtx);
+        for (auto& o : self->scene->objects) {
+            if (o.id == id) {
+                bool nv = (visible != 0);
+                if (o.visible != nv) {
+                    o.visible = nv;
+                    self->scene->dirty = true;
+                    self->scene->geometryDirty = true;
+                    self->scene->resetHistory = true;
+                }
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    static int cbSetMaterial(uint32_t id, const char* material_name) {
+        auto* self = instance();
+        if (!self || !self->scene || id == 0 || !material_name) return 0;
+        std::lock_guard<std::mutex> lk(self->scene->mtx);
+        for (auto& o : self->scene->objects) {
+            if (o.id == id) {
+                o.material = material_name;
+                o.hasMaterialOverride = !o.material.empty();
+                if (!o.hasMaterialOverride) o.material = "default";
+                self->scene->dirty = true;
+                self->scene->geometryDirty = true;
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    static int cbGetCamera(float out_pos[3], float* out_yaw, float* out_pitch, float* out_roll, float* out_fov_deg) {
+        auto* self = instance();
+        if (!self || !self->scene) return 0;
+        std::lock_guard<std::mutex> lk(self->scene->mtx);
+        const auto& c = self->scene->camera;
+        if (out_pos)     { out_pos[0] = c.position.x; out_pos[1] = c.position.y; out_pos[2] = c.position.z; }
+        if (out_yaw)     *out_yaw = c.yaw;
+        if (out_pitch)   *out_pitch = c.pitch;
+        if (out_roll)    *out_roll = c.roll;
+        if (out_fov_deg) *out_fov_deg = c.fovDeg;
+        return 1;
+    }
+
+    static int cbSetCamera(const float pos[3], float yaw, float pitch, float roll, float fov_deg) {
+        auto* self = instance();
+        if (!self || !self->scene) return 0;
+        CameraDef updated;
+        {
+            std::lock_guard<std::mutex> lk(self->scene->mtx);
+            if (pos) self->scene->camera.position = Vec3(pos[0], pos[1], pos[2]);
+            self->scene->camera.yaw = yaw;
+            self->scene->camera.pitch = pitch;
+            self->scene->camera.roll = roll;
+            if (fov_deg >= 10.0f && fov_deg <= 160.0f) self->scene->camera.fovDeg = fov_deg;
+            self->scene->dirty = true;
+            updated = self->scene->camera;
+        }
+        if (self->onCameraChanged) self->onCameraChanged(updated);
+        return 1;
+    }
+
+    static int cbIsKeyDown(int key_code) {
+        auto* self = instance();
+        if (!self || !self->inputKeyCheck) return 0;
+        return self->inputKeyCheck(key_code) ? 1 : 0;
+    }
+
+    static void cbGetMouseDelta(float* out_dx, float* out_dy) {
+        float dx = 0.0f, dy = 0.0f;
+        if (auto* self = instance(); self && self->mouseDeltaQuery) {
+            self->mouseDeltaQuery(dx, dy);
+        }
+        if (out_dx) *out_dx = dx;
+        if (out_dy) *out_dy = dy;
+    }
+
+    static int cbIsMouseButtonDown(int button) {
+        auto* self = instance();
+        if (!self || !self->mouseButtonCheck) return 0;
+        return self->mouseButtonCheck(button) ? 1 : 0;
+    }
+
+    static int cbRaycast(const float origin[3], const float dir[3], float max_dist, uint32_t layer_mask,
+                         uint32_t* out_obj_id, float* out_dist, float out_pos[3], float out_normal[3]) {
+        auto* self = instance();
+        if (!self || !self->scene || !origin || !dir) return 0;
+        RaycastHit hit{};
+        if (!self->scene->raycast(Vec3(origin[0], origin[1], origin[2]),
+                                  Vec3(dir[0], dir[1], dir[2]),
+                                  max_dist, layer_mask == 0u ? 0xFFFFFFFFu : layer_mask, hit)) {
+            return 0;
+        }
+        if (out_obj_id) *out_obj_id = hit.objectId;
+        if (out_dist)   *out_dist = hit.distance;
+        if (out_pos)    { out_pos[0] = hit.position.x; out_pos[1] = hit.position.y; out_pos[2] = hit.position.z; }
+        if (out_normal) { out_normal[0] = hit.normal.x; out_normal[1] = hit.normal.y; out_normal[2] = hit.normal.z; }
+        return 1;
+    }
+
+    static int cbSaveScene(const char* path) {
+        auto* self = instance();
+        if (!self || !self->scene || !path) return 0;
+        return self->scene->saveToFile(path) ? 1 : 0;
+    }
+
+    static int cbUiButton(const char* label) {
+#ifdef AETHER_ENABLE_IMGUI
+        return ImGui::Button(label ? label : "Action") ? 1 : 0;
+#else
+        (void)label; return 0;
+#endif
+    }
+
+    static int cbUiDragFloat3(const char* label, float value[3], float speed) {
+#ifdef AETHER_ENABLE_IMGUI
+        if (!value) return 0;
+        return ImGui::DragFloat3(label ? label : "", value, speed > 0.0f ? speed : 0.05f) ? 1 : 0;
+#else
+        (void)label; (void)value; (void)speed; return 0;
 #endif
     }
 };

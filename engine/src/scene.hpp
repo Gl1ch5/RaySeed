@@ -13,10 +13,11 @@
 
 namespace aether {
 
-inline constexpr size_t MAX_OBJECTS   = 256;
-inline constexpr size_t MAX_MATERIALS = 128;
-inline constexpr size_t MAX_LIGHTS    = 64;
-inline constexpr size_t MAX_BVH_NODES = 512;
+inline constexpr size_t MAX_OBJECTS     = 2048;
+inline constexpr size_t MAX_MATERIALS   = 512;
+inline constexpr size_t MAX_LIGHTS      = 256;
+inline constexpr size_t MAX_BVH_NODES   = 4096;
+inline constexpr size_t MAX_MESH_ASSETS = 256;
 
 struct MaterialDef {
     std::string name;
@@ -46,6 +47,21 @@ struct ObjectDef {
     std::string material = "default";
     bool hasMaterialOverride = false;
     bool solid = true;
+    uint32_t parentId = 0;
+    std::string pendingParentName;
+    bool visible = true;
+    uint32_t layerMask = 0xFFFFFFFFu;
+    Vec3 prevWorldPos{0, 0, 0};
+    Vec3 prevWorldRot{0, 0, 0};
+    Vec3 prevWorldSize{1, 1, 1};
+    bool hasPrevWorldTransform = false;
+};
+
+struct RaycastHit {
+    uint32_t objectId = 0;
+    float distance = 0.0f;
+    Vec3 position{0, 0, 0};
+    Vec3 normal{0, 1, 0};
 };
 
 struct LightDef {
@@ -169,7 +185,7 @@ public:
         for (size_t i = 0; i < meshAssets.size(); ++i) {
             if (meshAssets[i].path == path) return int(i);
         }
-        if (meshAssets.size() >= 32) return -1;
+        if (meshAssets.size() >= MAX_MESH_ASSETS) return -1;
         GltfMeshData gd;
         std::string err;
         if (!loadGltfMeshFile(path, gd, &err)) {
@@ -248,6 +264,24 @@ public:
         o.hasMaterialOverride = !matStr.empty();
         o.material = o.hasMaterialOverride ? matStr : "default";
         o.solid = jo["solid"].asBool(true);
+        o.visible = jo["visible"].asBool(true);
+        if (jo.has("layerMask")) o.layerMask = uint32_t(jo["layerMask"].asInt(-1));
+        if (jo.has("parentId")) {
+            int pid = jo["parentId"].asInt(0);
+            if (pid > 0) o.parentId = uint32_t(pid);
+        } else if (jo.has("parent")) {
+            if (jo["parent"].type == Json::Type::Number) {
+                int pid = jo["parent"].asInt(0);
+                if (pid > 0) o.parentId = uint32_t(pid);
+            } else {
+                o.pendingParentName = jo["parent"].asStr("");
+                if (!o.pendingParentName.empty()) {
+                    for (const auto& ex : objects) {
+                        if (ex.name == o.pendingParentName) { o.parentId = ex.id; break; }
+                    }
+                }
+            }
+        }
         outObj = std::move(o);
         return true;
     }
@@ -379,6 +413,18 @@ public:
                 } else {
                     std::cerr << "[RaySeed] Skipping invalid scene object: " << oerr << "\n";
                 }
+            }
+            // Resolve deferred parent names (allows child to appear before parent in JSON)
+            for (auto& o : objects) {
+                if (o.parentId == 0 && !o.pendingParentName.empty()) {
+                    for (const auto& p : objects) {
+                        if (p.id != o.id && p.name == o.pendingParentName) {
+                            o.parentId = p.id;
+                            break;
+                        }
+                    }
+                }
+                o.pendingParentName.clear();
             }
         }
 
@@ -606,6 +652,344 @@ public:
         }
     }
 
+    const ObjectDef* findObjectByIdLocked(uint32_t id) const {
+        if (id == 0) return nullptr;
+        for (const auto& o : objects) {
+            if (o.id == id) return &o;
+        }
+        return nullptr;
+    }
+
+    bool isObjectEffectivelyVisibleLocked(const ObjectDef& o) const {
+        if (!o.visible) return false;
+        uint32_t pid = o.parentId;
+        for (int depth = 0; depth < 16 && pid != 0; ++depth) {
+            const ObjectDef* parent = findObjectByIdLocked(pid);
+            if (!parent) break;
+            if (!parent->visible) return false;
+            if (parent->id == o.id) break;
+            pid = parent->parentId;
+        }
+        return true;
+    }
+
+    void computeWorldTransformLocked(const ObjectDef& o, Vec3& outPos, Vec3& outRot, Vec3& outSize) const {
+        outPos = o.position;
+        outRot = o.rotation;
+        outSize = o.size;
+        uint32_t pid = o.parentId;
+        for (int depth = 0; depth < 16 && pid != 0; ++depth) {
+            const ObjectDef* p = findObjectByIdLocked(pid);
+            if (!p || p->id == o.id) break;
+            Vec3 pSc = p->size;
+            int pType = primTypeToInt(p->type);
+            if (pType == 1) pSc = {p->size.x, p->size.x, p->size.x};
+            else if (pType == 2) pSc = {p->size.x, p->size.y, p->size.x};
+            else if (pType == 0) pSc = {1.0f, 1.0f, 1.0f}; // box size is half-extents, not child scale
+            Mat4 pm = Mat4::trs(p->position, p->rotation, pSc);
+            Vec3 np(
+                pm.m[0] * outPos.x + pm.m[4] * outPos.y + pm.m[8]  * outPos.z + pm.m[12],
+                pm.m[1] * outPos.x + pm.m[5] * outPos.y + pm.m[9]  * outPos.z + pm.m[13],
+                pm.m[2] * outPos.x + pm.m[6] * outPos.y + pm.m[10] * outPos.z + pm.m[14]
+            );
+            outPos = np;
+            outRot = {outRot.x + p->rotation.x, outRot.y + p->rotation.y, outRot.z + p->rotation.z};
+            outSize = {outSize.x * pSc.x, outSize.y * pSc.y, outSize.z * pSc.z};
+            pid = p->parentId;
+        }
+    }
+
+    bool raycast(const Vec3& origin, const Vec3& dirIn, float maxDist, uint32_t layerMask, RaycastHit& outHit) const {
+        float dirLen = length(dirIn);
+        if (dirLen < 1e-6f || maxDist <= 0.0f) return false;
+        Vec3 dir = dirIn / dirLen;
+        std::lock_guard<std::mutex> lock(mtx);
+        bool hitAny = false;
+        float bestT = maxDist;
+        uint32_t bestId = 0;
+        Vec3 bestNrm{0, 1, 0};
+
+        auto xformPt = [](const Mat4& m, const Vec3& v) -> Vec3 {
+            return Vec3(
+                m.m[0] * v.x + m.m[4] * v.y + m.m[8]  * v.z + m.m[12],
+                m.m[1] * v.x + m.m[5] * v.y + m.m[9]  * v.z + m.m[13],
+                m.m[2] * v.x + m.m[6] * v.y + m.m[10] * v.z + m.m[14]
+            );
+        };
+        auto xformDir = [](const Mat4& m, const Vec3& v) -> Vec3 {
+            return Vec3(
+                m.m[0] * v.x + m.m[4] * v.y + m.m[8]  * v.z,
+                m.m[1] * v.x + m.m[5] * v.y + m.m[9]  * v.z,
+                m.m[2] * v.x + m.m[6] * v.y + m.m[10] * v.z
+            );
+        };
+
+        for (const auto& o : objects) {
+            if (!isObjectEffectivelyVisibleLocked(o)) continue;
+            if ((o.layerMask & layerMask) == 0u) continue;
+            int pType = primTypeToInt(o.type);
+            Vec3 wPos, wRot, wSize;
+            computeWorldTransformLocked(o, wPos, wRot, wSize);
+            Vec3 sc = wSize;
+            if (pType == 1) sc = {wSize.x, wSize.x, wSize.x};
+            else if (pType == 2) sc = {wSize.x, wSize.y, wSize.x};
+            else if (pType == 0) sc = {std::max(wSize.x, 1e-4f), std::max(wSize.y, 1e-4f), std::max(wSize.z, 1e-4f)};
+
+            Mat4 model = Mat4::trs(wPos, wRot, sc);
+            Mat4 invM = Mat4::inverse(model);
+            Vec3 lo = xformPt(invM, origin);
+            Vec3 ld = xformDir(invM, dir);
+
+            float localT = -1.0f;
+            Vec3 localN{0, 1, 0};
+
+            if (pType == 1) {
+                // Unit sphere in local space
+                float a = dot(ld, ld);
+                float b = dot(lo, ld);
+                float c = dot(lo, lo) - 1.0f;
+                float disc = b * b - a * c;
+                if (disc >= 0.0f && a > 1e-12f) {
+                    float s = std::sqrt(disc);
+                    float t0 = (-b - s) / a;
+                    float t1 = (-b + s) / a;
+                    float t = (t0 > 1e-4f) ? t0 : ((t1 > 1e-4f) ? t1 : -1.0f);
+                    if (t > 1e-4f && t < bestT) {
+                        localT = t;
+                        localN = normalize(lo + ld * t);
+                    }
+                }
+            } else if (pType == 3 && o.meshSlot >= 0 && o.meshSlot < int(meshAssets.size())) {
+                // Fast local AABB test then Möller-Trumbore over triangles
+                const auto& ma = meshAssets[o.meshSlot];
+                float tmin = 1e-4f, tmax = bestT;
+                bool aabbOk = true;
+                for (int ax = 0; ax < 3; ++ax) {
+                    float oAx = (ax == 0) ? lo.x : (ax == 1 ? lo.y : lo.z);
+                    float dAx = (ax == 0) ? ld.x : (ax == 1 ? ld.y : ld.z);
+                    float mn  = (ax == 0) ? ma.aabbMin.x : (ax == 1 ? ma.aabbMin.y : ma.aabbMin.z);
+                    float mx  = (ax == 0) ? ma.aabbMax.x : (ax == 1 ? ma.aabbMax.y : ma.aabbMax.z);
+                    if (std::fabs(dAx) < 1e-8f) {
+                        if (oAx < mn || oAx > mx) { aabbOk = false; break; }
+                    } else {
+                        float invD = 1.0f / dAx;
+                        float t1 = (mn - oAx) * invD;
+                        float t2 = (mx - oAx) * invD;
+                        if (t1 > t2) std::swap(t1, t2);
+                        tmin = std::max(tmin, t1);
+                        tmax = std::min(tmax, t2);
+                        if (tmin > tmax) { aabbOk = false; break; }
+                    }
+                }
+                if (aabbOk) {
+                    uint32_t startTri = ma.triOffset;
+                    uint32_t endTri = ma.triOffset + ma.triCount;
+                    for (uint32_t ti = startTri; ti < endTri; ++ti) {
+                        size_t base = size_t(ti) * 3;
+                        if (base + 2 >= meshIndices.size()) break;
+                        uint32_t i0 = meshIndices[base], i1 = meshIndices[base + 1], i2 = meshIndices[base + 2];
+                        Vec3 v0(meshVerts[i0].x, meshVerts[i0].y, meshVerts[i0].z);
+                        Vec3 v1(meshVerts[i1].x, meshVerts[i1].y, meshVerts[i1].z);
+                        Vec3 v2(meshVerts[i2].x, meshVerts[i2].y, meshVerts[i2].z);
+                        Vec3 e1 = v1 - v0, e2 = v2 - v0;
+                        Vec3 h = cross(ld, e2);
+                        float a = dot(e1, h);
+                        if (std::fabs(a) < 1e-7f) continue;
+                        float f = 1.0f / a;
+                        Vec3 s = lo - v0;
+                        float u = f * dot(s, h);
+                        if (u < 0.0f || u > 1.0f) continue;
+                        Vec3 q = cross(s, e1);
+                        float v = f * dot(ld, q);
+                        if (v < 0.0f || u + v > 1.0f) continue;
+                        float t = f * dot(e2, q);
+                        if (t > 1e-4f && t < bestT && (localT < 0.0f || t < localT)) {
+                            localT = t;
+                            Vec3 fn = normalize(cross(e1, e2));
+                            if (dot(fn, ld) > 0.0f) fn = fn * -1.0f;
+                            localN = fn;
+                        }
+                    }
+                }
+            } else {
+                // Unit box [-1, 1]^3 in local space (covers box and cylinder bounding volume)
+                float tmin = 1e-4f, tmax = bestT;
+                int hitAxis = -1;
+                float hitSign = 1.0f;
+                bool ok = true;
+                for (int ax = 0; ax < 3; ++ax) {
+                    float oAx = (ax == 0) ? lo.x : (ax == 1 ? lo.y : lo.z);
+                    float dAx = (ax == 0) ? ld.x : (ax == 1 ? ld.y : ld.z);
+                    if (std::fabs(dAx) < 1e-8f) {
+                        if (oAx < -1.0f || oAx > 1.0f) { ok = false; break; }
+                    } else {
+                        float invD = 1.0f / dAx;
+                        float t1 = (-1.0f - oAx) * invD;
+                        float t2 = ( 1.0f - oAx) * invD;
+                        float sgn = -1.0f;
+                        if (t1 > t2) { std::swap(t1, t2); sgn = 1.0f; }
+                        if (t1 > tmin) { tmin = t1; hitAxis = ax; hitSign = sgn; }
+                        tmax = std::min(tmax, t2);
+                        if (tmin > tmax) { ok = false; break; }
+                    }
+                }
+                if (ok && hitAxis >= 0 && tmin < bestT) {
+                    localT = tmin;
+                    localN = Vec3(hitAxis == 0 ? hitSign : 0.0f,
+                                  hitAxis == 1 ? hitSign : 0.0f,
+                                  hitAxis == 2 ? hitSign : 0.0f);
+                }
+            }
+
+            if (localT > 1e-4f && localT < bestT) {
+                bestT = localT;
+                bestId = o.id;
+                // Transform normal via inverse-transpose (transpose of upper-left 3x3 of invM)
+                Vec3 wn(
+                    invM.m[0] * localN.x + invM.m[1] * localN.y + invM.m[2]  * localN.z,
+                    invM.m[4] * localN.x + invM.m[5] * localN.y + invM.m[6]  * localN.z,
+                    invM.m[8] * localN.x + invM.m[9] * localN.y + invM.m[10] * localN.z
+                );
+                bestNrm = (length(wn) > 1e-6f) ? normalize(wn) : Vec3(0, 1, 0);
+                hitAny = true;
+            }
+        }
+
+        if (!hitAny) return false;
+        outHit.objectId = bestId;
+        outHit.distance = bestT;
+        outHit.position = origin + dir * bestT;
+        outHit.normal = bestNrm;
+        return true;
+    }
+
+    Json toJson() const {
+        std::lock_guard<std::mutex> lock(mtx);
+        Json root = Json::object();
+        root["title"] = Json(title);
+
+        Json jc = Json::object();
+        jc["position"] = vec3ToJson(camera.position);
+        jc["yaw"] = Json(camera.yaw);
+        jc["pitch"] = Json(camera.pitch);
+        jc["roll"] = Json(camera.roll);
+        jc["fov"] = Json(camera.fovDeg);
+        root["camera"] = jc;
+
+        Json je = Json::object();
+        je["hdri"] = Json(env.hdriPath);
+        je["hdriExposure"] = Json(env.hdriExposure);
+        je["hdriYaw"] = Json(env.hdriYaw);
+        je["skyMode"] = Json(env.skyMode == 1 ? "procedural" : "hdri");
+        je["sunElevation"] = Json(env.sunElevation);
+        je["sunAzimuth"] = Json(env.sunAzimuth);
+        je["turbidity"] = Json(env.turbidity);
+        je["sunDir"] = vec3ToJson(env.sunDir);
+        je["sunIntensity"] = Json(env.sunIntensity);
+        je["sunColor"] = vec3ToJson(env.sunColor);
+        je["giStrength"] = Json(env.giStrength);
+        je["reflStrength"] = Json(env.reflStrength);
+        je["sunSpecScale"] = Json(env.sunSpecScale);
+        je["exposure"] = Json(env.exposure);
+        je["bloomStrength"] = Json(env.bloomStrength);
+        je["hazeDensity"] = Json(env.hazeDensity);
+        je["toneMapMode"] = Json(env.toneMapMode);
+        if (!env.lutName.empty()) je["lutName"] = Json(env.lutName);
+        je["lutIntensity"] = Json(env.lutIntensity);
+        je["infiniteGround"] = Json(env.infiniteGround);
+        je["groundMaterial"] = Json(env.groundMaterial);
+        root["environment"] = je;
+
+        Json jmats = Json::array();
+        for (size_t i = 0; i < materials.size(); ++i) {
+            const auto& m = materials[i];
+            if (i == 0 && m.name == "default") continue;
+            if (m.name.rfind("gltf_", 0) == 0) continue;
+            Json jm = Json::object();
+            jm["name"] = Json(m.name);
+            jm["albedo"] = vec3ToJson(m.albedo);
+            jm["metallic"] = Json(m.metallic);
+            jm["roughness"] = Json(m.roughness);
+            if (m.clearcoat > 0.0f) jm["clearcoat"] = Json(m.clearcoat);
+            if (m.transmission > 0.0f) jm["transmission"] = Json(m.transmission);
+            if (m.emissiveIntensity > 0.0f) {
+                jm["emissive"] = vec3ToJson(m.emissive);
+                jm["emissiveIntensity"] = Json(m.emissiveIntensity);
+            }
+            if (m.detail != "none") jm["detail"] = Json(m.detail);
+            jmats.push(jm);
+        }
+        root["materials"] = jmats;
+
+        Json jobjs = Json::array();
+        for (const auto& o : objects) {
+            Json jo = Json::object();
+            jo["name"] = Json(o.name);
+            jo["type"] = Json(o.type);
+            if (!o.meshPath.empty()) jo["mesh"] = Json(o.meshPath);
+            jo["position"] = vec3ToJson(o.position);
+            jo["size"] = vec3ToJson(o.size);
+            jo["rotation"] = vec3ToJson(o.rotation);
+            if (o.hasMaterialOverride) jo["material"] = Json(o.material);
+            if (!o.solid) jo["solid"] = Json(false);
+            if (!o.visible) jo["visible"] = Json(false);
+            if (o.layerMask != 0xFFFFFFFFu) jo["layerMask"] = Json(int(o.layerMask));
+            if (o.parentId != 0) {
+                if (const ObjectDef* p = findObjectByIdLocked(o.parentId)) {
+                    jo["parent"] = Json(p->name);
+                }
+            }
+            jobjs.push(jo);
+        }
+        root["objects"] = jobjs;
+
+        Json jlights = Json::array();
+        for (const auto& l : lights) {
+            Json jl = Json::object();
+            jl["name"] = Json(l.name);
+            jl["type"] = Json(l.type);
+            jl["position"] = vec3ToJson(l.position);
+            jl["color"] = vec3ToJson(l.color);
+            jl["intensity"] = Json(l.intensity);
+            jl["radius"] = Json(l.radius);
+            if (l.type == "spot") {
+                jl["direction"] = vec3ToJson(l.direction);
+                jl["innerAngle"] = Json(l.innerAngleDeg);
+                jl["outerAngle"] = Json(l.outerAngleDeg);
+            }
+            jlights.push(jl);
+        }
+        root["lights"] = jlights;
+
+        if (!addonConfigs.empty()) {
+            Json ja = Json::object();
+            for (const auto& kv : addonConfigs) {
+                try { ja[kv.first] = Json::parse(kv.second); }
+                catch (...) { ja[kv.first] = Json::object(); }
+            }
+            root["addons"] = ja;
+        }
+        return root;
+    }
+
+    bool saveToFile(const std::string& path, std::string* errOut = nullptr) const {
+        if (path.empty()) {
+            if (errOut) *errOut = "Empty scene output path";
+            return false;
+        }
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        if (!f.is_open()) {
+            if (errOut) *errOut = "Cannot open file for writing: " + path;
+            return false;
+        }
+        f << toJson().dump() << "\n";
+        if (!f.good()) {
+            if (errOut) *errOut = "Write failed: " + path;
+            return false;
+        }
+        return true;
+    }
+
     void packGpuBuffers(std::vector<GpuObject>& outObjs,
                         std::vector<GpuMaterial>& outMats,
                         std::vector<GpuLight>& outLights,
@@ -636,18 +1020,20 @@ public:
                 if (materials[i].name == name) return int(i);
             return 0;
         };
-        size_t objCount = std::min(objects.size(), MAX_OBJECTS);
         bvhObjectOrder.clear();
-        bvhObjectOrder.reserve(objCount);
+        bvhObjectOrder.reserve(std::min(objects.size(), MAX_OBJECTS));
         bool anyMoved = false;
-        for (size_t i = 0; i < objCount; ++i) {
+        for (size_t i = 0; i < objects.size() && outObjs.size() < MAX_OBJECTS; ++i) {
             auto& o = objects[i];
+            if (!isObjectEffectivelyVisibleLocked(o)) continue;
+            Vec3 wPos, wRot, wSize;
+            computeWorldTransformLocked(o, wPos, wRot, wSize);
             int pType = primTypeToInt(o.type);
             GpuObject go{};
-            go.pos_type = Vec4(o.position, float(pType));
-            go.size_param = Vec4(o.size, (pType == 3) ? float(o.meshSlot) : 0.0f);
+            go.pos_type = Vec4(wPos, float(pType));
+            go.size_param = Vec4(wSize, (pType == 3) ? float(o.meshSlot) : 0.0f);
             float encodedMatId = (pType == 3 && !o.hasMaterialOverride) ? -1.0f : float(findMatIdx(o.material));
-            go.rot_matId = Vec4(o.rotation, encodedMatId);
+            go.rot_matId = Vec4(wRot, encodedMatId);
             if (pType == 3 && o.meshSlot >= 0 && o.meshSlot < int(meshAssets.size())) {
                 const auto& ma = meshAssets[o.meshSlot];
                 go.anim_flags = {float(ma.triOffset), float(ma.triCount), float(ma.vertOffset), o.solid ? 1.0f : 0.0f};
@@ -658,15 +1044,17 @@ public:
             bvhObjectOrder.push_back(o.id);
             if (outMotions) {
                 Mat4 motion{};
-                if (o.hasPrevTransform &&
-                    (o.position.x != o.prevPosition.x || o.position.y != o.prevPosition.y || o.position.z != o.prevPosition.z ||
-                     o.rotation.x != o.prevRotation.x || o.rotation.y != o.prevRotation.y || o.rotation.z != o.prevRotation.z ||
-                     o.size.x     != o.prevSize.x     || o.size.y     != o.prevSize.y     || o.size.z     != o.prevSize.z)) {
-                    Vec3 curSc = o.size, prevSc = o.prevSize;
-                    if (pType == 1) { curSc = {o.size.x, o.size.x, o.size.x}; prevSc = {o.prevSize.x, o.prevSize.x, o.prevSize.x}; }
-                    else if (pType == 2) { curSc = {o.size.x, o.size.y, o.size.x}; prevSc = {o.prevSize.x, o.prevSize.y, o.prevSize.x}; }
-                    Mat4 currM = Mat4::trs(o.position, o.rotation, curSc);
-                    Mat4 prevM = Mat4::trs(o.prevPosition, o.prevRotation, prevSc);
+                Vec3 prevP = o.hasPrevWorldTransform ? o.prevWorldPos : (o.hasPrevTransform && o.parentId == 0 ? o.prevPosition : wPos);
+                Vec3 prevR = o.hasPrevWorldTransform ? o.prevWorldRot : (o.hasPrevTransform && o.parentId == 0 ? o.prevRotation : wRot);
+                Vec3 prevS = o.hasPrevWorldTransform ? o.prevWorldSize : (o.hasPrevTransform && o.parentId == 0 ? o.prevSize : wSize);
+                if (wPos.x != prevP.x || wPos.y != prevP.y || wPos.z != prevP.z ||
+                    wRot.x != prevR.x || wRot.y != prevR.y || wRot.z != prevR.z ||
+                    wSize.x != prevS.x || wSize.y != prevS.y || wSize.z != prevS.z) {
+                    Vec3 curSc = wSize, prevSc = prevS;
+                    if (pType == 1) { curSc = {wSize.x, wSize.x, wSize.x}; prevSc = {prevS.x, prevS.x, prevS.x}; }
+                    else if (pType == 2) { curSc = {wSize.x, wSize.y, wSize.x}; prevSc = {prevS.x, prevS.y, prevS.x}; }
+                    Mat4 currM = Mat4::trs(wPos, wRot, curSc);
+                    Mat4 prevM = Mat4::trs(prevP, prevR, prevSc);
                     motion = Mat4::mul(prevM, Mat4::inverse(currM));
                     anyMoved = true;
                 }
@@ -674,6 +1062,10 @@ public:
                 o.prevRotation = o.rotation;
                 o.prevSize = o.size;
                 o.hasPrevTransform = true;
+                o.prevWorldPos = wPos;
+                o.prevWorldRot = wRot;
+                o.prevWorldSize = wSize;
+                o.hasPrevWorldTransform = true;
                 outMotions->push_back(motion);
             }
         }
@@ -707,16 +1099,20 @@ public:
             auto it = byId.find(id);
             if (it != byId.end()) {
                 auto& o = *it->second;
+                Vec3 wPos, wRot, wSize;
+                computeWorldTransformLocked(o, wPos, wRot, wSize);
                 int pType = primTypeToInt(o.type);
-                if (o.hasPrevTransform &&
-                    (o.position.x != o.prevPosition.x || o.position.y != o.prevPosition.y || o.position.z != o.prevPosition.z ||
-                     o.rotation.x != o.prevRotation.x || o.rotation.y != o.prevRotation.y || o.rotation.z != o.prevRotation.z ||
-                     o.size.x     != o.prevSize.x     || o.size.y     != o.prevSize.y     || o.size.z     != o.prevSize.z)) {
-                    Vec3 curSc = o.size, prevSc = o.prevSize;
-                    if (pType == 1) { curSc = {o.size.x, o.size.x, o.size.x}; prevSc = {o.prevSize.x, o.prevSize.x, o.prevSize.x}; }
-                    else if (pType == 2) { curSc = {o.size.x, o.size.y, o.size.x}; prevSc = {o.prevSize.x, o.prevSize.y, o.prevSize.x}; }
-                    Mat4 currM = Mat4::trs(o.position, o.rotation, curSc);
-                    Mat4 prevM = Mat4::trs(o.prevPosition, o.prevRotation, prevSc);
+                Vec3 prevP = o.hasPrevWorldTransform ? o.prevWorldPos : o.prevPosition;
+                Vec3 prevR = o.hasPrevWorldTransform ? o.prevWorldRot : o.prevRotation;
+                Vec3 prevS = o.hasPrevWorldTransform ? o.prevWorldSize : o.prevSize;
+                if (wPos.x != prevP.x || wPos.y != prevP.y || wPos.z != prevP.z ||
+                    wRot.x != prevR.x || wRot.y != prevR.y || wRot.z != prevR.z ||
+                    wSize.x != prevS.x || wSize.y != prevS.y || wSize.z != prevS.z) {
+                    Vec3 curSc = wSize, prevSc = prevS;
+                    if (pType == 1) { curSc = {wSize.x, wSize.x, wSize.x}; prevSc = {prevS.x, prevS.x, prevS.x}; }
+                    else if (pType == 2) { curSc = {wSize.x, wSize.y, wSize.x}; prevSc = {prevS.x, prevS.y, prevS.x}; }
+                    Mat4 currM = Mat4::trs(wPos, wRot, curSc);
+                    Mat4 prevM = Mat4::trs(prevP, prevR, prevSc);
                     motion = Mat4::mul(prevM, Mat4::inverse(currM));
                     anyMoved = true;
                 }
@@ -724,6 +1120,10 @@ public:
                 o.prevRotation = o.rotation;
                 o.prevSize = o.size;
                 o.hasPrevTransform = true;
+                o.prevWorldPos = wPos;
+                o.prevWorldRot = wRot;
+                o.prevWorldSize = wSize;
+                o.hasPrevWorldTransform = true;
             }
             outMotions.push_back(motion);
         }
