@@ -162,6 +162,7 @@ public:
     GpuImage imgRestirRes[2];
     GpuImage imgRestirGeom[2];
     GpuImage imgRestirGi[2];
+    GpuImage imgRestirGiMeta[2];
     GpuImage imgBindlessWhite;
     std::vector<GpuImage> bindlessTextures;
     GpuImage imgHdrInput;
@@ -201,6 +202,9 @@ public:
     RrPreset rrPreset = RrPreset::Default;
     int ptSpp = 1;
     int ptBounces = 2;
+    bool restirGiEnabled = false; // OFF by default for sharpest DLSS-RR / NRD; toggle in Studio UI for RTXDI-style ReSTIR GI
+    bool restirDiEnabled = true;  // Used only when scene has >4 lights
+    bool restirResetPending = true;
     bool hwRtSupported = false;
     RtAccelManager rtAccel;
     std::vector<GpuObject> cachedGpuObjs;
@@ -2004,6 +2008,7 @@ public:
         createRenderResTargets();
         if (nrd.isAvailable()) nrd.resize(renderW, renderH);
         upscaler.onResolutionChanged();
+        restirResetPending = true;
         if (frameGenMode == FrameGenMode::DlssG && sl.dlssGSupported) {
             dlssGConfigurePending = true;
         }
@@ -2038,8 +2043,10 @@ public:
         createStorageImage(imgRestirRes[1], renderW, renderH, VK_FORMAT_R32G32B32A32_SFLOAT);
         createStorageImage(imgRestirGeom[0],renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(imgRestirGeom[1],renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(imgRestirGi[0],  renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(imgRestirGi[1],  renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgRestirGi[0],     renderW, renderH, VK_FORMAT_R32G32B32A32_SFLOAT);
+        createStorageImage(imgRestirGi[1],     renderW, renderH, VK_FORMAT_R32G32B32A32_SFLOAT);
+        createStorageImage(imgRestirGiMeta[0], renderW, renderH, VK_FORMAT_R32G32B32A32_SFLOAT);
+        createStorageImage(imgRestirGiMeta[1], renderW, renderH, VK_FORMAT_R32G32B32A32_SFLOAT);
         createStorageImage(imgHdrInput,    renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         createStorageImage(gRrAlbedo,      renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(gRrSpecAlbedo,  renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
@@ -2073,6 +2080,8 @@ public:
         destroyImage(imgRestirGeom[1]);
         destroyImage(imgRestirGi[0]);
         destroyImage(imgRestirGi[1]);
+        destroyImage(imgRestirGiMeta[0]);
+        destroyImage(imgRestirGiMeta[1]);
         destroyImage(imgHdrInput);
         destroyImage(gRrAlbedo);
         destroyImage(gRrSpecAlbedo);
@@ -2140,6 +2149,8 @@ public:
             bindings.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         }
         bindings.push_back({58, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, uint32_t(Scene::MAX_BINDLESS_TEXTURES), VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        bindings.push_back({59, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        bindings.push_back({60, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
 
         VkDescriptorSetLayoutCreateInfo dlci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         dlci.bindingCount = uint32_t(bindings.size());
@@ -2154,7 +2165,7 @@ public:
         std::vector<VkDescriptorPoolSize> sizes = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 84},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 120},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 160}
         };
         if (hwRtSupported) {
@@ -2189,7 +2200,7 @@ public:
                 {bvhBuf.buffer, 0, bvhBuf.size}
             };
 
-            VkImageView imgViews[37] = {
+            VkImageView imgViews[39] = {
                 gAlbedoMetal.view, gNormalRough.view, gWorldPosDepth.view, gEmissiveCoat.view, // 4..7
                 imgDummy.view, imgDummy.view, imgDummy.view,                                   // 8..10 (unused)
                 gDepth.view, gMotionVec.view, gReactiveMask.view, imgDummy.view,               // 11..14
@@ -2201,11 +2212,12 @@ public:
                 imgTaaHist[inIdx].view, imgTaaHist[outIdx].view, imgPreWarp.view,              // 49..51
                 imgRestirRes[inIdx].view, imgRestirRes[outIdx].view,                           // 52..53
                 imgRestirGeom[inIdx].view, imgRestirGeom[outIdx].view,                         // 54..55
-                imgRestirGi[inIdx].view, imgRestirGi[outIdx].view                              // 56..57
+                imgRestirGi[inIdx].view, imgRestirGi[outIdx].view,                             // 56..57
+                imgRestirGiMeta[inIdx].view, imgRestirGiMeta[outIdx].view                      // 59..60
             };
-            uint32_t imgBindings[37] = {4,5,6,7, 8,9,10, 11,12,13,14, 15, 17,18, 21,22,23, 29,30,31,32,33, 43,44,45,46,47,48, 49,50,51, 52,53, 54,55, 56,57};
-            VkDescriptorImageInfo iInfos[37]{};
-            for (int i = 0; i < 37; ++i) iInfos[i] = {VK_NULL_HANDLE, imgViews[i], VK_IMAGE_LAYOUT_GENERAL};
+            uint32_t imgBindings[39] = {4,5,6,7, 8,9,10, 11,12,13,14, 15, 17,18, 21,22,23, 29,30,31,32,33, 43,44,45,46,47,48, 49,50,51, 52,53, 54,55, 56,57, 59,60};
+            VkDescriptorImageInfo iInfos[39]{};
+            for (int i = 0; i < 39; ++i) iInfos[i] = {VK_NULL_HANDLE, imgViews[i], VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo hdriInfo{hdriSampler, imgHdri.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorImageInfo pbrInfos[3] = {
                 {pbrSampler, imgPbrAlbedo.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -2220,7 +2232,7 @@ public:
                 bindlessInfos[bi] = {pbrSampler, v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             }
 
-            std::vector<VkWriteDescriptorSet> writes(hwRtSupported ? 58 : 56);
+            std::vector<VkWriteDescriptorSet> writes(hwRtSupported ? 60 : 58);
             uint32_t wi = 0;
             uint32_t bufBindings[5] = {0, 1, 2, 3, 28};
             for (int i = 0; i < 5; ++i) {
@@ -2232,7 +2244,7 @@ public:
                 writes[wi].pBufferInfo = &bInfos[i];
                 wi++;
             }
-            for (int i = 0; i < 37; ++i) {
+            for (int i = 0; i < 39; ++i) {
                 writes[wi].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 writes[wi].dstSet = descSets[p];
                 writes[wi].dstBinding = imgBindings[i];
@@ -2538,6 +2550,9 @@ public:
         // bit 0: read imgHdrOutput, bit 1: LODs, bit 2: Pure PT, bit 3: imgHdrOutput full-res,
         // bit 4: NRD RELAX, bit 5: TAA reads imgHdrInput (RAW), bit 6: TAA reset, bit 7: useTaaOut,
         // bit 8: defer HUD composite to latewarp.comp (so Reflex 2 Frame Warp never warps HUD)
+        // bit 9: ReSTIR GI enabled, bit 10: ReSTIR DI enabled, bit 11: ReSTIR history reset, bit 12: DLSS-RR active (enables RTXDI decorrelation)
+        bool doRestirReset = outReset || (frameIndex == 0) || restirResetPending;
+        restirResetPending = false;
         int mfInt = (useHdrOut ? 1 : 0)
                   + (lodEnabled ? 2 : 0)
                   + 4
@@ -2546,7 +2561,11 @@ public:
                   + (taaReadHdrIn ? 32 : 0)
                   + (taaReset ? 64 : 0)
                   + (useTaa ? 128 : 0)
-                  + (latewarpActive ? 256 : 0);
+                  + (latewarpActive ? 256 : 0)
+                  + (restirGiEnabled ? 512 : 0)
+                  + (restirDiEnabled ? 1024 : 0)
+                  + (doRestirReset ? 2048 : 0)
+                  + (useDlssRR ? 4096 : 0);
         float modeFlags = float(mfInt);
         ubo.skyHorizon_reflStr = Vec4(Vec3(float(displayW), float(displayH), modeFlags), env.reflStrength);
         ubo.renderParams = Vec4(float(renderW), float(renderH), float(lastObjCount), float(lastLightCount));
@@ -2678,6 +2697,7 @@ public:
         ensureGeneral(imgRestirRes[0]); ensureGeneral(imgRestirRes[1]);
         ensureGeneral(imgRestirGeom[0]);ensureGeneral(imgRestirGeom[1]);
         ensureGeneral(imgRestirGi[0]);  ensureGeneral(imgRestirGi[1]);
+        ensureGeneral(imgRestirGiMeta[0]); ensureGeneral(imgRestirGiMeta[1]);
         ensureGeneral(imgPreWarp);
         ensureGeneral(gRrAlbedo);      ensureGeneral(gRrSpecAlbedo);
         ensureGeneral(gRrNormals);     ensureGeneral(gRrRoughness);

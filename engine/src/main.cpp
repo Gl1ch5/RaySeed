@@ -358,6 +358,19 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
             int bnc = renderer.ptBounces;
             if (ImGui::SliderInt("Bounces", &bnc, 1, 4)) renderer.setPtBounces(bnc);
 
+            ImGui::Separator();
+            if (ImGui::Checkbox("ReSTIR GI (RTXDI Reservoir)", &renderer.restirGiEnabled)) {
+                renderer.restirResetPending = true;
+                renderer.dlssResetPending = true;
+                renderer.nrdResetPending = true;
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("NVIDIA RTXDI-style secondary-hit reservoir resampling (position/normal/Lo/W/M/age,\nJacobian, visibility ray & DLSS-RR stochastic decorrelation). OFF by default for sharpest DLSS-RR/NRD.");
+            }
+            if (ImGui::Checkbox("ReSTIR DI (>4 Lights)", &renderer.restirDiEnabled)) {
+                renderer.restirResetPending = true;
+            }
+
             const char* aovs[] = {"0: Beauty", "1: Indirect GI+Refl", "2: Spec Hit Dist", "3: Normals", "4: Albedo", "5: Roughness", "6: Depth", "7: Motion Vectors"};
             int dbg = 0;
             { std::lock_guard<std::mutex> lk(scene.mtx); dbg = scene.env.debugMode; }

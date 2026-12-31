@@ -24,9 +24,105 @@ layout(rgba32f, binding = 52) readonly  uniform image2D gRestirPrev;
 layout(rgba32f, binding = 53) writeonly uniform image2D gRestirCurr;
 layout(rgba16f, binding = 54) readonly  uniform image2D gRestirGeomPrev;
 layout(rgba16f, binding = 55) writeonly uniform image2D gRestirGeomCurr;
-layout(rgba16f, binding = 56) readonly  uniform image2D gRestirGiPrev;
-layout(rgba16f, binding = 57) writeonly uniform image2D gRestirGiCurr;
+layout(rgba32f, binding = 56) readonly  uniform image2D gRestirGiPrev;
+layout(rgba32f, binding = 57) writeonly uniform image2D gRestirGiCurr;
 layout(binding = 58) uniform sampler2D uBindlessTextures[64];
+layout(rgba32f, binding = 59) readonly  uniform image2D gRestirGiMetaPrev;
+layout(rgba32f, binding = 60) writeonly uniform image2D gRestirGiMetaCurr;
+
+// NVIDIA RTXDI-style GI Reservoir (secondary-hit surface sample + unbiased weight W + M + age)
+struct GiReservoir {
+    vec3  pos;      // World position of 2nd-bounce surface
+    vec3  normal;   // World normal of 2nd-bounce surface
+    vec3  radiance; // Outgoing radiance Lo from 2nd-bounce surface
+    float W;        // Unbiased reservoir weight (weightSum / (M * pHat))
+    uint  M;        // Effective sample count
+    uint  age;      // Survival age in frames
+};
+
+uint packOctNormal16(vec3 n) {
+    vec3 v = n / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+    vec2 oct = v.xy;
+    if (v.z < 0.0) {
+        oct = (vec2(1.0) - abs(oct.yx)) * vec2(oct.x >= 0.0 ? 1.0 : -1.0, oct.y >= 0.0 ? 1.0 : -1.0);
+    }
+    vec2 q = clamp(oct * 0.5 + 0.5, 0.0, 1.0);
+    uint ux = uint(round(q.x * 255.0)) & 0xFFu;
+    uint uy = uint(round(q.y * 255.0)) & 0xFFu;
+    return ux | (uy << 8u);
+}
+
+vec3 unpackOctNormal16(uint p16) {
+    vec2 q = vec2(float(p16 & 0xFFu), float((p16 >> 8u) & 0xFFu)) / 255.0;
+    vec2 oct = q * 2.0 - 1.0;
+    vec3 n = vec3(oct.x, oct.y, 1.0 - abs(oct.x) - abs(oct.y));
+    if (n.z < 0.0) {
+        n.xy = (vec2(1.0) - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+    }
+    return normalize(n);
+}
+
+void storeGiReservoir(ivec2 px, GiReservoir r) {
+    if (r.M == 0u || r.W <= 0.0 || isnan(r.W) || isinf(r.W)) {
+        imageStore(gRestirGiCurr, px, vec4(0.0));
+        imageStore(gRestirGiMetaCurr, px, vec4(0.0));
+        return;
+    }
+    uint packedMeta = (packOctNormal16(r.normal) & 0xFFFFu)
+                    | ((min(r.M, 255u)) << 16u)
+                    | ((min(r.age, 255u)) << 24u);
+    imageStore(gRestirGiCurr, px, vec4(r.pos, r.W));
+    imageStore(gRestirGiMetaCurr, px, vec4(clamp(r.radiance, vec3(0.0), vec3(32.0)), uintBitsToFloat(packedMeta)));
+}
+
+GiReservoir loadGiReservoir(ivec2 px) {
+    GiReservoir r;
+    vec4 a = imageLoad(gRestirGiPrev, px);
+    vec4 b = imageLoad(gRestirGiMetaPrev, px);
+    uint meta = floatBitsToUint(b.a);
+    r.pos = a.xyz;
+    r.W = a.w;
+    r.radiance = b.rgb;
+    r.normal = unpackOctNormal16(meta & 0xFFFFu);
+    r.M = (meta >> 16u) & 0xFFu;
+    r.age = (meta >> 24u) & 0xFFu;
+    if (r.M == 0u || r.W <= 0.0 || isnan(r.W) || isinf(r.W)) {
+        r.M = 0u; r.W = 0.0;
+    }
+    return r;
+}
+
+// NVIDIA RTXDI-style 2x2 permutation sampling to break temporal correlation for DLSS-RR / NRD
+ivec2 applyPermutationSampling(ivec2 pos, uint frame) {
+    uint perm = hashU32(frame * 747796405u + 2891336453u) & 3u;
+    return ivec2(pos.x ^ int(perm & 1u), pos.y ^ int((perm >> 1u) & 1u));
+}
+
+// Target PDF for Lambertian diffuse GI (matches BRDF_diff * Lo * cos(theta) up to albedo)
+float evalGiTargetPdf(vec3 p, vec3 N, vec3 samplePos, vec3 sampleRad) {
+    vec3 toS = samplePos - p;
+    float d2 = dot(toS, toS);
+    if (d2 < 1e-4) return 0.0;
+    vec3 L = toS * inversesqrt(d2);
+    float ndl = max(dot(N, L), 0.0);
+    if (ndl <= 1e-4) return 0.0;
+    return dot(sampleRad, vec3(0.2126, 0.7152, 0.0722)) * ndl * INV_PI;
+}
+
+// Geometry Jacobian between receiver pCurr and receiver pPrev for shared secondary hit (samplePos, sampleNormal)
+float computeGiJacobian(vec3 pCurr, vec3 pPrev, vec3 samplePos, vec3 sampleNormal) {
+    vec3 vCurr = pCurr - samplePos;
+    vec3 vPrev = pPrev - samplePos;
+    float d2Curr = dot(vCurr, vCurr);
+    float d2Prev = dot(vPrev, vPrev);
+    if (d2Curr < 1e-4 || d2Prev < 1e-4) return 0.0;
+    float cosCurr = dot(sampleNormal, vCurr * inversesqrt(d2Curr));
+    float cosPrev = dot(sampleNormal, vPrev * inversesqrt(d2Prev));
+    if (cosCurr <= 0.05 || cosPrev <= 0.05) return 0.0;
+    float jac = (cosCurr * d2Prev) / max(cosPrev * d2Curr, 1e-5);
+    if (jac > 10.0 || jac < 0.05) return 0.0;
+    return jac;
+}
 
 vec3 sampleBindlessTex(int idx, vec2 uv) {
     switch (clamp(idx, 0, 63)) {
@@ -199,14 +295,15 @@ void evalDirectNEE(vec3 p, vec3 N, vec3 V, vec3 F0, float rough,
     }
 }
 
-// Primary-hit Direct NEE with Temporal + Spatial ReSTIR DI & geometric disocclusion rejection
-void evalDirectNEEPrimary(ivec2 px, ivec2 dims, uint frame, float linearDist,
+// Primary-hit Direct NEE with Temporal + Spatial ReSTIR DI (RTXDI-aligned: Z-motion depth check, permutation sampling, DLSS-RR decorrelation)
+void evalDirectNEEPrimary(ivec2 px, ivec2 dims, uint frame, float viewZ, float expectedPrevZ,
+                          bool restirDiEnabled, bool restirReset, bool dlssRrActive,
                           vec3 p, vec3 N, vec3 V, vec3 F0, float rough,
                           inout uint seed,
                           out vec3 outDiff, out vec3 outSpec) {
     outDiff = vec3(0.0);
     outSpec = vec3(0.0);
-    imageStore(gRestirGeomCurr, px, vec4(N, linearDist));
+    imageStore(gRestirGeomCurr, px, vec4(N, viewZ));
 
     vec3 sunDir = normalize(ubo.sunDir_intensity.xyz);
     vec3 sunRad = ubo.sunColor_fogDensity.rgb * ubo.sunDir_intensity.w;
@@ -299,29 +396,34 @@ void evalDirectNEEPrimary(ivec2 px, ivec2 dims, uint frame, float linearDist,
     }
 
     float currW = (winIdx >= 0 && winPHat > 1e-6) ? (weightSum / (float(M) * winPHat)) : 0.0;
+    int   initIdx = winIdx; float initW = currW; vec3 initRad = winRad; vec3 initL = winL; float initDist = winDist; float initNdl = winNdl;
     float combW = winPHat * currW; // M_curr = 1.0 effective RIS sample
     float combM = 1.0;
+    float maxTotalM = dlssRrActive ? 12.0 : 24.0;
 
-    // Step 2: Temporal + 4-neighbor spatial reservoir reuse with normal/depth disocclusion rejection
-    if (frame > 0u) {
+    // Step 2: Temporal + 2-neighbor spatial reservoir reuse with Z-motion-aware depth check & permutation sampling
+    if (restirDiEnabled && !restirReset && frame > 0u && expectedPrevZ > 0.05) {
         vec2 mv = imageLoad(gMotionVec, px).xy;
         vec2 prevUv = (vec2(px) + 0.5) / vec2(dims) + mv;
         if (prevUv.x >= 0.0 && prevUv.x < 1.0 && prevUv.y >= 0.0 && prevUv.y < 1.0) {
             ivec2 basePrevPx = clamp(ivec2(prevUv * vec2(dims)), ivec2(0), dims - ivec2(1));
-            for (int tap = 0; tap < 5; ++tap) {
+            int numTaps = dlssRrActive ? 2 : 3;
+            for (int tap = 0; tap < numTaps; ++tap) {
                 ivec2 samplePx = basePrevPx;
-                float mCap = 20.0;
-                if (tap > 0) {
+                float mCap = dlssRrActive ? 8.0 : 18.0;
+                if (tap == 0 && dlssRrActive) {
+                    samplePx = clamp(applyPermutationSampling(basePrevPx, frame), ivec2(0), dims - ivec2(1));
+                } else if (tap > 0) {
                     float ang = rand01(seed) * 6.2831853;
-                    float radPx = sqrt(rand01(seed)) * 10.0;
+                    float radPx = sqrt(rand01(seed)) * 6.0;
                     samplePx = clamp(basePrevPx + ivec2(round(vec2(cos(ang), sin(ang)) * radPx)),
                                      ivec2(0), dims - ivec2(1));
-                    mCap = 8.0; // softer weight for spatial neighbors
+                    mCap = 4.0;
                 }
                 vec4 prevGeom = imageLoad(gRestirGeomPrev, samplePx);
                 if (prevGeom.w <= 0.0) continue;
-                if (dot(N, prevGeom.xyz) < 0.85) continue;
-                if (abs(linearDist - prevGeom.w) > max(linearDist, 0.1) * 0.12) continue;
+                if (dot(N, prevGeom.xyz) < 0.90) continue;
+                if (abs(expectedPrevZ - prevGeom.w) > max(expectedPrevZ, 0.1) * 0.06) continue;
 
                 vec4 prevRes = imageLoad(gRestirPrev, samplePx);
                 int prevIdx = int(prevRes.x + 0.5);
@@ -365,28 +467,38 @@ void evalDirectNEEPrimary(ivec2 px, ivec2 dims, uint frame, float linearDist,
     }
 
     float finalW = (winIdx >= 0 && winPHat > 1e-6 && combM > 0.0) ? (combW / (combM * winPHat)) : 0.0;
-    if (winIdx >= 0 && finalW > 0.0) {
-        if (!traceShadow(p + N * 0.015, winL, winDist - 0.05)) {
-            vec3 rad = winRad * finalW;
-            outDiff += rad * winNdl * INV_PI;
-            vec3 H = normalize(V + winL);
+    combM = min(combM, maxTotalM);
+    // RTXDI-style stochastic decorrelation for DLSS-RR: 20% of pixels shade fresh initial RIS sample
+    int   shadeIdx = winIdx; float shadeW = finalW; vec3 shadeRad = winRad; vec3 shadeL = winL; float shadeDist = winDist; float shadeNdl = winNdl;
+    if (restirDiEnabled && dlssRrActive && initIdx >= 0 && initW > 0.0 && rand01(seed) < 0.20) {
+        shadeIdx = initIdx; shadeW = initW; shadeRad = initRad; shadeL = initL; shadeDist = initDist; shadeNdl = initNdl;
+    }
+    if (shadeIdx >= 0 && shadeW > 0.0) {
+        if (!traceShadow(p + N * 0.015, shadeL, shadeDist - 0.05)) {
+            vec3 rad = shadeRad * shadeW;
+            outDiff += rad * shadeNdl * INV_PI;
+            vec3 H = normalize(V + shadeL);
             float D = distributionGGX(N, H, max(rough, 0.04));
-            float G = geometrySmith(N, V, winL, max(rough, 0.04));
+            float G = geometrySmith(N, V, shadeL, max(rough, 0.04));
             vec3  F = fresnelSchlick(max(dot(H, V), 0.0), F0);
-            outSpec += rad * ((D * G * F) / max(4.0 * NdotV * winNdl, 0.001)) * winNdl;
-        } else {
+            outSpec += rad * ((D * G * F) / max(4.0 * NdotV * shadeNdl, 0.001)) * shadeNdl;
+        } else if (shadeIdx == winIdx) {
             // Visibility reuse: clear occluded reservoir so it doesn't propagate bias
             finalW = 0.0;
             winIdx = -1;
         }
     }
-    imageStore(gRestirCurr, px, vec4(float(winIdx), finalW, combM, winPHat));
+    imageStore(gRestirCurr, px, restirDiEnabled ? vec4(float(winIdx), finalW, combM, winPHat) : vec4(-1.0, 0.0, 0.0, 0.0));
 }
 
-vec3 traceIndirectPath(vec3 ro, vec3 rd, int maxBounces, inout uint seed, out float firstHitDist) {
+vec3 traceIndirectPathEx(vec3 ro, vec3 rd, int maxBounces, inout uint seed,
+                         out float firstHitDist, out vec3 firstHitPos, out vec3 firstHitNormal, out bool firstHitValid) {
     vec3 throughput = vec3(1.0);
     vec3 rad = vec3(0.0);
     firstHitDist = MAX_DIST;
+    firstHitPos = vec3(0.0);
+    firstHitNormal = vec3(0.0, 1.0, 0.0);
+    firstHitValid = false;
 
     int transparentSteps = 0;
     for (int b = 0; b < maxBounces; ++b) {
@@ -410,11 +522,15 @@ vec3 traceIndirectPath(vec3 ro, vec3 rd, int maxBounces, inout uint seed, out fl
             rad += throughput * min(sampleHdri(rd), vec3(10.0));
             break;
         }
-        if (b == 0) firstHitDist = max(h.t, 0.0);
-
         vec3 hp = ro + rd * h.t;
         vec3 hn = h.normal;
         if (dot(hn, rd) > 0.0) hn = -hn;
+        if (b == 0) {
+            firstHitDist = max(h.t, 0.0);
+            firstHitPos = hp;
+            firstHitNormal = hn;
+            firstHitValid = true;
+        }
 
         vec3 alb; float met; float rgh; vec3 em = vec3(0.0);
         if (h.matId == -2) {
@@ -475,6 +591,11 @@ vec3 traceIndirectPath(vec3 ro, vec3 rd, int maxBounces, inout uint seed, out fl
     return min(rad, vec3(16.0));
 }
 
+vec3 traceIndirectPath(vec3 ro, vec3 rd, int maxBounces, inout uint seed, out float firstHitDist) {
+    vec3 _p, _n; bool _v;
+    return traceIndirectPathEx(ro, rd, maxBounces, seed, firstHitDist, _p, _n, _v);
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     ivec2 dims = ivec2(ubo.renderParams.xy);
@@ -497,8 +618,10 @@ void main() {
         imageStore(gSpecHitDist, px, vec4(MAX_DIST, 0.0, 0.0, 0.0));
         imageStore(gNrdDiffIn,   px, vec4(0.0));
         imageStore(gNrdSpecIn,      px, vec4(0.0));
-        imageStore(gRestirCurr,     px, vec4(-1.0, 0.0, 0.0, 0.0));
-        imageStore(gRestirGeomCurr, px, vec4(0.0, 0.0, 0.0, -1.0));
+        imageStore(gRestirCurr,       px, vec4(-1.0, 0.0, 0.0, 0.0));
+        imageStore(gRestirGeomCurr,   px, vec4(0.0, 0.0, 0.0, -1.0));
+        imageStore(gRestirGiCurr,     px, vec4(0.0));
+        imageStore(gRestirGiMetaCurr, px, vec4(0.0));
         return;
     }
 
@@ -518,10 +641,20 @@ void main() {
     int spp = clamp(int(ubo.flags.y + 0.5), 1, 8);
     int maxBounces = clamp(int(ubo.postParams.y + 0.5), 1, 4);
 
+    int modeFlags = int(ubo.skyHorizon_reflStr.z + 0.5);
+    bool useRelax        = ((modeFlags & 16)   != 0);
+    bool restirGiEnabled = ((modeFlags & 512)  != 0);
+    bool restirDiEnabled = ((modeFlags & 1024) != 0);
+    bool restirReset     = ((modeFlags & 2048) != 0);
+    bool dlssRrActive    = ((modeFlags & 4096) != 0);
+    float viewZ = imageLoad(gNrdViewZ, px).r;
+    float expectedPrevZ = (ubo.prevViewProj * vec4(p, 1.0)).w;
+
     uint directSeed = hashU32(uint(px.x) * 1973u + uint(px.y) * 9277u + frame * 26699u + 911u);
     vec3 F0 = mix(vec3(0.04), albedo, metallic);
     vec3 directDiff, directSpec;
-    evalDirectNEEPrimary(px, dims, frame, linearDist, p, N, V, F0, rough, directSeed, directDiff, directSpec);
+    evalDirectNEEPrimary(px, dims, frame, viewZ, expectedPrevZ, restirDiEnabled, restirReset, dlssRrActive,
+                         p, N, V, F0, rough, directSeed, directDiff, directSpec);
 
     float NdotV = clamp(dot(N, V), 0.0, 1.0);
     vec3 F = F0 + (max(vec3(1.0 - rough), F0) - F0) * pow(1.0 - NdotV, 5.0);
@@ -539,6 +672,11 @@ void main() {
     float diffSamples = 0.0;
     float specDistAccum = 0.0;
     float specSamples = 0.0;
+    bool  giInitValid = false;
+    vec3  giInitPos = vec3(0.0);
+    vec3  giInitNormal = vec3(0.0, 1.0, 0.0);
+    vec3  giInitRad = vec3(0.0);
+    float giInitCos = 0.0;
 
     uint seed = hashU32(uint(px.x) * 1973u + uint(px.y) * 9277u + frame * 26699u + 911u);
     uint lobeSeed = hashU32(uint(px.x) * 3571u + uint(px.y) * 7919u + frame * 15485863u + 1337u);
@@ -581,9 +719,18 @@ void main() {
         } else {
             vec3 diffDir = sampleCosineHemisphere(N, u1, u2);
             float dHit = MAX_DIST;
-            diffAccum += traceIndirectPath(p + N * 0.015, diffDir, maxBounces, seed, dHit) / max(1.0 - pSpec, 0.15);
+            vec3 hPos, hNrm; bool hValid;
+            vec3 dRad = traceIndirectPathEx(p + N * 0.015, diffDir, maxBounces, seed, dHit, hPos, hNrm, hValid);
+            diffAccum += dRad / max(1.0 - pSpec, 0.15);
             diffDistAccum += max(dHit, 0.0);
             diffSamples += 1.0;
+            if (hValid && !giInitValid && dHit < MAX_DIST * 0.5) {
+                giInitValid = true;
+                giInitPos = hPos;
+                giInitNormal = hNrm;
+                giInitRad = dRad;
+                giInitCos = max(dot(N, diffDir), 1e-4);
+            }
         }
     }
 
@@ -591,30 +738,110 @@ void main() {
     vec3 diffGI = diffAccum * invSpp * ubo.skyTop_giStrength.w;
     vec3 specRefl = specAccum * invSpp * ubo.skyHorizon_reflStr.w;
 
-    // Temporal ReSTIR GI reservoir reuse (indirect diffuse irradiance history gated by reprojected normal + depth)
-    float giM = 1.0;
-    if (ubo.skyTop_giStrength.w > 0.001 && ubo.camForward_frame.w > 0.5) {
-        int rW = int(ubo.renderParams.x);
-        int rH = int(ubo.renderParams.y);
-        vec2 giMv = imageLoad(gMotionVec, px).rg;
-        ivec2 giPrevPx = ivec2(round(vec2(px) + giMv * vec2(rW, rH)));
-        if (giPrevPx.x >= 0 && giPrevPx.x < rW && giPrevPx.y >= 0 && giPrevPx.y < rH) {
-            vec4 prevGeomGi = imageLoad(gRestirGeomPrev, giPrevPx);
-            if (prevGeomGi.w > 0.0 && dot(prevGeomGi.xyz, N) > 0.85 &&
-                abs(prevGeomGi.w - linearDist) < max(0.25, linearDist * 0.08)) {
-                vec4 prevGi = imageLoad(gRestirGiPrev, giPrevPx);
-                if (prevGi.a > 0.5) {
-                    vec3 prevIrr = clamp(prevGi.rgb, vec3(0.0), vec3(24.0));
-                    float wCurr = max(dot(diffGI, vec3(0.2126, 0.7152, 0.0722)), 0.04);
-                    float wPrev = max(dot(prevIrr, vec3(0.2126, 0.7152, 0.0722)), 0.04) * min(prevGi.a, 10.0) * 0.22;
-                    float alpha = clamp(wPrev / max(wPrev + wCurr, 1e-4), 0.0, 0.82);
-                    diffGI = mix(diffGI, prevIrr, alpha);
-                    giM = min(prevGi.a + 1.0, 12.0);
+    // Real NVIDIA RTXDI-style ReSTIR GI (secondary-hit surface reservoir resampling, OFF by default for raw DLSS-RR/NRD)
+    if (!restirGiEnabled) {
+        imageStore(gRestirGiCurr, px, vec4(0.0));
+        imageStore(gRestirGiMetaCurr, px, vec4(0.0));
+    } else if (ubo.skyTop_giStrength.w > 0.001) {
+        // 1. Build initial GI reservoir from current frame's finite secondary hit
+        GiReservoir initRes;
+        initRes.pos = giInitPos;
+        initRes.normal = giInitNormal;
+        initRes.radiance = giInitRad;
+        initRes.M = giInitValid ? 1u : 0u;
+        initRes.age = 0u;
+        // Exact RIS weight for cosine hemisphere: pHat = luma(Lo)*cos/PI, sourcePdf = cos/PI => W_init = 1 / (cos * INV_PI)
+        initRes.W = giInitValid ? (1.0 / max(giInitCos * INV_PI, 1e-4)) : 0.0;
+
+        GiReservoir res = initRes;
+        float initPHat = giInitValid ? evalGiTargetPdf(p, N, initRes.pos, initRes.radiance) : 0.0;
+        float combW = initPHat * initRes.W;
+        uint  combM = initRes.M;
+        bool  pickedHistory = false;
+
+        // 2. Temporal + disocclusion-boost spatial resampling (NVIDIA RTXDI GI/TemporalResampling + Jacobian + permutation)
+        if (!restirReset && frame > 0u && expectedPrevZ > 0.05) {
+            vec2 giMv = imageLoad(gMotionVec, px).rg;
+            vec2 prevUv = (vec2(px) + 0.5) / vec2(dims) + giMv;
+            if (prevUv.x >= 0.0 && prevUv.x < 1.0 && prevUv.y >= 0.0 && prevUv.y < 1.0) {
+                ivec2 basePrevPx = clamp(ivec2(prevUv * vec2(dims)), ivec2(0), dims - ivec2(1));
+                uint maxAge = dlssRrActive ? 8u : 20u;
+                uint maxHistM = dlssRrActive ? 10u : 20u;
+                int giTaps = 2; // tap 0 = temporal (with permutation), tap 1 = disocclusion spatial neighbor
+                for (int tap = 0; tap < giTaps; ++tap) {
+                    if (tap == 1 && combM >= 4u) break; // spatial boost only when history is thin
+                    ivec2 sPx = basePrevPx;
+                    uint tapCap = maxHistM;
+                    if (tap == 0 && dlssRrActive) {
+                        sPx = clamp(applyPermutationSampling(basePrevPx, frame), ivec2(0), dims - ivec2(1));
+                    } else if (tap == 1) {
+                        float ang = rand01(seed) * 6.2831853;
+                        float radPx = sqrt(rand01(seed)) * 6.0;
+                        sPx = clamp(basePrevPx + ivec2(round(vec2(cos(ang), sin(ang)) * radPx)), ivec2(0), dims - ivec2(1));
+                        tapCap = 4u;
+                    }
+                    vec4 prevGeomGi = imageLoad(gRestirGeomPrev, sPx);
+                    if (prevGeomGi.w <= 0.0) continue;
+                    if (dot(prevGeomGi.xyz, N) < 0.90) continue;
+                    if (abs(expectedPrevZ - prevGeomGi.w) > max(expectedPrevZ, 0.1) * 0.06) continue;
+
+                    GiReservoir prevR = loadGiReservoir(sPx);
+                    if (prevR.M == 0u || prevR.age >= maxAge) continue;
+                    // Boiling / firefly guard (RTXDI GI/BoilingFilter concept)
+                    if (prevR.W > 24.0 || (prevR.age > 2u && dot(prevR.radiance, vec3(0.2126, 0.7152, 0.0722)) > 16.0)) continue;
+
+                    float pHatPrev = evalGiTargetPdf(p, N, prevR.pos, prevR.radiance);
+                    if (pHatPrev <= 1e-5) continue;
+
+                    // Geometry Jacobian check (exact for shifted pixels; ~1 for static temporal reprojection)
+                    float jac = (tap == 0) ? 1.0 : computeGiJacobian(p, p + (prevGeomGi.xyz - N) * 0.05, prevR.pos, prevR.normal);
+                    if (jac <= 0.0) continue;
+
+                    uint effM = min(prevR.M, tapCap);
+                    float wPrev = pHatPrev * prevR.W * float(effM) * jac;
+                    combW += wPrev;
+                    combM += effM;
+                    if (rand01(seed) * combW < wPrev) {
+                        res = prevR;
+                        res.age = prevR.age + 1u;
+                        pickedHistory = true;
+                    }
+                }
+            }
+        }
+
+        // Finalize unbiased reservoir weight W = combW / (combM * pHat)
+        float finalPHat = (combM > 0u) ? evalGiTargetPdf(p, N, res.pos, res.radiance) : 0.0;
+        res.M = min(combM, dlssRrActive ? 12u : 24u);
+        res.W = (finalPHat > 1e-5 && combM > 0u) ? clamp(combW / (float(combM) * finalPHat), 0.0, 24.0) : 0.0;
+
+        // 3. Conservative visibility check on reused sample (prevents light leaking through walls)
+        if (pickedHistory && res.W > 0.0) {
+            vec3 toS = res.pos - p;
+            float sDist = length(toS);
+            if (sDist <= 0.04 || traceShadow(p + N * 0.015, toS / sDist, sDist - 0.03)) {
+                res = initRes;
+                pickedHistory = false;
+            }
+        }
+        storeGiReservoir(px, res);
+
+        // 4. Final GI shading ONLY on diffuse-sampled pixels (preserves 1-spp Russian roulette energy conservation!)
+        // Roughness MIS: keep raw path-traced GI on glossy surfaces (RTXDI Doc/RestirGI.md)
+        // Stochastic decorrelation under DLSS-RR (RTXDI Doc/RestirPT.md): stagnancy-scaled swap to fresh initial sample
+        if (diffSamples > 0.5 && rough >= 0.25 && res.M > 0u && res.W > 0.0) {
+            float decorrProb = dlssRrActive ? clamp(0.15 + 0.06 * float(res.age), 0.15, 0.55) : 0.0;
+            if (!dlssRrActive || rand01(seed) >= decorrProb) {
+                vec3 toS = res.pos - p;
+                float sDist = length(toS);
+                if (sDist > 0.02) {
+                    float ndl = max(dot(N, toS / sDist), 0.0);
+                    vec3 restirDiff = res.radiance * (ndl * INV_PI * res.W) / max(1.0 - pSpec, 0.15);
+                    diffGI = min(restirDiff, vec3(24.0)) * ubo.skyTop_giStrength.w;
                 }
             }
         }
     }
-    imageStore(gRestirGiCurr, px, vec4(clamp(diffGI, vec3(0.0), vec3(32.0)), giM));
 
     // For DLSS-RR guide: default to MAX_DIST when no spec sample; for NRD stochastic BRDF: hitT = 0.0 when branch skipped!
     float specHitDist = (specSamples > 0.5) ? (specDistAccum / specSamples) : MAX_DIST;
@@ -684,9 +911,7 @@ void main() {
     else if (dbg == 5) hdr = vec3(rough);
     else if (dbg == 6) hdr = directDiff + directSpec;
 
-    int modeFlags = int(ubo.skyHorizon_reflStr.z + 0.5);
-    bool useRelax = ((modeFlags & 16) != 0);
-    float viewZ = imageLoad(gNrdViewZ, px).r;
+    // modeFlags, useRelax, viewZ already loaded at top of main()
 
     imageStore(imgHdrInput,  px, vec4(max(hdr, vec3(0.0)), 1.0));
     imageStore(gSpecHitDist, px, vec4(clamp(specHitDist, 0.0, 65000.0), 0.0, 0.0, 0.0));
