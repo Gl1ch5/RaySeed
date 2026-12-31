@@ -124,6 +124,125 @@ float computeGiJacobian(vec3 pCurr, vec3 pPrev, vec3 samplePos, vec3 sampleNorma
     return jac;
 }
 
+// ============================================================================
+// Screen-Space A/B Comparison Helpers (GTAO + SSR + SSGI, zero RT bounces)
+// ============================================================================
+bool projectToScreenUv(vec3 wp, out vec2 uv, out float viewZ) {
+    vec4 clip = ubo.currViewProj * vec4(wp, 1.0);
+    if (clip.w <= 0.05) return false;
+    vec2 ndc = clip.xy / clip.w;
+    uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    viewZ = clip.w;
+    return (uv.x >= 0.0 && uv.x < 1.0 && uv.y >= 0.0 && uv.y < 1.0);
+}
+
+vec3 sampleScreenRadiance(ivec2 hitPx, ivec2 dims, bool hasHistory) {
+    if (hasHistory) {
+        vec2 mv = imageLoad(gMotionVec, hitPx).rg;
+        vec2 prevUv = (vec2(hitPx) + 0.5) / vec2(dims) + mv;
+        if (prevUv.x >= 0.0 && prevUv.x < 1.0 && prevUv.y >= 0.0 && prevUv.y < 1.0) {
+            ivec2 prevPx = clamp(ivec2(prevUv * vec2(dims)), ivec2(0), dims - ivec2(1));
+            vec4 prevLit = imageLoad(gRestirGiPrev, prevPx);
+            if (prevLit.a > 0.5) {
+                return clamp(prevLit.rgb, vec3(0.0), vec3(12.0));
+            }
+        }
+    }
+    vec3 hAlb = imageLoad(gAlbedoMetal, hitPx).rgb;
+    vec3 hNrm = normalize(imageLoad(gNormalRough, hitPx).xyz);
+    vec3 hEm  = imageLoad(gEmissiveCoat, hitPx).rgb;
+    vec3 sunDir = normalize(ubo.sunDir_intensity.xyz);
+    vec3 sunRad = ubo.sunColor_fogDensity.rgb * ubo.sunDir_intensity.w;
+    float ndl = max(dot(hNrm, sunDir), 0.0);
+    return clamp(hEm + hAlb * sunRad * ndl * INV_PI, vec3(0.0), vec3(12.0));
+}
+
+bool screenSpaceTrace(vec3 ro, vec3 rd, float maxDist, int steps, float baseThick, float jitter,
+                      ivec2 dims, out ivec2 hitPx, out float hitDist, out float edgeFade) {
+    hitPx = ivec2(0);
+    hitDist = maxDist;
+    edgeFade = 0.0;
+    float prevT = 0.0;
+    float invSteps = 1.0 / float(steps);
+    for (int i = 1; i <= steps; ++i) {
+        float frac = (float(i) - 1.0 + jitter) * invSteps;
+        float t = maxDist * (0.04 * frac + 0.96 * frac * frac);
+        vec3 sp = ro + rd * t;
+        vec2 uv;
+        float rayZ;
+        if (!projectToScreenUv(sp, uv, rayZ)) {
+            if (i > 2) return false;
+            prevT = t;
+            continue;
+        }
+        ivec2 cPx = clamp(ivec2(uv * vec2(dims)), ivec2(0), dims - ivec2(1));
+        float sceneZ = imageLoad(gNrdViewZ, cPx).r;
+        float thick = baseThick * (1.0 + 0.05 * sceneZ);
+        if (sceneZ > 0.02 && sceneZ < MAX_DIST * 0.9 && rayZ > sceneZ + 0.015 && (rayZ - sceneZ) < thick) {
+            // 4-step binary refinement
+            float lo = prevT;
+            float hi = t;
+            ivec2 bestPx = cPx;
+            float bestT = t;
+            for (int b = 0; b < 4; ++b) {
+                float mid = 0.5 * (lo + hi);
+                vec2 mUv;
+                float mRayZ;
+                if (projectToScreenUv(ro + rd * mid, mUv, mRayZ)) {
+                    ivec2 mPx = clamp(ivec2(mUv * vec2(dims)), ivec2(0), dims - ivec2(1));
+                    float mSceneZ = imageLoad(gNrdViewZ, mPx).r;
+                    if (mSceneZ > 0.02 && mRayZ > mSceneZ) {
+                        hi = mid;
+                        bestPx = mPx;
+                        bestT = mid;
+                    } else {
+                        lo = mid;
+                    }
+                } else {
+                    lo = mid;
+                }
+            }
+            vec2 fUv = (vec2(bestPx) + 0.5) / vec2(dims);
+            vec2 border = min(fUv, vec2(1.0) - fUv);
+            edgeFade = clamp(min(border.x, border.y) * 10.0, 0.0, 1.0);
+            edgeFade *= clamp(1.0 - bestT / maxDist, 0.0, 1.0);
+            hitPx = bestPx;
+            hitDist = bestT;
+            return (edgeFade > 0.01);
+        }
+        prevT = t;
+    }
+    return false;
+}
+
+float computeGTAO(ivec2 px, ivec2 dims, vec3 p, vec3 N, float viewZ, float jitter) {
+    float occ = 0.0;
+    const int DIRS = 6;
+    const int STEPS = 3;
+    float radiusPx = clamp(32.0 / max(viewZ * 0.35, 0.5), 6.0, 36.0);
+    for (int d = 0; d < DIRS; ++d) {
+        float ang = (float(d) + jitter) * (6.2831853 / float(DIRS));
+        vec2 dir = vec2(cos(ang), sin(ang));
+        float maxSinH = 0.0;
+        for (int st = 1; st <= STEPS; ++st) {
+            float r = radiusPx * (float(st) / float(STEPS));
+            ivec2 sPx = clamp(px + ivec2(round(dir * r)), ivec2(0), dims - ivec2(1));
+            vec4 sWp = imageLoad(gWorldPosDepth, sPx);
+            if (sWp.w <= 0.0 || sWp.w >= MAX_DIST * 0.9) continue;
+            vec3 v = sWp.xyz - p;
+            float d2 = dot(v, v);
+            if (d2 < 1e-4 || d2 > 6.25) continue;
+            float invD = inversesqrt(d2);
+            float h = dot(v * invD, N);
+            float falloff = clamp(1.0 - d2 / 6.25, 0.0, 1.0);
+            maxSinH = max(maxSinH, max(h - 0.12, 0.0) * falloff);
+        }
+        occ += maxSinH;
+    }
+    return clamp(1.0 - (occ / float(DIRS)) * 1.35, 0.15, 1.0);
+}
+
+
 vec3 sampleBindlessTex(int idx, vec2 uv) {
     switch (clamp(idx, 0, 63)) {
         case 0:  return texture(uBindlessTextures[0],  uv).rgb; case 1:  return texture(uBindlessTextures[1],  uv).rgb;
@@ -643,6 +762,7 @@ void main() {
 
     int modeFlags = int(ubo.skyHorizon_reflStr.z + 0.5);
     bool ptEnabled       = ((modeFlags & 4)    != 0);
+    bool ssEnabled       = ((modeFlags & 8192) != 0);
     bool useRelax        = ((modeFlags & 16)   != 0);
     bool restirGiEnabled = ((modeFlags & 512)  != 0);
     bool restirDiEnabled = ((modeFlags & 1024) != 0);
@@ -848,8 +968,58 @@ void main() {
         }
     }
 
+    } else if (ssEnabled) {
+        // Screen-Space Mode (GTAO + SSR + SSGI) for A/B comparison against Path Tracing (zero RT bounces)
+        bool hasSsHistory = (!restirReset && frame > 0u);
+        float ssao = computeGTAO(px, dims, p, N, viewZ, ign1);
+        vec3 skyUp = min(sampleHdri(N), vec3(4.0));
+        vec3 skyHemi = mix(vec3(0.14, 0.15, 0.18), skyUp, clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
+        vec3 baseAmb = skyHemi * 0.22 * ssao;
+
+        // 1. SSGI: 2 cosine-hemisphere screen-space rays
+        vec3 ssgiAccum = vec3(0.0);
+        for (int g = 0; g < 2; ++g) {
+            float gu1 = fract(ign1 + float(g) * 0.7548776662);
+            float gu2 = fract(ign2 + float(g) * 0.5698402909);
+            vec3 gDir = sampleCosineHemisphere(N, gu1, gu2);
+            ivec2 gHitPx; float gHitDist; float gFade;
+            if (screenSpaceTrace(p + N * 0.04, gDir, 16.0, 16, 0.35, fract(ign1 + float(g) * 0.5), dims, gHitPx, gHitDist, gFade)) {
+                vec3 bounceRad = sampleScreenRadiance(gHitPx, dims, hasSsHistory);
+                ssgiAccum += mix(baseAmb, bounceRad, gFade);
+                diffDistAccum += gHitDist;
+                diffSamples += 1.0;
+            } else {
+                ssgiAccum += baseAmb;
+                diffDistAccum += 16.0;
+                diffSamples += 1.0;
+            }
+        }
+        diffGI = (ssgiAccum * 0.5) * ubo.skyTop_giStrength.w;
+
+        // 2. SSR: 1 GGX screen-space reflection ray + skybox fallback
+        vec3 reflDir = reflect(-V, N);
+        vec3 skyRefl = mix(min(sampleHdri(reflDir), vec3(6.0)), skyHemi * ssao, clamp(rough * rough, 0.0, 1.0));
+        vec3 fallbackSpec = skyRefl * (1.0 - rough * 0.75) * 0.35;
+        specRefl = fallbackSpec * ubo.skyHorizon_reflStr.w;
+        if (rough < 0.82 && ubo.skyHorizon_reflStr.w > 0.001) {
+            vec3 sDir = reflDir;
+            if (rough >= 0.04) {
+                vec3 H = sampleGGXHalfVector(N, rough * 0.65, ign1, ign2);
+                vec3 rCand = reflect(-V, H);
+                if (dot(rCand, N) > 0.02) sDir = rCand;
+            }
+            ivec2 sHitPx; float sHitDist; float sFade;
+            if (screenSpaceTrace(p + N * 0.03, sDir, 45.0, 28, 0.22, ign2, dims, sHitPx, sHitDist, sFade)) {
+                vec3 ssrRad = sampleScreenRadiance(sHitPx, dims, hasSsHistory);
+                float roughFade = clamp(1.0 - smoothstep(0.45, 0.82, rough), 0.0, 1.0);
+                specRefl = mix(fallbackSpec, ssrRad, sFade * roughFade) * ubo.skyHorizon_reflStr.w;
+                specDistAccum += sHitDist;
+                specSamples += 1.0;
+            }
+        }
+        imageStore(gRestirGiMetaCurr, px, vec4(0.0));
     } else {
-        // Path Tracing OFF: classic raster-style direct + unoccluded sky ambient & skybox reflection fallback
+        // Raster Only (Direct + Sky): classic baseline without RT bounces or screen-space effects
         vec3 skyUp = min(sampleHdri(N), vec3(4.0));
         vec3 skyHemi = mix(vec3(0.14, 0.15, 0.18), skyUp, clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
         diffGI = skyHemi * 0.22 * ubo.skyTop_giStrength.w;
@@ -930,6 +1100,9 @@ void main() {
 
     // modeFlags, useRelax, viewZ already loaded at top of main()
 
+    if (ssEnabled) {
+        imageStore(gRestirGiCurr, px, vec4(clamp(max(hdr, vec3(0.0)), vec3(0.0), vec3(16.0)), 1.0));
+    }
     imageStore(imgHdrInput,  px, vec4(max(hdr, vec3(0.0)), 1.0));
     imageStore(gSpecHitDist, px, vec4(clamp(specHitDist, 0.0, 65000.0), 0.0, 0.0, 0.0));
     imageStore(gNrdDiffIn,   px, rsNrdPackRadiance(diffDemod, nrdDiffHitT, viewZ, 1.0, useRelax));

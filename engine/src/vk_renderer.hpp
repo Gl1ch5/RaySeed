@@ -200,7 +200,7 @@ public:
     bool enableJitter = true;
     ReconstructMode reconstructMode = ReconstructMode::DlssRR;
     RrPreset rrPreset = RrPreset::Default;
-    bool pathTracingEnabled = true;
+    int lightingMode = 0; // 0 = Path Tracing, 1 = Screen-Space (GTAO+SSR+SSGI), 2 = Raster Only (Direct+Sky)
     int ptSpp = 1;
     int ptBounces = 2;
     bool restirGiEnabled = false; // OFF by default for sharpest DLSS-RR / NRD; toggle in Studio UI for RTXDI-style ReSTIR GI
@@ -2551,12 +2551,12 @@ public:
         // bit 0: read imgHdrOutput, bit 1: LODs, bit 2: Pure PT, bit 3: imgHdrOutput full-res,
         // bit 4: NRD RELAX, bit 5: TAA reads imgHdrInput (RAW), bit 6: TAA reset, bit 7: useTaaOut,
         // bit 8: defer HUD composite to latewarp.comp (so Reflex 2 Frame Warp never warps HUD)
-        // bit 9: ReSTIR GI enabled, bit 10: ReSTIR DI enabled, bit 11: ReSTIR history reset, bit 12: DLSS-RR active (enables RTXDI decorrelation)
+        // bit 9: ReSTIR GI enabled, bit 10: ReSTIR DI enabled, bit 11: ReSTIR history reset, bit 12: DLSS-RR active, bit 13: Screen-Space (GTAO+SSR+SSGI)
         bool doRestirReset = outReset || (frameIndex == 0) || restirResetPending;
         restirResetPending = false;
         int mfInt = (useHdrOut ? 1 : 0)
                   + (lodEnabled ? 2 : 0)
-                  + (pathTracingEnabled ? 4 : 0)
+                  + (lightingMode == 0 ? 4 : 0)
                   + ((useDlssRR || useDlssSR || useFsr || useXess) ? 8 : 0)
                   + (useRelax ? 16 : 0)
                   + (taaReadHdrIn ? 32 : 0)
@@ -2566,7 +2566,8 @@ public:
                   + (restirGiEnabled ? 512 : 0)
                   + (restirDiEnabled ? 1024 : 0)
                   + (doRestirReset ? 2048 : 0)
-                  + (useDlssRR ? 4096 : 0);
+                  + (useDlssRR ? 4096 : 0)
+                  + (lightingMode == 1 ? 8192 : 0);
         float modeFlags = float(mfInt);
         ubo.skyHorizon_reflStr = Vec4(Vec3(float(displayW), float(displayH), modeFlags), env.reflStrength);
         ubo.renderParams = Vec4(float(renderW), float(renderH), float(lastObjCount), float(lastLightCount));
