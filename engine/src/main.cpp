@@ -994,11 +994,7 @@ int main(int argc, char** argv) {
     InputActionMap inputMap;
     html_ui::HtmlUiDocument htmlUi;
     g_htmlUiPtr = &htmlUi;
-    if (!scene.uiHtmlPath.empty()) {
-        if (htmlUi.loadFile(scene.uiHtmlPath)) {
-            std::cout << "[RaySeed UI] Auto-loaded scene HTML/CSS overlay: " << scene.uiHtmlPath << "\n";
-        }
-    }
+    // Scene HTML/CSS overlay auto-load disabled by default so it never covers the FPS/DLSS HUD
     SimplePhysicsWorld physicsWorld;
     AudioEngine3D audioEngine;
     if (!cli.headless) audioEngine.startOutput();
