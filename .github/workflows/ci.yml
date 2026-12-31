@@ -180,6 +180,19 @@ jobs:
           if (Test-Path $nrdZip) { Remove-Item -Force $nrdZip }
           Compress-Archive -Path "engine\external\nrd\*" -DestinationPath $nrdZip -CompressionLevel Optimal
           Write-Host "[CI] Verified bundled NRD 4.18.1 & packaged $nrdZip"
+          $requiredDlls = @(
+            "NRD.dll", "MFGUnlocker.dll", "NvLowLatencyVk.dll",
+            "amd_fidelityfx_framegeneration_vk.dll", "amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll",
+            "libxell.dll", "libxess.dll", "libxess_fg.dll",
+            "sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "sl.dlss_d.dll", "sl.dlss_g.dll", "sl.pcl.dll", "sl.reflex.dll",
+            "nvngx_dlss.dll", "nvngx_dlssd.dll", "nvngx_dlssg.dll"
+          )
+          foreach ($dll in $requiredDlls) {
+            if (-not (Test-Path (Join-Path "engine\bin" $dll))) {
+              throw "Missing bundled runtime DLL in engine\bin\: $dll"
+            }
+          }
+          Write-Host "[CI] Verified ALL $($requiredDlls.Count) bundled Windows runtime DLLs (NRD, DLSS-RR/SR/G, MFGUnlocker, FSR+FG, XeSS+FG)."
           Get-ChildItem "engine\bin\*.dll" | Select-Object Name, Length
 
       - name: Build Dev with NRD (Build.bat --nrd)
@@ -273,6 +286,9 @@ jobs:
             $tag = "nightly-experimental"
             $assetZip = "dist\RaySeed-nightly-experimental-win64.zip"
             Copy-Item -Force "dist\RaySeed-win64.zip" $assetZip
+            gh release edit $tag `
+              --title "RaySeed Experimental (All-in-One: NRD 4.18.1 + DLSS-RR/SR/G + FSR FG + XeSS FG)" `
+              --notes "All-in-One Windows x64 build from experimental branch with all runtimes bundled out of the box (NRD 4.18.1, DLSS-RR/SR/G, MFG Unlocker, FSR + FSR Frame Gen, XeSS 3 + XeSS Frame Gen). Includes NRD+DLSS-SR+DLSS-G black-screen fix, ReSTIR DI+GI, 64-slot Bindless Textures, zero-dep HTML/CSS UI, 3D Audio, Physics, glTF Skeletal Animation, 3D Gizmo + Undo/Redo, and universal_showcase demo."
             gh release upload $tag $assetZip "engine\external\nrd-prebuilt\NRD-4.18.1-win64.zip" --clobber
             Write-Host "[CI] Uploaded $assetZip and NRD-4.18.1-win64.zip to $tag release!"
           } else {

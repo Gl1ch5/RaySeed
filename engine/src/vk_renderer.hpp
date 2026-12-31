@@ -93,6 +93,7 @@ public:
     VkDescriptorPool imguiDescPool = VK_NULL_HANDLE;
     bool imguiInitialized = false;
     bool swapchainNeedsRecreate = false;
+    bool dlssGConfigurePending = false;
     VkPresentModeKHR swapPresentMode = VK_PRESENT_MODE_FIFO_KHR;
     VkSemaphore semImageAvail = VK_NULL_HANDLE;
     std::vector<VkSemaphore> semRenderDone;
@@ -2004,8 +2005,7 @@ public:
         if (nrd.isAvailable()) nrd.resize(renderW, renderH);
         upscaler.onResolutionChanged();
         if (frameGenMode == FrameGenMode::DlssG && sl.dlssGSupported) {
-            sl.configureDlssG(true, frameGenMult, headlessMode,
-                              uint32_t(swapImages.size()), swapFormat, gDepth.format, gMotionVec.format, imgFinal.format);
+            dlssGConfigurePending = true;
         }
         updateAllDescriptorSets();
         if (hud) {
@@ -2612,6 +2612,13 @@ public:
             if (acq == VK_ERROR_OUT_OF_DATE_KHR) { swapchainNeedsRecreate = true; return false; }
             if (acq == VK_SUBOPTIMAL_KHR) { swapchainNeedsRecreate = true; }
             if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) return false;
+            if (dlssGConfigurePending) {
+                dlssGConfigurePending = false;
+                if (frameGenMode == FrameGenMode::DlssG && sl.dlssGSupported) {
+                    sl.configureDlssG(true, frameGenMult, headlessMode,
+                                      uint32_t(swapImages.size()), swapFormat, gDepth.format, gMotionVec.format, imgFinal.format);
+                }
+            }
         }
 #endif
         // Reset fence ONLY after acquire succeeds (prevents permanent deadlock on VK_ERROR_OUT_OF_DATE_KHR!)

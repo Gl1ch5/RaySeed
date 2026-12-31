@@ -1,8 +1,13 @@
 # RaySeed
 
-> - **Prebuilt Release (Windows x64 — All-in-One: NRD 4.18.1, DLSS-RR/SR/G, MFG Unlocker, FSR + FG, XeSS 3):** [Releases → `latest`](https://github.com/Gl1ch5/RaySeed/releases/tag/latest)
-> - **Clone:** `git clone https://github.com/Gl1ch5/RaySeed.git`
-> - **ZIP:** [main.zip](https://github.com/Gl1ch5/RaySeed/archive/refs/heads/main.zip)
+### Quick Clone (`experimental` branch)
+```bash
+git clone -b experimental https://github.com/Gl1ch5/RaySeed.git
+cd RaySeed
+```
+
+> - **Prebuilt Release (`experimental` — All-in-One Windows x64: NRD 4.18.1, DLSS-RR/SR/G, MFG Unlocker, FSR + FSR Frame Gen, XeSS 3 + XeSS Frame Gen):** [Releases → `nightly-experimental`](https://github.com/Gl1ch5/RaySeed/releases/tag/nightly-experimental) · [Stable → `latest`](https://github.com/Gl1ch5/RaySeed/releases/tag/latest)
+> - **ZIP (`experimental`):** [experimental.zip](https://github.com/Gl1ch5/RaySeed/archive/refs/heads/experimental.zip)
 > - **Changelog:** [CHANGELOG.md](CHANGELOG.md)
 
 **Minimal, agent-native Vulkan 1.2+ pure path tracing starter engine — with all Windows denoiser, upscaler, and frame-generation runtimes bundled out of the box.**  

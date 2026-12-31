@@ -49,6 +49,12 @@ public:
         moveSpeed = std::clamp(moveSpeed * std::pow(1.22f, wheelSteps), 1.0f, 80.0f);
     }
 
+    void getBasis(Vec3& fwd, Vec3& right, Vec3& up) const {
+        fwd = normalize(Vec3(std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch)));
+        right = normalize(cross(fwd, Vec3(0.0f, 1.0f, 0.0f)));
+        up = normalize(cross(right, fwd));
+    }
+
     void update(float dt, const NoclipInput& in, Scene& scene) {
         Vec3 forward(std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch));
         forward = normalize(forward);

@@ -480,9 +480,9 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
                 if (ImGui::RadioButton("Rotate", gizmoMode == 1)) gizmoMode = 1;
                 ImGui::SameLine();
                 if (ImGui::RadioButton("Scale", gizmoMode == 2)) gizmoMode = 2;
-                if (ImGui::Button("Undo")) doUndo = true;
+                if (ImGui::Button("Undo") || (ioPick.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z))) doUndo = true;
                 ImGui::SameLine();
-                if (ImGui::Button("Redo")) doRedo = true;
+                if (ImGui::Button("Redo") || (ioPick.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y))) doRedo = true;
                 if (objCount > 0) {
                     if (selIdx < 0 || selIdx >= objCount) selIdx = 0;
                     const char* curLabel = scene.objects[selIdx].name.c_str();
@@ -540,6 +540,7 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
                                 if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ioPick.WantCaptureMouse && gizmoDragAxis < 0) {
                                     float dx = mp.x - tip.x, dy = mp.y - tip.y;
                                     if (dx * dx + dy * dy <= 169.0f) {
+                                        scene.pushUndoLocked();
                                         gizmoDragAxis = a;
                                         gizmoDragStart = mp;
                                         gizmoStartVal = (gizmoMode == 0) ? obj.position : (gizmoMode == 1 ? obj.rotation : obj.size);
