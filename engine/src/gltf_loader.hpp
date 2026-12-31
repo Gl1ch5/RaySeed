@@ -22,6 +22,7 @@ struct GltfMaterialData {
     Vec3 emissive{0.0f, 0.0f, 0.0f};
     float emissiveIntensity = 0.0f;
     float transmission = 0.0f;
+    float clearcoat = 0.0f;
 };
 
 struct GltfMeshData {
@@ -63,6 +64,9 @@ inline bool loadGltfMeshFile(const std::string& path, GltfMeshData& out, std::st
         }
         if (cm.has_transmission) {
             gm.transmission = std::clamp(cm.transmission.transmission_factor, 0.0f, 1.0f);
+        }
+        if (cm.has_clearcoat) {
+            gm.clearcoat = std::clamp(cm.clearcoat.clearcoat_factor, 0.0f, 1.0f);
         }
         gm.emissive = Vec3(cm.emissive_factor[0], cm.emissive_factor[1], cm.emissive_factor[2]);
         float emMax = std::max({gm.emissive.x, gm.emissive.y, gm.emissive.z});

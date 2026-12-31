@@ -11,6 +11,8 @@ __pycache__/
 # Runtime logs & UI state
 *.log
 imgui.ini
+*.apk
+*.idsig
 
 # Standalone exported builds
 dist/

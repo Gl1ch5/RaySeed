@@ -32,8 +32,8 @@ foreach ($sr in $searchRoots) {
             return
         }
         if (-not $m.enabled) { return }
-        if ($m.api_version -ne 1) {
-            Write-Host "[RaySeed Addons] WARNING: Skipping $($m.id) (api_version=$($m.api_version), expected 1)"
+        if ($m.api_version -ne 1 -and $m.api_version -ne 2) {
+            Write-Host "[RaySeed Addons] WARNING: Skipping $($m.id) (api_version=$($m.api_version), expected 1 or 2)"
             return
         }
         $id = [string]$m.id

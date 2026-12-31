@@ -573,6 +573,16 @@ private:
                 err["error"] = Json("Scene exceeds MAX_OBJECTS (" + std::to_string(MAX_OBJECTS) + ")");
                 return err.dump();
             }
+            if (cmd.has("prefab") && !cmd["prefab"].asStr("").empty()) {
+                uint32_t rootId = 0;
+                std::string perr;
+                if (!self->scene->instantiatePrefabLocked(cmd["prefab"].asStr(""), cmd, self->scene->sceneBaseDir, rootId, &perr)) {
+                    Json err = Json::object(); err["ok"] = Json(false); err["error"] = Json(perr);
+                    return err.dump();
+                }
+                ok["id"] = Json(int(rootId));
+                return ok.dump();
+            }
             ObjectDef o;
             std::string oerr;
             if (!self->scene->tryParseObjectJson(cmd, o, &oerr)) {
@@ -585,6 +595,88 @@ private:
             self->scene->objects.push_back(o);
             self->scene->geometryDirty = true; self->scene->dirty = true; self->scene->resetHistory = true;
             ok["id"] = Json(int(o.id));
+            return ok.dump();
+        }
+        if (act == "spawnPrefab" && self->scene) {
+            std::lock_guard<std::mutex> lk(self->scene->mtx);
+            std::string pf = cmd["prefab"].asStr(cmd["path"].asStr(""));
+            uint32_t rootId = 0;
+            std::string perr;
+            if (!self->scene->instantiatePrefabLocked(pf, cmd, self->scene->sceneBaseDir, rootId, &perr)) {
+                Json err = Json::object(); err["ok"] = Json(false); err["error"] = Json(perr);
+                return err.dump();
+            }
+            ok["id"] = Json(int(rootId));
+            return ok.dump();
+        }
+        if (act == "setComponent" && self->scene) {
+            std::lock_guard<std::mutex> lk(self->scene->mtx);
+            uint32_t cid = uint32_t(cmd["id"].asInt(0));
+            std::string n = cmd["name"].asStr("");
+            std::string cname = cmd["component"].asStr("");
+            if (cname.empty()) {
+                Json err = Json::object(); err["ok"] = Json(false); err["error"] = Json("Missing component name");
+                return err.dump();
+            }
+            bool found = false;
+            for (auto& o : self->scene->objects) {
+                if ((cid != 0 && o.id == cid) || (!n.empty() && o.name == n)) {
+                    o.components[cname] = cmd["data"].dump();
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                Json err = Json::object(); err["ok"] = Json(false); err["error"] = Json("Object not found");
+                return err.dump();
+            }
+            return ok.dump();
+        }
+        if (act == "addTag" && self->scene) {
+            std::lock_guard<std::mutex> lk(self->scene->mtx);
+            uint32_t cid = uint32_t(cmd["id"].asInt(0));
+            std::string n = cmd["name"].asStr("");
+            std::string tag = cmd["tag"].asStr("");
+            bool found = false;
+            for (auto& o : self->scene->objects) {
+                if ((cid != 0 && o.id == cid) || (!n.empty() && o.name == n)) {
+                    if (!tag.empty() && std::find(o.tags.begin(), o.tags.end(), tag) == o.tags.end()) {
+                        o.tags.push_back(tag);
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                Json err = Json::object(); err["ok"] = Json(false); err["error"] = Json("Object not found");
+                return err.dump();
+            }
+            return ok.dump();
+        }
+        if (act == "exportProcMesh") {
+            std::string outPath = cmd["path"].asStr("");
+            Json spec = cmd;
+            if (!cmd.has("ops") && self->scene) {
+                std::lock_guard<std::mutex> lk(self->scene->mtx);
+                uint32_t cid = uint32_t(cmd["id"].asInt(0));
+                std::string n = cmd["name"].asStr("");
+                for (const auto& o : self->scene->objects) {
+                    if ((cid != 0 && o.id == cid) || (!n.empty() && o.name == n)) {
+                        if (!o.procSpecJson.empty()) {
+                            spec = Json::parse(o.procSpecJson);
+                        }
+                        break;
+                    }
+                }
+            }
+            ProcMesh pm;
+            std::string perr;
+            if (!mesh_ops::buildProceduralMesh(spec, pm, &perr) || !mesh_ops::exportProcMeshObj(pm, outPath, &perr)) {
+                Json err = Json::object(); err["ok"] = Json(false); err["error"] = Json(perr);
+                return err.dump();
+            }
+            ok["path"] = Json(outPath);
+            ok["triangles"] = Json(int(pm.indices.size() / 3));
             return ok.dump();
         }
         if (act == "remove" && self->scene) {
@@ -855,6 +947,12 @@ private:
                     jo["position"] = vec3ToJson(o.position); jo["material"] = Json(o.material);
                     jo["parentId"] = Json(int(o.parentId));
                     jo["visible"] = Json(o.visible);
+                    if (!o.prefabPath.empty()) jo["prefab"] = Json(o.prefabPath);
+                    if (!o.tags.empty()) {
+                        Json jt = Json::array();
+                        for (const auto& t : o.tags) jt.push(Json(t));
+                        jo["tags"] = jt;
+                    }
                     arr.push(jo);
                 }
             }

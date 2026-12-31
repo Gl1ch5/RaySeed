@@ -326,6 +326,132 @@ int main() {
         std::remove(rtPath.c_str());
     }
 
+    // Wave 2 tests: Procedural 3D Modeling / Sculpting (mesh_ops) + Modular Scenes / Prefabs / Components
+    {
+        // (a) mesh_ops: rounded_box + bevel + subdivide + csg_subtract + sculpt + displace_noise + OBJ export
+        Json opsSpec = Json::parse(R"({
+            "ops": [
+                {"op": "rounded_box", "size": [2.0, 2.0, 2.0], "radius": 0.2, "segments": 2},
+                {"op": "csg_subtract", "ops": [{"op": "cylinder", "radius": 0.5, "height": 3.0, "segments": 12}]},
+                {"op": "bevel", "amount": 0.04},
+                {"op": "subdivide", "iterations": 1, "smooth": true},
+                {"op": "sculpt", "brush": "inflate", "center": [0.8, 0.8, 0.0], "radius": 0.7, "strength": 0.15},
+                {"op": "sculpt", "brush": "flatten", "center": [0.0, 1.0, 0.0], "radius": 0.6, "strength": 0.2},
+                {"op": "displace_noise", "amplitude": 0.02, "frequency": 2.5, "octaves": 2}
+            ]
+        })");
+        ProcMesh pm;
+        std::string merr;
+        assert(mesh_ops::buildProceduralMesh(opsSpec, pm, &merr) && merr.empty());
+        assert(pm.positions.size() > 64 && pm.indices.size() > 192);
+        for (size_t vi = 0; vi < pm.positions.size(); ++vi) {
+            const auto& p = pm.positions[vi];
+            const auto& n = pm.normals[vi];
+            assert(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z));
+            assert(std::isfinite(n.x) && std::isfinite(n.y) && std::isfinite(n.z));
+        }
+        const std::string objOut = "/tmp/rayseed_proc_mesh_test.obj";
+        assert(mesh_ops::exportProcMeshObj(pm, objOut, &merr));
+        {
+            std::ifstream objF(objOut);
+            assert(objF.good());
+            std::string firstLine;
+            std::getline(objF, firstLine);
+            assert(!firstLine.empty());
+        }
+        std::remove(objOut.c_str());
+
+        // (b) lathe & sweep generators
+        Json latheSpec = Json::parse(R"({
+            "ops": [
+                {"op": "lathe", "profile": [[0.2, 0.0], [0.5, 0.4], [0.3, 1.0]], "segments": 16}
+            ]
+        })");
+        ProcMesh pmLathe;
+        assert(mesh_ops::buildProceduralMesh(latheSpec, pmLathe, &merr) && pmLathe.indices.size() >= 96);
+
+        Json sweepSpec = Json::parse(R"({
+            "ops": [
+                {"op": "sweep", "path": [[0,0,0], [0,1,0], [1,2,0]], "radius": 0.15, "segments": 10}
+            ]
+        })");
+        ProcMesh pmSweep;
+        assert(mesh_ops::buildProceduralMesh(sweepSpec, pmSweep, &merr) && pmSweep.indices.size() >= 60);
+
+        // (c) Prefabs + Modular Scene "includes" + tags + components + proc_mesh in Scene
+        const std::string prefPath = "/tmp/rayseed_test_prefab.json";
+        const std::string chunkPath = "/tmp/rayseed_test_chunk.json";
+        const std::string mainScenePath = "/tmp/rayseed_test_modular_scene.json";
+        {
+            std::ofstream pf(prefPath);
+            pf << R"({
+                "materials": {"lamp_mat": {"albedo": [0.9, 0.85, 0.7], "roughness": 0.3}},
+                "objects": [
+                    {"name": "pole", "type": "proc_mesh", "material": "lamp_mat",
+                     "position": [0, 1, 0], "size": [1, 1, 1],
+                     "ops": [{"op": "cylinder", "radius": 0.1, "height": 2.0, "segments": 10}],
+                     "tags": ["prop", "lamp"],
+                     "components": {"interactable": {"kind": "switch", "power": 1}}}
+                ],
+                "lights": [
+                    {"position": [0, 2.2, 0], "color": [1, 0.9, 0.7], "intensity": 10.0, "radius": 8.0}
+                ]
+            })";
+        }
+        {
+            std::ofstream cf(chunkPath);
+            cf << R"({
+                "objects": [
+                    {"name": "lamp_inst", "prefab": "rayseed_test_prefab.json", "position": [5, 0, -4],
+                     "tags": ["street"], "components": {"zone": {"id": 7}}}
+                ]
+            })";
+        }
+        {
+            std::ofstream mf(mainScenePath);
+            mf << R"({
+                "includes": ["rayseed_test_chunk.json"],
+                "objects": [
+                    {"name": "ground", "type": "box", "position": [0, -0.5, 0], "size": [20, 1, 20]}
+                ]
+            })";
+        }
+        Scene msc2;
+        std::string lerr;
+        assert(msc2.loadFromFile(mainScenePath, lerr) && lerr.empty());
+        assert(msc2.objects.size() >= 3); // ground + prefab anchor + pole child
+        assert(!msc2.lights.empty());
+        auto hasTagVec = [](const std::vector<std::string>& v, const std::string& t) {
+            return std::find(v.begin(), v.end(), t) != v.end();
+        };
+        bool foundAnchor = false, foundPole = false;
+        for (const auto& o : msc2.objects) {
+            if (o.name == "lamp_inst") {
+                foundAnchor = true;
+                assert(o.isGroupAnchor);
+                assert(o.prefabPath == "rayseed_test_prefab.json");
+                assert(hasTagVec(o.tags, "street"));
+                assert(o.components.count("zone") == 1);
+            }
+            if (o.name == "lamp_inst/pole") {
+                foundPole = true;
+                assert(o.parentId != 0);
+                assert(o.meshSlot >= 0);
+                assert(hasTagVec(o.tags, "lamp"));
+                assert(o.components.count("interactable") == 1);
+            }
+        }
+        assert(foundAnchor && foundPole);
+        // Verify compact toJson() emits prefab reference instead of duplicating child objects
+        std::string serialized = msc2.toJson().dump();
+        assert(serialized.find("\"prefab\"") != std::string::npos);
+        assert(serialized.find("rayseed_test_prefab.json") != std::string::npos);
+        assert(serialized.find("\"street\"") != std::string::npos);
+        std::remove(prefPath.c_str());
+        std::remove(chunkPath.c_str());
+        std::remove(mainScenePath.c_str());
+    }
+
     std::cout << "  OK: All C++ unit tests passed (objects=" << objs.size()
               << ", bvh_nodes=" << bvh.size() << ").\n";
     return 0;
@@ -499,7 +625,45 @@ try:
     assert post_cmd({"action": "saveScene", "path": save_tmp}).get("ok") is True
     assert os.path.isfile(save_tmp)
     os.remove(save_tmp)
-    print("  OK: 4-layer fallback honesty, albedo AOV invariance & universal HTTP API verified!")
+
+    # Verify Wave 2 HTTP API: proc_mesh + sculpt/bevel + setComponent + addTag + exportProcMesh + spawnPrefab
+    pm_resp = post_cmd({
+        "action": "spawn",
+        "name": "api_sculpted",
+        "type": "proc_mesh",
+        "position": [0, 1, -4],
+        "size": [1, 1, 1],
+        "ops": [
+            {"op": "rounded_box", "size": [1.0, 1.0, 1.0], "radius": 0.12, "segments": 2},
+            {"op": "bevel", "amount": 0.03},
+            {"op": "sculpt", "brush": "inflate", "center": [0.4, 0.4, 0.0], "radius": 0.5, "strength": 0.1}
+        ]
+    })
+    assert pm_resp.get("ok") is True and pm_resp.get("id", 0) > 0, pm_resp
+    assert post_cmd({"action": "addTag", "id": pm_resp["id"], "tag": "hero_prop"}).get("ok") is True
+    assert post_cmd({"action": "setComponent", "id": pm_resp["id"], "component": "health", "data": {"hp": 100}}).get("ok") is True
+    obj_tmp = "/tmp/rayseed_api_proc.obj"
+    assert post_cmd({"action": "exportProcMesh", "id": pm_resp["id"], "path": obj_tmp}).get("ok") is True
+    assert os.path.isfile(obj_tmp) and os.path.getsize(obj_tmp) > 100
+    os.remove(obj_tmp)
+
+    prefab_tmp = "/tmp/rayseed_api_prefab.json"
+    with open(prefab_tmp, "w") as pf:
+        json.dump({
+            "objects": [
+                {"name": "base", "type": "box", "position": [0, 0, 0], "size": [1, 0.5, 1]},
+                {"name": "top", "type": "sphere", "position": [0, 0.8, 0], "size": [0.4, 0.4, 0.4]}
+            ]
+        }, pf)
+    pf_resp = post_cmd({"action": "spawnPrefab", "name": "api_pf", "prefab": prefab_tmp, "position": [-3, 0, -5]})
+    assert pf_resp.get("ok") is True and pf_resp.get("id", 0) > 0, pf_resp
+    os.remove(prefab_tmp)
+
+    objs_list = get_json("/api/objects")
+    objs_arr = objs_list if isinstance(objs_list, list) else objs_list.get("objects", [])
+    names = [o["name"] for o in objs_arr]
+    assert "api_sculpted" in names and "api_pf" in names and "api_pf/top" in names, names
+    print("  OK: 4-layer fallback honesty, albedo AOV invariance & universal + Wave 2 HTTP API verified!")
 finally:
     proc.send_signal(signal.SIGTERM)
     assert proc.wait(timeout=10) == 0

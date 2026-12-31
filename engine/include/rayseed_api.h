@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define RAYSEED_API_VERSION 1u
+#define RAYSEED_API_VERSION 2u
 
 typedef enum RaySeedRenderStage {
     RS_STAGE_PRE_GBUFFER  = 0,
@@ -96,7 +96,16 @@ typedef struct RaySeedAPI {
     int         (*ui_button)(const char* label);
     int         (*ui_drag_float3)(const char* label, float value[3], float speed);
 
-    void*       _reserved[1];
+    /* API v2: Prefabs, Components/Tags & Procedural 3D Modeling / Sculpting */
+    uint32_t    (*spawn_prefab)(const char* prefab_path, const char* name,
+                                const float pos[3], const float rot[3], const float scale[3]);
+    int         (*set_component)(uint32_t id, const char* comp_name, const char* comp_json);
+    const char* (*get_component)(uint32_t id, const char* comp_name);
+    int         (*has_tag)(uint32_t id, const char* tag);
+    int         (*add_tag)(uint32_t id, const char* tag);
+    uint32_t    (*spawn_proc_mesh)(const char* spec_json);
+
+    void*       _reserved[32];
 } RaySeedAPI;
 
 #ifdef __cplusplus

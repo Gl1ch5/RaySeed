@@ -1,7 +1,7 @@
 {
   "id": "vignette_example",
   "version": "1.0.0",
-  "api_version": 1,
+  "api_version": 2,
   "enabled": true,
   "sources": ["vignette.cpp"],
   "shaders": ["vignette.comp"]

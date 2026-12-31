@@ -81,6 +81,12 @@ public:
         api.save_scene = &cbSaveScene;
         api.ui_button = &cbUiButton;
         api.ui_drag_float3 = &cbUiDragFloat3;
+        api.spawn_prefab = &cbSpawnPrefab;
+        api.set_component = &cbSetComponent;
+        api.get_component = &cbGetComponent;
+        api.has_tag = &cbHasTag;
+        api.add_tag = &cbAddTag;
+        api.spawn_proc_mesh = &cbSpawnProcMesh;
     }
 
     void shutdown() {
@@ -515,6 +521,81 @@ private:
 #else
         (void)label; (void)value; (void)speed; return 0;
 #endif
+    }
+
+    static uint32_t cbSpawnPrefab(const char* prefab_path, const char* name,
+                                  const float pos[3], const float rot[3], const float scale[3]) {
+        auto* self = instance();
+        if (!self || !self->scene || !prefab_path) return 0;
+        std::lock_guard<std::mutex> lk(self->scene->mtx);
+        Json inst = Json::object();
+        if (name && name[0]) inst["name"] = Json(std::string(name));
+        if (pos)   inst["position"] = vec3ToJson({pos[0], pos[1], pos[2]});
+        if (rot)   inst["rotation"] = vec3ToJson({rot[0], rot[1], rot[2]});
+        if (scale) inst["size"]     = vec3ToJson({scale[0], scale[1], scale[2]});
+        uint32_t rootId = 0;
+        std::string perr;
+        if (!self->scene->instantiatePrefabLocked(prefab_path, inst, self->scene->sceneBaseDir, rootId, &perr)) {
+            return 0;
+        }
+        return rootId;
+    }
+
+    static int cbSetComponent(uint32_t id, const char* comp_name, const char* comp_json) {
+        auto* self = instance();
+        if (!self || !self->scene || id == 0 || !comp_name || !comp_json) return 0;
+        std::lock_guard<std::mutex> lk(self->scene->mtx);
+        for (auto& o : self->scene->objects) {
+            if (o.id == id) {
+                o.components[comp_name] = comp_json;
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    static const char* cbGetComponent(uint32_t id, const char* comp_name) {
+        auto* self = instance();
+        if (!self || !self->scene || id == 0 || !comp_name) return nullptr;
+        std::lock_guard<std::mutex> lk(self->scene->mtx);
+        for (const auto& o : self->scene->objects) {
+            if (o.id == id) {
+                auto it = o.components.find(comp_name);
+                return (it != o.components.end()) ? it->second.c_str() : nullptr;
+            }
+        }
+        return nullptr;
+    }
+
+    static int cbHasTag(uint32_t id, const char* tag) {
+        auto* self = instance();
+        if (!self || !self->scene || id == 0 || !tag) return 0;
+        std::lock_guard<std::mutex> lk(self->scene->mtx);
+        for (const auto& o : self->scene->objects) {
+            if (o.id == id) {
+                for (const auto& t : o.tags) if (t == tag) return 1;
+                return 0;
+            }
+        }
+        return 0;
+    }
+
+    static int cbAddTag(uint32_t id, const char* tag) {
+        auto* self = instance();
+        if (!self || !self->scene || id == 0 || !tag || !tag[0]) return 0;
+        std::lock_guard<std::mutex> lk(self->scene->mtx);
+        for (auto& o : self->scene->objects) {
+            if (o.id == id) {
+                for (const auto& t : o.tags) if (t == tag) return 1;
+                o.tags.push_back(tag);
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    static uint32_t cbSpawnProcMesh(const char* spec_json) {
+        return cbSpawnObject(spec_json);
     }
 };
 

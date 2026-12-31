@@ -47,8 +47,8 @@ def main() -> int:
                 continue
             if not m.get("enabled"):
                 continue
-            if m.get("api_version") != 1:
-                print(f"[RaySeed Addons] WARNING: Skipping {m.get('id')} (api_version={m.get('api_version')}, expected 1)")
+            if m.get("api_version") not in (1, 2):
+                print(f"[RaySeed Addons] WARNING: Skipping {m.get('id')} (api_version={m.get('api_version')}, expected 1 or 2)")
                 continue
             aid = str(m.get("id", ""))
             if not ID_RE.match(aid):

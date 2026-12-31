@@ -2,6 +2,7 @@
 #include "json_lite.hpp"
 #include "math_types.hpp"
 #include "gltf_loader.hpp"
+#include "mesh_ops.hpp"
 #include <unordered_map>
 #include <algorithm>
 #include <cmath>
@@ -50,7 +51,12 @@ struct ObjectDef {
     uint32_t parentId = 0;
     std::string pendingParentName;
     bool visible = true;
+    bool isGroupAnchor = false;
     uint32_t layerMask = 0xFFFFFFFFu;
+    std::string prefabPath;
+    std::string procSpecJson;
+    std::vector<std::string> tags;
+    std::unordered_map<std::string, std::string> components;
     Vec3 prevWorldPos{0, 0, 0};
     Vec3 prevWorldRot{0, 0, 0};
     Vec3 prevWorldSize{1, 1, 1};
@@ -171,13 +177,66 @@ public:
     std::vector<Vec4> meshNormals;
     std::vector<Vec4> meshUvs;
     std::vector<uint32_t> meshIndices;
+    std::string sceneBaseDir;
     mutable std::mutex mtx;
+
+    static std::string dirOfPath(const std::string& p) {
+        size_t pos = p.find_last_of("/\\");
+        return (pos == std::string::npos) ? std::string() : p.substr(0, pos + 1);
+    }
+
+    static std::string resolveRelPath(const std::string& baseDir, const std::string& rel) {
+        if (rel.empty()) return rel;
+        if (rel[0] == '/' || (rel.size() > 1 && rel[1] == ':')) return rel;
+        if (!baseDir.empty()) {
+            std::string cand = baseDir + rel;
+            std::ifstream tf(cand);
+            if (tf.is_open()) return cand;
+        }
+        return rel;
+    }
 
     static int primTypeToInt(const std::string& s) {
         if (s == "sphere") return 1;
         if (s == "cylinder") return 2;
-        if (s == "mesh") return 3;
+        if (s == "mesh" || s == "proc_mesh") return 3;
         return 0;
+    }
+
+    int registerProcMeshLocked(const std::string& cacheKey, const Json& spec, std::string* errOut = nullptr) {
+        if (!cacheKey.empty()) {
+            for (size_t i = 0; i < meshAssets.size(); ++i) {
+                if (meshAssets[i].path == cacheKey) return int(i);
+            }
+        }
+        if (meshAssets.size() >= MAX_MESH_ASSETS) {
+            if (errOut) *errOut = "Scene exceeds MAX_MESH_ASSETS";
+            return -1;
+        }
+        ProcMesh pm;
+        if (!mesh_ops::buildProceduralMesh(spec, pm, errOut)) return -1;
+
+        LoadedMeshAsset asset;
+        asset.path = cacheKey.empty() ? ("proc_mesh_" + std::to_string(meshAssets.size())) : cacheKey;
+        asset.vertOffset = uint32_t(meshVerts.size());
+        asset.vertCount = uint32_t(pm.positions.size());
+        asset.triOffset = uint32_t(meshIndices.size() / 3);
+        asset.triCount = uint32_t(pm.indices.size() / 3);
+        asset.aabbMin = pm.aabbMin;
+        asset.aabbMax = pm.aabbMax;
+
+        for (size_t vi = 0; vi < pm.positions.size(); ++vi) {
+            meshVerts.push_back(Vec4(pm.positions[vi], 0.0f));
+            meshNormals.push_back(Vec4(pm.normals[vi], -1.0f)); // -1 = use object material
+            meshUvs.push_back(vi < pm.uvs.size() ? pm.uvs[vi] : Vec4(0, 0, 0, 0));
+        }
+        for (uint32_t idx : pm.indices) {
+            meshIndices.push_back(asset.vertOffset + idx);
+        }
+        int slot = int(meshAssets.size());
+        meshAssets.push_back(asset);
+        meshesDirty = true;
+        return slot;
     }
 
     int ensureMeshLoaded(const std::string& path) {
@@ -201,6 +260,7 @@ public:
             md.albedo = gd.materials[mi].albedo;
             md.metallic = gd.materials[mi].metallic;
             md.roughness = gd.materials[mi].roughness;
+            md.clearcoat = gd.materials[mi].clearcoat;
             md.transmission = gd.materials[mi].transmission;
             md.emissive = gd.materials[mi].emissive;
             md.emissiveIntensity = gd.materials[mi].emissiveIntensity;
@@ -238,12 +298,21 @@ public:
         ObjectDef o;
         o.type = jo["type"].asStr("box");
         o.meshPath = jo["mesh"].asStr("");
-        if (!o.meshPath.empty() || o.type == "mesh") {
+        if (o.type == "proc_mesh" || jo.has("ops")) {
+            std::string specDump = jo.has("ops") ? jo["ops"].dump() : jo.dump();
+            int slot = registerProcMeshLocked("proc:" + specDump, jo, errOut);
+            if (slot < 0) return false;
+            o.type = "proc_mesh";
+            o.meshSlot = slot;
+            o.procSpecJson = specDump;
+            o.hasMaterialOverride = true;
+        } else if (!o.meshPath.empty() || o.type == "mesh") {
             if (o.meshPath.empty()) {
                 if (errOut) *errOut = "mesh object requires non-empty 'mesh' path";
                 return false;
             }
-            int slot = ensureMeshLoaded(o.meshPath);
+            std::string resolvedMesh = resolveRelPath(sceneBaseDir, o.meshPath);
+            int slot = ensureMeshLoaded(resolvedMesh);
             if (slot < 0) {
                 if (errOut) *errOut = "Failed to load glTF/GLB mesh: " + o.meshPath;
                 return false;
@@ -254,18 +323,34 @@ public:
         o.id = nextObjectId++;
         o.name = jo["name"].asStr("obj_" + std::to_string(o.id));
         o.position = jsonToVec3(jo["position"], o.position);
-        o.size = jsonToVec3(jo["size"], o.type == "mesh" ? Vec3(1, 1, 1) : o.size);
+        o.size = jsonToVec3(jo["size"], (o.type == "mesh" || o.type == "proc_mesh") ? Vec3(1, 1, 1) : o.size);
         o.rotation = jsonToVec3(jo["rotation"], o.rotation);
         o.prevPosition = o.position;
         o.prevSize = o.size;
         o.prevRotation = o.rotation;
         o.hasPrevTransform = true;
         std::string matStr = jo.has("material") ? jo["material"].asStr("") : "";
-        o.hasMaterialOverride = !matStr.empty();
-        o.material = o.hasMaterialOverride ? matStr : "default";
+        if (o.type == "proc_mesh") {
+            o.hasMaterialOverride = true;
+            o.material = matStr.empty() ? "default" : matStr;
+        } else {
+            o.hasMaterialOverride = !matStr.empty();
+            o.material = o.hasMaterialOverride ? matStr : "default";
+        }
         o.solid = jo["solid"].asBool(true);
         o.visible = jo["visible"].asBool(true);
         if (jo.has("layerMask")) o.layerMask = uint32_t(jo["layerMask"].asInt(-1));
+        if (jo.has("tags") && jo["tags"].isArray()) {
+            for (const auto& jt : jo["tags"].aval) {
+                std::string ts = jt.asStr("");
+                if (!ts.empty()) o.tags.push_back(ts);
+            }
+        }
+        if (jo.has("components") && jo["components"].isObject()) {
+            for (const auto& kv : jo["components"].oval) {
+                o.components[kv.first] = kv.second.dump();
+            }
+        }
         if (jo.has("parentId")) {
             int pid = jo["parentId"].asInt(0);
             if (pid > 0) o.parentId = uint32_t(pid);
@@ -312,6 +397,273 @@ public:
 
     static int lightTypeToInt(const std::string& s) { return (s == "spot") ? 1 : 0; }
 
+    void appendMaterialsFromJsonLocked(const Json& jmats) {
+        if (!jmats.isArray()) return;
+        for (const auto& jm : jmats.aval) {
+            if (materials.size() >= MAX_MATERIALS) break;
+            std::string mname = jm["name"].asStr("mat");
+            bool exists = false;
+            for (const auto& em : materials) { if (em.name == mname) { exists = true; break; } }
+            if (exists) continue;
+            MaterialDef m;
+            m.name = mname;
+            m.albedo = jsonToVec3(jm["albedo"], m.albedo);
+            m.metallic = jm["metallic"].asFloat(0.0f);
+            m.roughness = jm["roughness"].asFloat(0.75f);
+            m.clearcoat = jm["clearcoat"].asFloat(0.0f);
+            m.transmission = jm["transmission"].asFloat(0.0f);
+            m.emissive = jsonToVec3(jm["emissive"], {0, 0, 0});
+            m.emissiveIntensity = jm["emissiveIntensity"].asFloat(0.0f);
+            m.detail = jm["detail"].asStr("none");
+            materials.push_back(m);
+        }
+    }
+
+    void appendLightsFromJsonLocked(const Json& jlights, const Mat4* worldXform = nullptr, const std::string& namePrefix = "") {
+        if (!jlights.isArray()) return;
+        for (const auto& jl : jlights.aval) {
+            if (lights.size() >= MAX_LIGHTS) break;
+            LightDef l;
+            l.name = namePrefix + jl["name"].asStr("light");
+            l.type = jl["type"].asStr("point");
+            l.position = jsonToVec3(jl["position"], l.position);
+            l.color = jsonToVec3(jl["color"], l.color);
+            l.intensity = jl["intensity"].asFloat(10.0f);
+            l.radius = jl["radius"].asFloat(18.0f);
+            l.direction = normalize(jsonToVec3(jl["direction"], {0, -1, 0}));
+            l.innerAngleDeg = jl["innerAngle"].asFloat(20.0f);
+            l.outerAngleDeg = jl["outerAngle"].asFloat(38.0f);
+            if (worldXform) {
+                const Mat4& m = *worldXform;
+                Vec3 p = l.position;
+                l.position = Vec3(m.m[0]*p.x + m.m[4]*p.y + m.m[8]*p.z + m.m[12],
+                                  m.m[1]*p.x + m.m[5]*p.y + m.m[9]*p.z + m.m[13],
+                                  m.m[2]*p.x + m.m[6]*p.y + m.m[10]*p.z + m.m[14]);
+                Vec3 d = l.direction;
+                Vec3 wd(m.m[0]*d.x + m.m[4]*d.y + m.m[8]*d.z,
+                        m.m[1]*d.x + m.m[5]*d.y + m.m[9]*d.z,
+                        m.m[2]*d.x + m.m[6]*d.y + m.m[10]*d.z);
+                if (length(wd) > 1e-6f) l.direction = normalize(wd);
+            }
+            lights.push_back(l);
+        }
+    }
+
+    bool instantiatePrefabLocked(const std::string& rawPrefabPath, const Json& instJson,
+                                 const std::string& baseDir, uint32_t& outRootId,
+                                 std::string* errOut = nullptr, int depth = 0) {
+        outRootId = 0;
+        if (depth > 8) {
+            if (errOut) *errOut = "Prefab nesting depth exceeded: " + rawPrefabPath;
+            return false;
+        }
+        std::string resolved = resolveRelPath(baseDir, rawPrefabPath);
+        std::ifstream f(resolved);
+        if (!f.is_open()) {
+            if (errOut) *errOut = "Cannot open prefab file: " + rawPrefabPath;
+            return false;
+        }
+        std::stringstream ss; ss << f.rdbuf();
+        Json pref;
+        try { pref = Json::parse(ss.str()); }
+        catch (const std::exception& e) {
+            if (errOut) *errOut = std::string("Prefab JSON parse error: ") + e.what();
+            return false;
+        }
+        if (objects.size() >= MAX_OBJECTS) {
+            if (errOut) *errOut = "Scene exceeds MAX_OBJECTS";
+            return false;
+        }
+
+        appendMaterialsFromJsonLocked(pref["materials"]);
+
+        // Create pure transform anchor node for the prefab instance
+        ObjectDef anchor;
+        anchor.id = nextObjectId++;
+        anchor.name = instJson["name"].asStr("prefab_" + std::to_string(anchor.id));
+        anchor.type = "group";
+        anchor.isGroupAnchor = true;
+        anchor.prefabPath = rawPrefabPath;
+        anchor.position = jsonToVec3(instJson["position"], {0, 0, 0});
+        anchor.rotation = jsonToVec3(instJson["rotation"], {0, 0, 0});
+        anchor.size = jsonToVec3(instJson["size"], jsonToVec3(instJson["scale"], {1, 1, 1}));
+        anchor.prevPosition = anchor.position;
+        anchor.prevRotation = anchor.rotation;
+        anchor.prevSize = anchor.size;
+        anchor.hasPrevTransform = true;
+        anchor.visible = instJson["visible"].asBool(true);
+        if (instJson.has("layerMask")) anchor.layerMask = uint32_t(instJson["layerMask"].asInt(-1));
+        if (instJson.has("parentId")) {
+            int pid = instJson["parentId"].asInt(0);
+            if (pid > 0) anchor.parentId = uint32_t(pid);
+        } else if (instJson.has("parent") && instJson["parent"].type == Json::Type::String) {
+            anchor.pendingParentName = instJson["parent"].asStr("");
+        }
+        if (instJson.has("tags") && instJson["tags"].isArray()) {
+            for (const auto& jt : instJson["tags"].aval) {
+                std::string ts = jt.asStr("");
+                if (!ts.empty()) anchor.tags.push_back(ts);
+            }
+        }
+        if (instJson.has("components") && instJson["components"].isObject()) {
+            for (const auto& kv : instJson["components"].oval) {
+                anchor.components[kv.first] = kv.second.dump();
+            }
+        }
+        uint32_t rootId = anchor.id;
+        std::string prefix = anchor.name + "/";
+        Mat4 anchorMat = Mat4::trs(anchor.position, anchor.rotation, anchor.size);
+        objects.push_back(std::move(anchor));
+
+        std::string prefDir = dirOfPath(resolved);
+        size_t startIdx = objects.size();
+        std::unordered_map<std::string, uint32_t> localNameToId;
+
+        if (pref["objects"].isArray()) {
+            for (const auto& jo : pref["objects"].aval) {
+                if (objects.size() >= MAX_OBJECTS) break;
+                if (jo.has("prefab") && !jo["prefab"].asStr("").empty()) {
+                    uint32_t nestedId = 0;
+                    std::string nerr;
+                    if (instantiatePrefabLocked(jo["prefab"].asStr(""), jo, prefDir, nestedId, &nerr, depth + 1)) {
+                        for (size_t k = startIdx; k < objects.size(); ++k) {
+                            if (objects[k].id == nestedId) {
+                                if (objects[k].parentId == 0 && objects[k].pendingParentName.empty()) {
+                                    objects[k].parentId = rootId;
+                                }
+                                objects[k].name = prefix + objects[k].name;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    ObjectDef child;
+                    std::string cerr;
+                    std::string savedBase = sceneBaseDir;
+                    sceneBaseDir = prefDir;
+                    bool ok = tryParseObjectJson(jo, child, &cerr);
+                    sceneBaseDir = savedBase;
+                    if (ok) {
+                        std::string localName = child.name;
+                        child.name = prefix + localName;
+                        localNameToId[localName] = child.id;
+                        if (child.parentId == 0 && child.pendingParentName.empty()) {
+                            child.parentId = rootId;
+                        }
+                        objects.push_back(std::move(child));
+                    }
+                }
+            }
+            // Resolve internal parent names within this prefab instance
+            for (size_t k = startIdx; k < objects.size(); ++k) {
+                if (objects[k].parentId == 0 && !objects[k].pendingParentName.empty()) {
+                    auto it = localNameToId.find(objects[k].pendingParentName);
+                    objects[k].parentId = (it != localNameToId.end()) ? it->second : rootId;
+                    objects[k].pendingParentName.clear();
+                }
+            }
+        }
+
+        appendLightsFromJsonLocked(pref["lights"], &anchorMat, prefix);
+        outRootId = rootId;
+        dirty = true;
+        geometryDirty = true;
+        resetHistory = true;
+        return true;
+    }
+
+    void applySceneChunkLocked(const Json& chunk, const std::string& baseDir, int depth = 0) {
+        if (depth > 8 || !chunk.isObject()) return;
+        if (chunk.has("includes") && chunk["includes"].isArray()) {
+            for (const auto& inc : chunk["includes"].aval) {
+                std::string rel = inc.asStr("");
+                if (rel.empty()) continue;
+                std::string resolved = resolveRelPath(baseDir, rel);
+                std::ifstream inf(resolved);
+                if (!inf.is_open()) {
+                    std::cerr << "[RaySeed] Skipping missing scene include: " << rel << "\n";
+                    continue;
+                }
+                std::stringstream iss; iss << inf.rdbuf();
+                try {
+                    Json sub = Json::parse(iss.str());
+                    applySceneChunkLocked(sub, dirOfPath(resolved), depth + 1);
+                } catch (const std::exception& e) {
+                    std::cerr << "[RaySeed] Failed parsing include " << rel << ": " << e.what() << "\n";
+                }
+            }
+        }
+        if (chunk.has("camera")) {
+            const auto& c = chunk["camera"];
+            camera.position = jsonToVec3(c["position"], camera.position);
+            camera.yaw = c["yaw"].asFloat(camera.yaw);
+            camera.pitch = c["pitch"].asFloat(camera.pitch);
+            camera.roll = c["roll"].asFloat(camera.roll);
+            camera.fovDeg = c["fov"].asFloat(camera.fovDeg);
+        }
+        if (chunk.has("environment")) {
+            const auto& e = chunk["environment"];
+            std::string newHdri = e["hdri"].asStr(env.hdriPath);
+            if (newHdri != env.hdriPath) { env.hdriPath = newHdri; hdriDirty = true; }
+            env.hdriExposure = e["hdriExposure"].asFloat(env.hdriExposure);
+            env.hdriYaw = e["hdriYaw"].asFloat(env.hdriYaw);
+            env.sunDir = normalize(jsonToVec3(e["sunDir"], env.sunDir));
+            env.sunIntensity = e["sunIntensity"].asFloat(env.sunIntensity);
+            env.sunColor = jsonToVec3(e["sunColor"], env.sunColor);
+            env.giStrength = e["giStrength"].asFloat(env.giStrength);
+            env.reflStrength = e["reflStrength"].asFloat(env.reflStrength);
+            env.sunSpecScale = e["sunSpecScale"].asFloat(env.sunSpecScale);
+            env.exposure = e["exposure"].asFloat(env.exposure);
+            env.bloomStrength = e["bloomStrength"].asFloat(env.bloomStrength);
+            env.hazeDensity = e["hazeDensity"].asFloat(env.hazeDensity);
+            env.debugMode = e["debugMode"].asInt(env.debugMode);
+            env.infiniteGround = e["infiniteGround"].asBool(env.infiniteGround);
+            env.groundMaterial = e["groundMaterial"].asStr(env.groundMaterial);
+            if (e.has("skyMode")) {
+                std::string sm = e["skyMode"].asStr("hdri");
+                env.skyMode = (sm == "procedural" || sm == "nishita") ? 1 : 0;
+            }
+            bool hadAngles = false;
+            if (e.has("sunElevation")) { env.sunElevation = e["sunElevation"].asFloat(env.sunElevation); hadAngles = true; }
+            if (e.has("sunAzimuth"))   { env.sunAzimuth   = e["sunAzimuth"].asFloat(env.sunAzimuth);     hadAngles = true; }
+            if (e.has("turbidity"))    { env.turbidity    = e["turbidity"].asFloat(env.turbidity); }
+            if (hadAngles && !e.has("sunDir")) env.updateSunDirFromAngles();
+            if (e.has("toneMapMode"))  { env.toneMapMode  = e["toneMapMode"].asInt(env.toneMapMode); colorGradingDirty = true; }
+            if (e.has("lutName")) {
+                std::string nl = e["lutName"].asStr("");
+                if (nl != env.lutName) { env.lutName = nl; lutDirty = true; }
+            }
+            if (e.has("lutIntensity")) { env.lutIntensity = e["lutIntensity"].asFloat(env.lutIntensity); colorGradingDirty = true; }
+        }
+        if (chunk.has("addons") && chunk["addons"].isObject()) {
+            for (const auto& kv : chunk["addons"].oval) {
+                addonConfigs[kv.first] = kv.second.dump();
+            }
+        }
+        appendMaterialsFromJsonLocked(chunk["materials"]);
+        if (chunk["objects"].isArray()) {
+            for (const auto& jo : chunk["objects"].aval) {
+                if (objects.size() >= MAX_OBJECTS) break;
+                if (jo.has("prefab") && !jo["prefab"].asStr("").empty()) {
+                    uint32_t rootId = 0;
+                    std::string perr;
+                    if (!instantiatePrefabLocked(jo["prefab"].asStr(""), jo, baseDir, rootId, &perr)) {
+                        std::cerr << "[RaySeed] Skipping invalid prefab: " << perr << "\n";
+                    }
+                } else {
+                    ObjectDef o;
+                    std::string oerr;
+                    if (tryParseObjectJson(jo, o, &oerr)) {
+                        objects.push_back(std::move(o));
+                    } else {
+                        std::cerr << "[RaySeed] Skipping invalid scene object: " << oerr << "\n";
+                    }
+                }
+            }
+        }
+        appendLightsFromJsonLocked(chunk["lights"]);
+    }
+
     bool loadFromJson(const Json& root, std::string* errOut = nullptr) {
         std::lock_guard<std::mutex> lock(mtx);
         // Validate hard GPU buffer limits before mutating scene state
@@ -329,54 +681,7 @@ public:
         }
         title = root["title"].asStr("RaySeed Scene");
 
-        if (root.has("camera")) {
-            const auto& c = root["camera"];
-            camera.position = jsonToVec3(c["position"], camera.position);
-            camera.yaw = c["yaw"].asFloat(camera.yaw);
-            camera.pitch = c["pitch"].asFloat(camera.pitch);
-            camera.roll = c["roll"].asFloat(0.0f);
-            camera.fovDeg = c["fov"].asFloat(70.0f);
-        }
-        if (root.has("environment")) {
-            const auto& e = root["environment"];
-            std::string newHdri = e["hdri"].asStr(env.hdriPath);
-            if (newHdri != env.hdriPath) { env.hdriPath = newHdri; hdriDirty = true; }
-            env.hdriExposure = e["hdriExposure"].asFloat(env.hdriExposure);
-            env.hdriYaw = e["hdriYaw"].asFloat(env.hdriYaw);
-            env.sunDir = normalize(jsonToVec3(e["sunDir"], env.sunDir));
-            env.sunIntensity = e["sunIntensity"].asFloat(env.sunIntensity);
-            env.sunColor = jsonToVec3(e["sunColor"], env.sunColor);
-            env.giStrength = e["giStrength"].asFloat(env.giStrength);
-            env.reflStrength = e["reflStrength"].asFloat(env.reflStrength);
-            env.sunSpecScale = e["sunSpecScale"].asFloat(env.sunSpecScale);
-            env.exposure = e["exposure"].asFloat(env.exposure);
-            env.bloomStrength = e["bloomStrength"].asFloat(env.bloomStrength);
-            env.hazeDensity = e["hazeDensity"].asFloat(env.hazeDensity);
-            env.debugMode = e["debugMode"].asInt(env.debugMode);
-            env.infiniteGround = e["infiniteGround"].asBool(false);
-            env.groundMaterial = e["groundMaterial"].asStr("proto_light");
-            if (e.has("skyMode")) {
-                std::string sm = e["skyMode"].asStr("hdri");
-                env.skyMode = (sm == "procedural" || sm == "nishita") ? 1 : 0;
-            }
-            bool hadAngles = false;
-            if (e.has("sunElevation")) { env.sunElevation = e["sunElevation"].asFloat(env.sunElevation); hadAngles = true; }
-            if (e.has("sunAzimuth"))   { env.sunAzimuth   = e["sunAzimuth"].asFloat(env.sunAzimuth);     hadAngles = true; }
-            if (e.has("turbidity"))    { env.turbidity    = e["turbidity"].asFloat(env.turbidity); }
-            if (hadAngles && !e.has("sunDir")) env.updateSunDirFromAngles();
-            if (e.has("toneMapMode"))  { env.toneMapMode  = e["toneMapMode"].asInt(env.toneMapMode); colorGradingDirty = true; }
-            if (e.has("lutName")) {
-                std::string nl = e["lutName"].asStr("");
-                if (nl != env.lutName) { env.lutName = nl; lutDirty = true; }
-            }
-            if (e.has("lutIntensity")) { env.lutIntensity = e["lutIntensity"].asFloat(env.lutIntensity); colorGradingDirty = true; }
-        }
         addonConfigs.clear();
-        if (root.has("addons") && root["addons"].isObject()) {
-            for (const auto& kv : root["addons"].oval) {
-                addonConfigs[kv.first] = kv.second.dump();
-            }
-        }
         meshAssets.clear();
         meshVerts.clear();
         meshNormals.clear();
@@ -387,62 +692,23 @@ public:
         materials.clear();
         MaterialDef defMat; defMat.name = "default"; defMat.detail = "proto_light";
         materials.push_back(defMat);
-        if (root["materials"].isArray()) {
-            for (const auto& jm : root["materials"].aval) {
-                MaterialDef m;
-                m.name = jm["name"].asStr("mat");
-                m.albedo = jsonToVec3(jm["albedo"], m.albedo);
-                m.metallic = jm["metallic"].asFloat(0.0f);
-                m.roughness = jm["roughness"].asFloat(0.75f);
-                m.clearcoat = jm["clearcoat"].asFloat(0.0f);
-                m.transmission = jm["transmission"].asFloat(0.0f);
-                m.emissive = jsonToVec3(jm["emissive"], {0, 0, 0});
-                m.emissiveIntensity = jm["emissiveIntensity"].asFloat(0.0f);
-                m.detail = jm["detail"].asStr("none");
-                materials.push_back(m);
-            }
-        }
 
         objects.clear();
-        if (root["objects"].isArray()) {
-            for (const auto& jo : root["objects"].aval) {
-                ObjectDef o;
-                std::string oerr;
-                if (tryParseObjectJson(jo, o, &oerr)) {
-                    objects.push_back(std::move(o));
-                } else {
-                    std::cerr << "[RaySeed] Skipping invalid scene object: " << oerr << "\n";
-                }
-            }
-            // Resolve deferred parent names (allows child to appear before parent in JSON)
-            for (auto& o : objects) {
-                if (o.parentId == 0 && !o.pendingParentName.empty()) {
-                    for (const auto& p : objects) {
-                        if (p.id != o.id && p.name == o.pendingParentName) {
-                            o.parentId = p.id;
-                            break;
-                        }
+        lights.clear();
+
+        applySceneChunkLocked(root, sceneBaseDir, 0);
+
+        // Resolve deferred parent names across all loaded objects & includes
+        for (auto& o : objects) {
+            if (o.parentId == 0 && !o.pendingParentName.empty()) {
+                for (const auto& p : objects) {
+                    if (p.id != o.id && p.name == o.pendingParentName) {
+                        o.parentId = p.id;
+                        break;
                     }
                 }
-                o.pendingParentName.clear();
             }
-        }
-
-        lights.clear();
-        if (root["lights"].isArray()) {
-            for (const auto& jl : root["lights"].aval) {
-                LightDef l;
-                l.name = jl["name"].asStr("light");
-                l.type = jl["type"].asStr("point");
-                l.position = jsonToVec3(jl["position"], l.position);
-                l.color = jsonToVec3(jl["color"], l.color);
-                l.intensity = jl["intensity"].asFloat(10.0f);
-                l.radius = jl["radius"].asFloat(18.0f);
-                l.direction = normalize(jsonToVec3(jl["direction"], {0, -1, 0}));
-                l.innerAngleDeg = jl["innerAngle"].asFloat(20.0f);
-                l.outerAngleDeg = jl["outerAngle"].asFloat(38.0f);
-                lights.push_back(l);
-            }
+            o.pendingParentName.clear();
         }
 
         dirty = true;
@@ -455,6 +721,10 @@ public:
         std::ifstream f(path);
         if (!f.is_open()) { errOut = "Cannot open scene file: " + path; return false; }
         std::stringstream ss; ss << f.rdbuf();
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            sceneBaseDir = dirOfPath(path);
+        }
         try { return loadFromJson(Json::parse(ss.str()), &errOut); }
         catch (const std::exception& e) { errOut = e.what(); return false; }
     }
@@ -683,7 +953,8 @@ public:
             if (!p || p->id == o.id) break;
             Vec3 pSc = p->size;
             int pType = primTypeToInt(p->type);
-            if (pType == 1) pSc = {p->size.x, p->size.x, p->size.x};
+            if (p->isGroupAnchor) pSc = p->size;
+            else if (pType == 1) pSc = {p->size.x, p->size.x, p->size.x};
             else if (pType == 2) pSc = {p->size.x, p->size.y, p->size.x};
             else if (pType == 0) pSc = {1.0f, 1.0f, 1.0f}; // box size is half-extents, not child scale
             Mat4 pm = Mat4::trs(p->position, p->rotation, pSc);
@@ -725,7 +996,7 @@ public:
         };
 
         for (const auto& o : objects) {
-            if (!isObjectEffectivelyVisibleLocked(o)) continue;
+            if (o.isGroupAnchor || !isObjectEffectivelyVisibleLocked(o)) continue;
             if ((o.layerMask & layerMask) == 0u) continue;
             int pType = primTypeToInt(o.type);
             Vec3 wPos, wRot, wSize;
@@ -923,10 +1194,22 @@ public:
 
         Json jobjs = Json::array();
         for (const auto& o : objects) {
+            // If this object belongs to a prefab anchor, skip emitting its expanded children separately
+            if (o.parentId != 0) {
+                const ObjectDef* p = findObjectByIdLocked(o.parentId);
+                if (p && !p->prefabPath.empty()) continue;
+            }
             Json jo = Json::object();
             jo["name"] = Json(o.name);
-            jo["type"] = Json(o.type);
-            if (!o.meshPath.empty()) jo["mesh"] = Json(o.meshPath);
+            if (!o.prefabPath.empty()) {
+                jo["prefab"] = Json(o.prefabPath);
+            } else {
+                jo["type"] = Json(o.type);
+                if (!o.meshPath.empty()) jo["mesh"] = Json(o.meshPath);
+                if (!o.procSpecJson.empty()) {
+                    try { jo["ops"] = Json::parse(o.procSpecJson); } catch (...) {}
+                }
+            }
             jo["position"] = vec3ToJson(o.position);
             jo["size"] = vec3ToJson(o.size);
             jo["rotation"] = vec3ToJson(o.rotation);
@@ -938,6 +1221,19 @@ public:
                 if (const ObjectDef* p = findObjectByIdLocked(o.parentId)) {
                     jo["parent"] = Json(p->name);
                 }
+            }
+            if (!o.tags.empty()) {
+                Json jt = Json::array();
+                for (const auto& t : o.tags) jt.push(Json(t));
+                jo["tags"] = jt;
+            }
+            if (!o.components.empty()) {
+                Json jc = Json::object();
+                for (const auto& kv : o.components) {
+                    try { jc[kv.first] = Json::parse(kv.second); }
+                    catch (...) { jc[kv.first] = Json(kv.second); }
+                }
+                jo["components"] = jc;
             }
             jobjs.push(jo);
         }
@@ -1025,7 +1321,7 @@ public:
         bool anyMoved = false;
         for (size_t i = 0; i < objects.size() && outObjs.size() < MAX_OBJECTS; ++i) {
             auto& o = objects[i];
-            if (!isObjectEffectivelyVisibleLocked(o)) continue;
+            if (o.isGroupAnchor || !isObjectEffectivelyVisibleLocked(o)) continue;
             Vec3 wPos, wRot, wSize;
             computeWorldTransformLocked(o, wPos, wRot, wSize);
             int pType = primTypeToInt(o.type);
