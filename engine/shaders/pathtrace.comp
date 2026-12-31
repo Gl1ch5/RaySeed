@@ -642,6 +642,7 @@ void main() {
     int maxBounces = clamp(int(ubo.postParams.y + 0.5), 1, 4);
 
     int modeFlags = int(ubo.skyHorizon_reflStr.z + 0.5);
+    bool ptEnabled       = ((modeFlags & 4)    != 0);
     bool useRelax        = ((modeFlags & 16)   != 0);
     bool restirGiEnabled = ((modeFlags & 512)  != 0);
     bool restirDiEnabled = ((modeFlags & 1024) != 0);
@@ -684,6 +685,10 @@ void main() {
     float ign1 = ignNoise(vec2(px), frame);
     float ign2 = ignNoise(vec2(px) + vec2(17.0, 31.0), frame);
 
+    vec3 diffGI = vec3(0.0);
+    vec3 specRefl = vec3(0.0);
+
+    if (ptEnabled) {
     for (int s = 0; s < spp; ++s) {
         // R2 low-discrepancy quasi-random sequence + IGN spatiotemporal offset
         float u1 = fract(ign1 + float(s) * 0.7548776662);
@@ -735,8 +740,8 @@ void main() {
     }
 
     float invSpp = 1.0 / float(spp);
-    vec3 diffGI = diffAccum * invSpp * ubo.skyTop_giStrength.w;
-    vec3 specRefl = specAccum * invSpp * ubo.skyHorizon_reflStr.w;
+    diffGI = diffAccum * invSpp * ubo.skyTop_giStrength.w;
+    specRefl = specAccum * invSpp * ubo.skyHorizon_reflStr.w;
 
     // Real NVIDIA RTXDI-style ReSTIR GI (secondary-hit surface reservoir resampling, OFF by default for raw DLSS-RR/NRD)
     if (!restirGiEnabled) {
@@ -843,6 +848,18 @@ void main() {
         }
     }
 
+    } else {
+        // Path Tracing OFF: classic raster-style direct + unoccluded sky ambient & skybox reflection fallback
+        vec3 skyUp = min(sampleHdri(N), vec3(4.0));
+        vec3 skyHemi = mix(vec3(0.14, 0.15, 0.18), skyUp, clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
+        diffGI = skyHemi * 0.22 * ubo.skyTop_giStrength.w;
+        vec3 reflDir = reflect(-V, N);
+        vec3 skyRefl = mix(min(sampleHdri(reflDir), vec3(6.0)), skyHemi, clamp(rough * rough, 0.0, 1.0));
+        specRefl = skyRefl * (1.0 - rough * 0.75) * 0.35 * ubo.skyHorizon_reflStr.w;
+        imageStore(gRestirGiCurr, px, vec4(0.0));
+        imageStore(gRestirGiMetaCurr, px, vec4(0.0));
+    }
+
     // For DLSS-RR guide: default to MAX_DIST when no spec sample; for NRD stochastic BRDF: hitT = 0.0 when branch skipped!
     float specHitDist = (specSamples > 0.5) ? (specDistAccum / specSamples) : MAX_DIST;
     float nrdDiffHitT = (diffSamples > 0.5) ? (diffDistAccum / diffSamples) : 0.0;
@@ -859,7 +876,7 @@ void main() {
         float coatStr = clamp(emCoat.a - 2.0, 0.0, 1.0);
         float coatF = (0.04 + 0.96 * pow(1.0 - NdotV, 5.0)) * coatStr;
         float cHit = MAX_DIST;
-        vec3 coatRefl = traceIndirectPath(p + N * 0.012, reflect(-V, N), min(maxBounces, 2), seed, cHit) * ubo.skyHorizon_reflStr.w;
+        vec3 coatRefl = ptEnabled ? (traceIndirectPath(p + N * 0.012, reflect(-V, N), min(maxBounces, 2), seed, cHit) * ubo.skyHorizon_reflStr.w) : (min(sampleHdri(reflect(-V, N)), vec3(6.0)) * 0.35 * ubo.skyHorizon_reflStr.w);
         float coatAtten = 1.0 - coatF * 0.5;
         hdr = hdr * coatAtten + coatRefl * coatF;
         vec3 nrdDiffF, nrdSpecF;

@@ -200,6 +200,7 @@ public:
     bool enableJitter = true;
     ReconstructMode reconstructMode = ReconstructMode::DlssRR;
     RrPreset rrPreset = RrPreset::Default;
+    bool pathTracingEnabled = true;
     int ptSpp = 1;
     int ptBounces = 2;
     bool restirGiEnabled = false; // OFF by default for sharpest DLSS-RR / NRD; toggle in Studio UI for RTXDI-style ReSTIR GI
@@ -2555,7 +2556,7 @@ public:
         restirResetPending = false;
         int mfInt = (useHdrOut ? 1 : 0)
                   + (lodEnabled ? 2 : 0)
-                  + 4
+                  + (pathTracingEnabled ? 4 : 0)
                   + ((useDlssRR || useDlssSR || useFsr || useXess) ? 8 : 0)
                   + (useRelax ? 16 : 0)
                   + (taaReadHdrIn ? 32 : 0)

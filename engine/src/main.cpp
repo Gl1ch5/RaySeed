@@ -353,6 +353,15 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
                 }
             }
 
+            if (ImGui::Checkbox("Path Tracing (Indirect GI + Refl)", &renderer.pathTracingEnabled)) {
+                renderer.restirResetPending = true;
+                renderer.dlssResetPending = true;
+                renderer.nrdResetPending = true;
+                renderer.taaResetPending = true;
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Toggle multi-bounce Path Tracing ON/OFF for instant A/B comparison\nagainst classic direct lighting + flat sky ambient/env fallback.");
+            }
             int spp = renderer.ptSpp;
             if (ImGui::SliderInt("SPP", &spp, 1, 8)) renderer.setPtSpp(spp);
             int bnc = renderer.ptBounces;
