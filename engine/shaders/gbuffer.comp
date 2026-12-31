@@ -22,6 +22,35 @@ layout(r16f,    binding = 32) writeonly uniform image2D gRrRoughness;
 
 layout(r32f,    binding = 43) writeonly uniform image2D gNrdViewZ;
 layout(rgba16f, binding = 44) writeonly uniform image2D gNrdNormalRough;
+layout(binding = 58) uniform sampler2D uBindlessTextures[64];
+
+vec3 sampleBindlessTex(int idx, vec2 uv) {
+    switch (clamp(idx, 0, 15)) {
+        case 0:  return texture(uBindlessTextures[0],  uv).rgb;
+        case 1:  return texture(uBindlessTextures[1],  uv).rgb;
+        case 2:  return texture(uBindlessTextures[2],  uv).rgb;
+        case 3:  return texture(uBindlessTextures[3],  uv).rgb;
+        case 4:  return texture(uBindlessTextures[4],  uv).rgb;
+        case 5:  return texture(uBindlessTextures[5],  uv).rgb;
+        case 6:  return texture(uBindlessTextures[6],  uv).rgb;
+        case 7:  return texture(uBindlessTextures[7],  uv).rgb;
+        case 8:  return texture(uBindlessTextures[8],  uv).rgb;
+        case 9:  return texture(uBindlessTextures[9],  uv).rgb;
+        case 10: return texture(uBindlessTextures[10], uv).rgb;
+        case 11: return texture(uBindlessTextures[11], uv).rgb;
+        case 12: return texture(uBindlessTextures[12], uv).rgb;
+        case 13: return texture(uBindlessTextures[13], uv).rgb;
+        case 14: return texture(uBindlessTextures[14], uv).rgb;
+        default: return texture(uBindlessTextures[15], uv).rgb;
+    }
+}
+
+vec2 triplanarUv(vec3 p, vec3 n) {
+    vec3 an = abs(n);
+    if (an.y >= an.x && an.y >= an.z) return p.xz * 0.5;
+    if (an.x >= an.z) return p.zy * 0.5;
+    return p.xy * 0.5;
+}
 
 vec3 shadeReflection(vec3 ro, vec3 rd) {
     HitInfo rh = traceSceneEx(ro, rd, MAX_DIST, true);
@@ -39,7 +68,10 @@ vec3 shadeReflection(vec3 ro, vec3 rd) {
         alb = mat.albedo_metallic.rgb;
         r = mat.pbr_params.x;
         m = mat.albedo_metallic.w;
-        int did = int(mat.pbr_params.w + 0.5);
+        int packedDetail = int(mat.pbr_params.w + 0.5);
+        int did = packedDetail & 255;
+        int texIdx = (packedDetail >> 8) - 1;
+        if (texIdx >= 0) alb *= sampleBindlessTex(texIdx, triplanarUv(hp, hn));
         if (did > 0) evaluateMaterialDetailEx(did, hp, hn, rh.t, alb, r, m);
         col = mat.emissive_strength.rgb * mat.emissive_strength.w;
     }
@@ -207,7 +239,10 @@ void main() {
         metallic = clamp(hitMat.albedo_metallic.w, 0.0, 1.0);
         rough = clamp(hitMat.pbr_params.x, 0.02, 0.98);
         clearcoat = clamp(hitMat.pbr_params.y, 0.0, 1.0);
-        int detailId = int(hitMat.pbr_params.w + 0.5);
+        int packedDetail = int(hitMat.pbr_params.w + 0.5);
+        int detailId = packedDetail & 255;
+        int texIdx = (packedDetail >> 8) - 1;
+        if (texIdx >= 0) albedo *= sampleBindlessTex(texIdx, triplanarUv(p, n));
         if (detailId > 0) {
             evaluateMaterialDetailEx(detailId, p, n, hit.t, albedo, rough, metallic);
         }

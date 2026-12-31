@@ -30,6 +30,8 @@ struct MaterialDef {
     Vec3 emissive{0.0f, 0.0f, 0.0f};
     float emissiveIntensity = 0.0f;
     std::string detail = "none";
+    std::string albedoTexture;
+    int albedoTexIndex = -1;
 };
 
 struct ObjectDef {
@@ -63,6 +65,11 @@ struct ObjectDef {
     Vec3 prevWorldRot{0, 0, 0};
     Vec3 prevWorldSize{1, 1, 1};
     bool hasPrevWorldTransform = false;
+    std::string animClip;
+    float animTime = 0.0f;
+    float animSpeed = 1.0f;
+    bool animLoop = true;
+    bool animPlaying = false;
 };
 
 struct RaycastHit {
@@ -160,7 +167,104 @@ public:
         uint32_t triCount = 0;
         Vec3 aabbMin{-0.5f, -0.5f, -0.5f};
         Vec3 aabbMax{ 0.5f,  0.5f,  0.5f};
+        GltfMeshData skinData; // populated when mesh has glTF joints/animations
     };
+
+    struct UndoSnapshot {
+        std::vector<ObjectDef> objects;
+    };
+    static constexpr size_t MAX_UNDO_STEPS = 48;
+    std::vector<UndoSnapshot> undoStack;
+    std::vector<UndoSnapshot> redoStack;
+    static constexpr size_t MAX_BINDLESS_TEXTURES = 64;
+    std::vector<std::string> texturePaths;
+    bool texturesDirty = false;
+
+    int registerTexturePathLocked(const std::string& p) {
+        if (p.empty()) return -1;
+        for (size_t i = 0; i < texturePaths.size(); ++i) {
+            if (texturePaths[i] == p) return int(i);
+        }
+        if (texturePaths.size() >= MAX_BINDLESS_TEXTURES) return -1;
+        int idx = int(texturePaths.size());
+        texturePaths.push_back(p);
+        texturesDirty = true;
+        return idx;
+    }
+
+    void pushUndoLocked() {
+        undoStack.push_back(UndoSnapshot{objects});
+        if (undoStack.size() > MAX_UNDO_STEPS) undoStack.erase(undoStack.begin());
+        redoStack.clear();
+    }
+
+    void pushUndo() {
+        std::lock_guard<std::mutex> lk(mtx);
+        pushUndoLocked();
+    }
+
+    bool undo() {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (undoStack.empty()) return false;
+        redoStack.push_back(UndoSnapshot{objects});
+        if (redoStack.size() > MAX_UNDO_STEPS) redoStack.erase(redoStack.begin());
+        objects = std::move(undoStack.back().objects);
+        undoStack.pop_back();
+        geometryDirty = true;
+        dirty = true;
+        resetHistory = true;
+        return true;
+    }
+
+    bool redo() {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (redoStack.empty()) return false;
+        undoStack.push_back(UndoSnapshot{objects});
+        if (undoStack.size() > MAX_UNDO_STEPS) undoStack.erase(undoStack.begin());
+        objects = std::move(redoStack.back().objects);
+        redoStack.pop_back();
+        geometryDirty = true;
+        dirty = true;
+        resetHistory = true;
+        return true;
+    }
+
+    // Advance active glTF skeletal animations and update vertex buffers for BLAS/BVH refit
+    bool updateAnimations(float dt) {
+        std::lock_guard<std::mutex> lk(mtx);
+        bool anyUpdated = false;
+        for (auto& o : objects) {
+            if (!o.animPlaying || o.meshSlot < 0 || o.meshSlot >= int(meshAssets.size())) continue;
+            auto& ma = meshAssets[size_t(o.meshSlot)];
+            if (ma.skinData.joints.empty() || ma.skinData.animations.empty()) continue;
+            int clipIdx = 0;
+            if (!o.animClip.empty()) {
+                for (size_t ci = 0; ci < ma.skinData.animations.size(); ++ci) {
+                    if (ma.skinData.animations[ci].name == o.animClip) { clipIdx = int(ci); break; }
+                }
+            }
+            o.animTime += dt * o.animSpeed;
+            std::vector<Mat4> jWorlds;
+            if (!evaluateGltfAnimation(ma.skinData, clipIdx, o.animTime, o.animLoop, jWorlds)) continue;
+            std::vector<Vec4> outPos, outNrm;
+            evaluateLinearBlendSkinning(ma.skinData, jWorlds, outPos, outNrm);
+            size_t count = std::min(size_t(ma.vertCount), outPos.size());
+            if (ma.vertOffset + count <= meshVerts.size() && ma.vertOffset + count <= meshNormals.size()) {
+                for (size_t vi = 0; vi < count; ++vi) {
+                    meshVerts[ma.vertOffset + vi] = outPos[vi];
+                    float savedMatId = meshNormals[ma.vertOffset + vi].w;
+                    meshNormals[ma.vertOffset + vi] = Vec4(outNrm[vi].x, outNrm[vi].y, outNrm[vi].z, savedMatId);
+                }
+                anyUpdated = true;
+            }
+        }
+        if (anyUpdated) {
+            meshesDirty = true;
+            geometryDirty = true;
+            dirty = true;
+        }
+        return anyUpdated;
+    }
 
     bool dirty = true;
     bool geometryDirty = true;
@@ -278,6 +382,7 @@ public:
         asset.triCount = uint32_t(gd.indices.size() / 3);
         asset.aabbMin = gd.aabbMin;
         asset.aabbMax = gd.aabbMax;
+        if (!gd.joints.empty()) asset.skinData = gd;
 
         for (size_t vi = 0; vi < gd.positions.size(); ++vi) {
             meshVerts.push_back(gd.positions[vi]);
@@ -419,6 +524,10 @@ public:
             m.emissive = jsonToVec3(jm["emissive"], {0, 0, 0});
             m.emissiveIntensity = jm["emissiveIntensity"].asFloat(0.0f);
             m.detail = jm["detail"].asStr("none");
+            m.albedoTexture = jm["albedoTexture"].asStr("");
+            if (!m.albedoTexture.empty()) {
+                m.albedoTexIndex = registerTexturePathLocked(m.albedoTexture);
+            }
             materials.push_back(m);
         }
     }
@@ -1205,6 +1314,7 @@ public:
                 jm["emissiveIntensity"] = Json(m.emissiveIntensity);
             }
             if (m.detail != "none") jm["detail"] = Json(m.detail);
+            if (!m.albedoTexture.empty()) jm["albedoTexture"] = Json(m.albedoTexture);
             jmats.push(jm);
         }
         root["materials"] = jmats;
@@ -1327,7 +1437,8 @@ public:
             GpuMaterial gm{};
             gm.albedo_metallic = Vec4(m.albedo, m.metallic);
             gm.emissive_strength = Vec4(m.emissive, m.emissiveIntensity);
-            gm.pbr_params = {m.roughness, m.clearcoat, m.transmission, float(detailToInt(m.detail))};
+            int packedDetailTex = detailToInt(m.detail) + ((m.albedoTexIndex + 1) << 8);
+            gm.pbr_params = {m.roughness, m.clearcoat, m.transmission, float(packedDetailTex)};
             outMats.push_back(gm);
         }
         auto findMatIdx = [&](const std::string& name) -> int {

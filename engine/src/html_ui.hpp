@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -84,6 +85,8 @@ struct DomNode {
     std::string inlineStyle;
     std::string text;
     std::string dataEvent;
+    std::string attrValue;
+    std::string attrMax;
     std::vector<std::shared_ptr<DomNode>> children;
 
     // Computed layout rect (in screen pixels)
@@ -306,7 +309,14 @@ public:
     std::unordered_map<std::string, std::string> vars;
     std::string sourcePath;
     bool loaded = false;
+    bool dirty = false;
+    int64_t lastFileMtime = 0;
     mutable std::mutex mtx;
+
+    bool isDirty() const {
+        std::lock_guard<std::mutex> lk(mtx);
+        return dirty;
+    }
 
     void clear() {
         std::lock_guard<std::mutex> lk(mtx);
@@ -314,11 +324,17 @@ public:
         rules.clear();
         sourcePath.clear();
         loaded = false;
+        dirty = true;
+        lastFileMtime = 0;
     }
 
     void setVar(const std::string& key, const std::string& val) {
         std::lock_guard<std::mutex> lk(mtx);
-        vars[key] = val;
+        auto it = vars.find(key);
+        if (it == vars.end() || it->second != val) {
+            vars[key] = val;
+            dirty = true;
+        }
     }
 
     bool loadHtml(const std::string& html, const std::string& srcPath = "") {
@@ -395,6 +411,7 @@ public:
             }
         }
         loaded = !root->children.empty();
+        dirty = true;
         return loaded;
     }
 
@@ -402,7 +419,45 @@ public:
         std::ifstream f(path);
         if (!f.is_open()) return false;
         std::stringstream ss; ss << f.rdbuf();
-        return loadHtml(ss.str(), path);
+        bool ok = loadHtml(ss.str(), path);
+        if (ok) {
+            std::error_code ec;
+            auto ft = std::filesystem::last_write_time(path, ec);
+            if (!ec) {
+                std::lock_guard<std::mutex> lk(mtx);
+                lastFileMtime = int64_t(ft.time_since_epoch().count());
+            }
+        }
+        return ok;
+    }
+
+    // Hot-reload HTML file if modified on disk
+    bool pollHotReload() {
+        std::string sp;
+        int64_t prevMt = 0;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (!loaded || sourcePath.empty()) return false;
+            sp = sourcePath;
+            prevMt = lastFileMtime;
+        }
+        std::error_code ec;
+        auto ft = std::filesystem::last_write_time(sp, ec);
+        if (ec) return false;
+        int64_t curMt = int64_t(ft.time_since_epoch().count());
+        if (curMt != prevMt) {
+            return loadFile(sp);
+        }
+        return false;
+    }
+
+    // Fast non-mutating hit test (used before mouse capture in WM_LBUTTONDOWN)
+    bool hitTest(float mx, float my) const {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (!loaded || !root) return false;
+        std::shared_ptr<DomNode> topHit;
+        visitHitLocked(root, mx, my, topHit);
+        return (topHit && topHit != root);
     }
 
     // Resolve {{var}} templates inside text
@@ -428,11 +483,14 @@ public:
         bool hitAny = false;
         std::shared_ptr<DomNode> topHit;
         visitHitLocked(root, mx, my, topHit);
+        bool wasHovered = (topHit && topHit != root) ? topHit->hovered : false;
         clearHoverLocked(root);
         if (topHit && topHit != root) {
             topHit->hovered = true;
             hitAny = true;
+            if (!wasHovered) dirty = true;
             if (clicked && bus && (!topHit->dataEvent.empty() || !topHit->id.empty() || topHit->tag == "button")) {
+                dirty = true;
                 Json payload = Json::object();
                 payload["id"] = Json(topHit->id);
                 payload["tag"] = Json(topHit->tag);
@@ -456,6 +514,7 @@ public:
         computeStylesLocked(root, Style{});
         layoutNodeLocked(root, 0.0f, 0.0f, W, H, hud);
         drawNodeLocked(root, hud, 1.0f);
+        dirty = false;
         hud.dirty = true;
     }
 
@@ -500,6 +559,8 @@ private:
                 while (cs >> c) node.classes.push_back(c);
             } else if (key == "style") node.inlineStyle = val;
             else if (key == "data-event" || key == "onclick") node.dataEvent = val;
+            else if (key == "value") node.attrValue = val;
+            else if (key == "max") node.attrMax = val;
         }
     }
 
@@ -768,6 +829,17 @@ private:
         if (st.background.valid || (st.borderWidth > 0.0f && st.borderColor.valid)) {
             drawRoundedRect(hud, node->x, node->y, node->w, node->h,
                             st.borderRadius, st.background, st.borderWidth, st.borderColor, op);
+        }
+        if (node->tag == "progress") {
+            float val = std::strtof(resolveTextLocked(node->attrValue).c_str(), nullptr);
+            float maxV = node->attrMax.empty() ? 100.0f : std::strtof(resolveTextLocked(node->attrMax).c_str(), nullptr);
+            float frac = (maxV > 1e-4f) ? std::clamp(val / maxV, 0.0f, 1.0f) : 0.0f;
+            Color track = st.background.valid ? st.background : Color{32, 32, 36, 220, true};
+            Color fill  = st.color.valid ? st.color : Color{230, 230, 235, 255, true};
+            if (!st.background.valid) drawRoundedRect(hud, node->x, node->y, node->w, node->h, st.borderRadius, track, 0.0f, {}, op);
+            if (frac > 0.001f) {
+                drawRoundedRect(hud, node->x, node->y, node->w * frac, node->h, st.borderRadius, fill, 0.0f, {}, op);
+            }
         }
         std::string txt = resolveTextLocked(node->text);
         if (!txt.empty()) {

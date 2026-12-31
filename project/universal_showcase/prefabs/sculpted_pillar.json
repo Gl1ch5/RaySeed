@@ -1,0 +1,23 @@
+{
+  "name": "sculpted_pillar",
+  "objects": [
+    {
+      "name": "base",
+      "type": "proc_mesh",
+      "material": "brick_wall",
+      "position": [0.0, 1.8, 0.0],
+      "size": [1.0, 1.0, 1.0],
+      "ops": [
+        { "op": "cylinder", "radius": 0.45, "height": 3.6, "segments": 16 },
+        { "op": "bevel", "amount": 0.04 }
+      ]
+    },
+    {
+      "name": "cap",
+      "type": "box",
+      "material": "sculpt_gold",
+      "position": [0.0, 3.7, 0.0],
+      "size": [1.15, 0.2, 1.15]
+    }
+  ]
+}

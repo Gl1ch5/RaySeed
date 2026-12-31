@@ -160,6 +160,9 @@ public:
     GpuImage imgTaaHist[2];
     GpuImage imgRestirRes[2];
     GpuImage imgRestirGeom[2];
+    GpuImage imgRestirGi[2];
+    GpuImage imgBindlessWhite;
+    std::vector<GpuImage> bindlessTextures;
     GpuImage imgHdrInput;
     GpuImage gRrAlbedo;
     GpuImage gRrSpecAlbedo;
@@ -409,6 +412,134 @@ public:
         f.read(reinterpret_cast<char*>(out.data()), sz);
         if (f.gcount() != sz) out.clear();
         return out;
+    }
+
+    bool uploadRgbaTexture2D(GpuImage& dst, uint32_t w, uint32_t h, const uint8_t* rgba) {
+        if (!rgba || w == 0 || h == 0) return false;
+        destroyImage(dst);
+        if (!createImage2D(dst, w, h, VK_FORMAT_R8G8B8A8_UNORM,
+                           VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)) return false;
+        VkDeviceSize bytes = VkDeviceSize(w) * VkDeviceSize(h) * 4;
+        GpuBuffer stg{};
+        if (!createBuffer(stg, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true)) {
+            destroyImage(dst);
+            return false;
+        }
+        std::memcpy(stg.mapped, rgba, size_t(bytes));
+        vk.vkResetCommandBuffer(cmdBuf, 0);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk.vkBeginCommandBuffer(cmdBuf, &bi);
+        transitionImage(cmdBuf, dst.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferImageCopy reg{};
+        reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        reg.imageExtent = {w, h, 1};
+        vk.vkCmdCopyBufferToImage(cmdBuf, stg.buffer, dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+        transitionImage(cmdBuf, dst.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        vk.vkEndCommandBuffer(cmdBuf);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmdBuf;
+        vk.vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+        vk.vkQueueWaitIdle(queue);
+        dst.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        destroyBuffer(stg);
+        return true;
+    }
+
+    static bool decodeSimpleTexture(const std::string& uri, uint32_t& outW, uint32_t& outH, std::vector<uint8_t>& outRgba) {
+        outRgba.clear();
+        if (uri.rfind("proc:", 0) == 0) {
+            outW = 128; outH = 128;
+            outRgba.resize(outW * outH * 4, 255);
+            for (uint32_t y = 0; y < outH; ++y) {
+                for (uint32_t x = 0; x < outW; ++x) {
+                    uint8_t r = 220, g = 220, b = 220;
+                    if (uri == "proc:checker") {
+                        bool c = (((x >> 4) + (y >> 4)) & 1) != 0;
+                        r = g = b = c ? 235 : 55;
+                    } else if (uri == "proc:grid") {
+                        bool line = (x % 32) < 2 || (y % 32) < 2;
+                        r = g = b = line ? 60 : 225;
+                    } else if (uri == "proc:brick") {
+                        uint32_t row = y / 16;
+                        uint32_t bx = (x + (row & 1 ? 16 : 0)) % 32;
+                        uint32_t by = y % 16;
+                        bool mortar = (bx < 2 || by < 2);
+                        r = mortar ? 185 : 175; g = mortar ? 180 : 72; b = mortar ? 172 : 54;
+                    } else if (uri == "proc:wood") {
+                        float v = std::sin(float(y) * 0.25f + std::sin(float(x) * 0.08f) * 2.5f) * 0.5f + 0.5f;
+                        r = uint8_t(110 + v * 65); g = uint8_t(72 + v * 45); b = uint8_t(42 + v * 28);
+                    }
+                    size_t idx = (size_t(y) * outW + x) * 4;
+                    outRgba[idx] = r; outRgba[idx + 1] = g; outRgba[idx + 2] = b; outRgba[idx + 3] = 255;
+                }
+            }
+            return true;
+        }
+        std::ifstream f(uri, std::ios::binary);
+        if (!f.is_open()) return false;
+        std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (data.size() >= 54 && data[0] == 'B' && data[1] == 'M') {
+            uint32_t off = data[10] | (data[11] << 8) | (data[12] << 16) | (data[13] << 24);
+            int32_t bw = int32_t(data[18] | (data[19] << 8) | (data[20] << 16) | (data[21] << 24));
+            int32_t bh = int32_t(data[22] | (data[23] << 8) | (data[24] << 16) | (data[25] << 24));
+            uint16_t bpp = uint16_t(data[28] | (data[29] << 8));
+            if (bw <= 0 || bh == 0 || (bpp != 24 && bpp != 32)) return false;
+            bool topDown = bh < 0;
+            uint32_t ah = uint32_t(topDown ? -bh : bh);
+            outW = uint32_t(bw); outH = ah;
+            uint32_t stride = ((outW * (bpp / 8) + 3) & ~3u);
+            if (off + size_t(stride) * outH > data.size()) return false;
+            outRgba.resize(size_t(outW) * outH * 4, 255);
+            for (uint32_t y = 0; y < outH; ++y) {
+                uint32_t sy = topDown ? y : (outH - 1 - y);
+                const uint8_t* row = data.data() + off + size_t(sy) * stride;
+                for (uint32_t x = 0; x < outW; ++x) {
+                    const uint8_t* p = row + size_t(x) * (bpp / 8);
+                    size_t di = (size_t(y) * outW + x) * 4;
+                    outRgba[di] = p[2]; outRgba[di + 1] = p[1]; outRgba[di + 2] = p[0];
+                    outRgba[di + 3] = (bpp == 32) ? p[3] : 255;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    void createBindlessFallback() {
+        uint8_t white[4] = {255, 255, 255, 255};
+        uploadRgbaTexture2D(imgBindlessWhite, 1, 1, white);
+    }
+
+    void syncBindlessTextures(Scene& scene) {
+        if (!scene.texturesDirty) return;
+        std::vector<std::string> paths;
+        {
+            std::lock_guard<std::mutex> lk(scene.mtx);
+            paths = scene.texturePaths;
+            scene.texturesDirty = false;
+        }
+        if (paths.size() > 64) paths.resize(64);
+        if (paths.size() < bindlessTextures.size()) {
+            for (size_t i = paths.size(); i < bindlessTextures.size(); ++i) destroyImage(bindlessTextures[i]);
+            bindlessTextures.resize(paths.size());
+        } else if (paths.size() > bindlessTextures.size()) {
+            bindlessTextures.resize(paths.size());
+        }
+        for (size_t i = 0; i < paths.size(); ++i) {
+            if (bindlessTextures[i].image != VK_NULL_HANDLE) continue;
+            uint32_t w = 0, h = 0;
+            std::vector<uint8_t> rgba;
+            if (decodeSimpleTexture(paths[i], w, h, rgba)) {
+                uploadRgbaTexture2D(bindlessTextures[i], w, h, rgba.data());
+            }
+        }
+        updateAllDescriptorSets();
     }
 
     bool loadPbrPack(const std::string& path = "engine/assets/pbr/pbr_pack.bin",
@@ -935,17 +1066,28 @@ public:
         FrameGenMode prev = frameGenMode;
         frameGenMode = mode;
 #ifdef _WIN32
-        sl.configureDlssG(frameGenMode == FrameGenMode::DlssG, frameGenMult, headlessMode,
-                          uint32_t(swapImages.size()), swapFormat, gDepth.format, gMotionVec.format, imgFinal.format);
+        bool willRecreateSwapchain = false;
         // Switching to/from AMD FSR FG requires recreating the swapchain with/without FFX replacement swapchain.
         // Switching to DLSS-G on a non-IMMEDIATE swapchain also recreates swapchain to disable VSync (SyncInterval=1 is unsupported by DLSS-G Vulkan).
         if (!headlessMode) {
             if (fg.isFsrFgDllReady() && ((prev == FrameGenMode::FsrFg) != (frameGenMode == FrameGenMode::FsrFg))) {
-                swapchainNeedsRecreate = true;
+                willRecreateSwapchain = true;
             } else if (frameGenMode == FrameGenMode::DlssG && sl.dlssGSupported &&
                        swapPresentMode != VK_PRESENT_MODE_IMMEDIATE_KHR) {
-                swapchainNeedsRecreate = true;
+                willRecreateSwapchain = true;
             }
+        }
+        if (willRecreateSwapchain) {
+            swapchainNeedsRecreate = true;
+            // Defer sl.configureDlssG() until resizeDisplay() recreates the swapchain so slDLSSGSetOptions()
+            // is called once with the final swapchain image count and render resolution (avoids duplicate-frame warning & 0xbad00001).
+            if (frameGenMode != FrameGenMode::DlssG) {
+                sl.configureDlssG(false, frameGenMult, headlessMode,
+                                  uint32_t(swapImages.size()), swapFormat, gDepth.format, gMotionVec.format, imgFinal.format);
+            }
+        } else {
+            sl.configureDlssG(frameGenMode == FrameGenMode::DlssG, frameGenMult, headlessMode,
+                              uint32_t(swapImages.size()), swapFormat, gDepth.format, gMotionVec.format, imgFinal.format);
         }
 #else
         (void)prev;
@@ -1492,6 +1634,7 @@ public:
         {
             std::vector<uint8_t> preloadedPbr = pbrPackFut.get();
             loadPbrPack("engine/assets/pbr/pbr_pack.bin", preloadedPbr.empty() ? nullptr : &preloadedPbr);
+            createBindlessFallback();
         }
         scanLutDirectory();
         loadLut3D(0);
@@ -1836,10 +1979,25 @@ public:
         sl.displayW = displayW;
         sl.displayH = displayH;
 
-        // Re-query slDLSSDGetOptimalSettings for the new output resolution!
-        sl.updateDlssResolution(reconstructMode);
-        renderW = sl.renderW;
-        renderH = sl.renderH;
+        // Re-query optimal render resolution for the active reconstructor / upscaler (DLSS-RR, DLSS-SR, FSR, XeSS, or Native)
+        if (reconstructMode == ReconstructMode::DlssRR && sl.dlssRRSupported) {
+            sl.updateDlssResolution(reconstructMode);
+            renderW = sl.renderW;
+            renderH = sl.renderH;
+        } else if (upscalerMode == UpscalerMode::DlssSR && sl.dlssSRSupported) {
+            sl.updateDlssSRResolution(upscalerPreset);
+            renderW = sl.renderW;
+            renderH = sl.renderH;
+        } else if ((upscalerMode == UpscalerMode::Fsr && upscaler.isFsrAvailable()) ||
+                   (upscalerMode == UpscalerMode::XeSS && upscaler.isXessAvailable())) {
+            uint32_t targetW = displayW, targetH = displayH;
+            upscaler.computeRenderResolution(upscalerMode, upscalerPreset, displayW, displayH, targetW, targetH);
+            sl.renderW = renderW = targetW;
+            sl.renderH = renderH = targetH;
+        } else {
+            sl.renderW = renderW = displayW;
+            sl.renderH = renderH = displayH;
+        }
 
         createDisplayResTargets();
         createRenderResTargets();
@@ -1880,7 +2038,9 @@ public:
         createStorageImage(imgRestirRes[1], renderW, renderH, VK_FORMAT_R32G32B32A32_SFLOAT);
         createStorageImage(imgRestirGeom[0],renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(imgRestirGeom[1],renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
-        createStorageImage(imgHdrInput,    renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgRestirGi[0],  renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgRestirGi[1],  renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgHdrInput,    renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         createStorageImage(gRrAlbedo,      renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(gRrSpecAlbedo,  renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
         createStorageImage(gRrNormals,     renderW, renderH, VK_FORMAT_R16G16B16A16_SFLOAT);
@@ -1911,6 +2071,8 @@ public:
         destroyImage(imgRestirRes[1]);
         destroyImage(imgRestirGeom[0]);
         destroyImage(imgRestirGeom[1]);
+        destroyImage(imgRestirGi[0]);
+        destroyImage(imgRestirGi[1]);
         destroyImage(imgHdrInput);
         destroyImage(gRrAlbedo);
         destroyImage(gRrSpecAlbedo);
@@ -1926,7 +2088,7 @@ public:
     }
 
     void createDisplayResTargets() {
-        createStorageImage(imgHdrOutput, displayW, displayH, VK_FORMAT_R16G16B16A16_SFLOAT);
+        createStorageImage(imgHdrOutput, displayW, displayH, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         createStorageImage(imgHud,       displayW, displayH, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         createStorageImage(imgFinal,     displayW, displayH, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         createStorageImage(imgPreWarp,   displayW, displayH, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
@@ -1974,9 +2136,10 @@ public:
         bindings.push_back({40, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         bindings.push_back({41, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         bindings.push_back({42, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
-        for (uint32_t i = 43; i <= 55; ++i) {
+        for (uint32_t i = 43; i <= 57; ++i) {
             bindings.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         }
+        bindings.push_back({58, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, uint32_t(Scene::MAX_BINDLESS_TEXTURES), VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
 
         VkDescriptorSetLayoutCreateInfo dlci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         dlci.bindingCount = uint32_t(bindings.size());
@@ -1991,8 +2154,8 @@ public:
         std::vector<VkDescriptorPoolSize> sizes = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 84},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 112},
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 28}
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 120},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 160}
         };
         if (hwRtSupported) {
             sizes.push_back({VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 4});
@@ -2026,7 +2189,7 @@ public:
                 {bvhBuf.buffer, 0, bvhBuf.size}
             };
 
-            VkImageView imgViews[35] = {
+            VkImageView imgViews[37] = {
                 gAlbedoMetal.view, gNormalRough.view, gWorldPosDepth.view, gEmissiveCoat.view, // 4..7
                 imgDummy.view, imgDummy.view, imgDummy.view,                                   // 8..10 (unused)
                 gDepth.view, gMotionVec.view, gReactiveMask.view, imgDummy.view,               // 11..14
@@ -2037,19 +2200,27 @@ public:
                 gNrdViewZ.view, gNrdNormalRough.view, gNrdDiffIn.view, gNrdSpecIn.view, gNrdDiffOut.view, gNrdSpecOut.view, // 43..48
                 imgTaaHist[inIdx].view, imgTaaHist[outIdx].view, imgPreWarp.view,              // 49..51
                 imgRestirRes[inIdx].view, imgRestirRes[outIdx].view,                           // 52..53
-                imgRestirGeom[inIdx].view, imgRestirGeom[outIdx].view                          // 54..55
+                imgRestirGeom[inIdx].view, imgRestirGeom[outIdx].view,                         // 54..55
+                imgRestirGi[inIdx].view, imgRestirGi[outIdx].view                              // 56..57
             };
-            uint32_t imgBindings[35] = {4,5,6,7, 8,9,10, 11,12,13,14, 15, 17,18, 21,22,23, 29,30,31,32,33, 43,44,45,46,47,48, 49,50,51, 52,53, 54,55};
-            VkDescriptorImageInfo iInfos[35]{};
-            for (int i = 0; i < 35; ++i) iInfos[i] = {VK_NULL_HANDLE, imgViews[i], VK_IMAGE_LAYOUT_GENERAL};
+            uint32_t imgBindings[37] = {4,5,6,7, 8,9,10, 11,12,13,14, 15, 17,18, 21,22,23, 29,30,31,32,33, 43,44,45,46,47,48, 49,50,51, 52,53, 54,55, 56,57};
+            VkDescriptorImageInfo iInfos[37]{};
+            for (int i = 0; i < 37; ++i) iInfos[i] = {VK_NULL_HANDLE, imgViews[i], VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo hdriInfo{hdriSampler, imgHdri.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorImageInfo pbrInfos[3] = {
                 {pbrSampler, imgPbrAlbedo.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                 {pbrSampler, imgPbrNormal.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                 {pbrSampler, imgPbrRough.view,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
             };
+            VkDescriptorImageInfo bindlessInfos[64]{};
+            for (uint32_t bi = 0; bi < 64; ++bi) {
+                VkImageView v = (bi < bindlessTextures.size() && bindlessTextures[bi].view)
+                                ? bindlessTextures[bi].view
+                                : imgBindlessWhite.view;
+                bindlessInfos[bi] = {pbrSampler, v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            }
 
-            std::vector<VkWriteDescriptorSet> writes(hwRtSupported ? 55 : 53);
+            std::vector<VkWriteDescriptorSet> writes(hwRtSupported ? 58 : 56);
             uint32_t wi = 0;
             uint32_t bufBindings[5] = {0, 1, 2, 3, 28};
             for (int i = 0; i < 5; ++i) {
@@ -2061,7 +2232,7 @@ public:
                 writes[wi].pBufferInfo = &bInfos[i];
                 wi++;
             }
-            for (int i = 0; i < 35; ++i) {
+            for (int i = 0; i < 37; ++i) {
                 writes[wi].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 writes[wi].dstSet = descSets[p];
                 writes[wi].dstBinding = imgBindings[i];
@@ -2142,6 +2313,13 @@ public:
                 writes[wi].pBufferInfo = &meshBufInfos[k];
                 wi++;
             }
+            writes[wi].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[wi].dstSet = descSets[p];
+            writes[wi].dstBinding = 58;
+            writes[wi].descriptorCount = 64;
+            writes[wi].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[wi].pImageInfo = bindlessInfos;
+            wi++;
             vk.vkUpdateDescriptorSets(device, wi, writes.data(), 0, nullptr);
         }
     }
@@ -2407,6 +2585,7 @@ public:
             if (wr != VK_SUCCESS) return false;
             fenceInFlight = false;
         }
+        syncBindlessTextures(scene);
 
         // Read back GPU timestamps from previous completed frame (zero extra stall!)
         if (tsQueryPool && frameIndex > 0 && vk.vkGetQueryPoolResults) {
@@ -2491,6 +2670,7 @@ public:
         ensureGeneral(imgTaaHist[0]);  ensureGeneral(imgTaaHist[1]);
         ensureGeneral(imgRestirRes[0]); ensureGeneral(imgRestirRes[1]);
         ensureGeneral(imgRestirGeom[0]);ensureGeneral(imgRestirGeom[1]);
+        ensureGeneral(imgRestirGi[0]);  ensureGeneral(imgRestirGi[1]);
         ensureGeneral(imgPreWarp);
         ensureGeneral(gRrAlbedo);      ensureGeneral(gRrSpecAlbedo);
         ensureGeneral(gRrNormals);     ensureGeneral(gRrRoughness);
@@ -2734,11 +2914,48 @@ public:
         if (!dlssRRExecuted && curDebugMode == 0) {
             UpscalerMode effUp = effectiveUpscalerMode();
             if (effUp == UpscalerMode::DlssSR && sl.isDlssSRActive()) {
+                // Ensure distinct renderW x renderH input image (when NRD/SVGF denoiser wrote into imgHdrOutput, copy renderW x renderH to imgHdrInput)
+                if (reconstructMode != ReconstructMode::Raw) {
+                    transitionImage(cmdBuf, imgHdrOutput.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    transitionImage(cmdBuf, imgHdrInput.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    VkImageCopy cp{};
+                    cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    cp.extent = {renderW, renderH, 1};
+                    vk.vkCmdCopyImage(cmdBuf, imgHdrOutput.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                      imgHdrInput.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+                    transitionImage(cmdBuf, imgHdrOutput.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                                    VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                    transitionImage(cmdBuf, imgHdrInput.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                }
+                GpuImage* srInputs[4] = {&imgHdrInput, &gDepth, &gMotionVec, &gReactiveMask};
+                VkImageMemoryBarrier preBarriers[4]{};
+                for (int i = 0; i < 4; ++i) {
+                    preBarriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                    preBarriers[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    preBarriers[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    preBarriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    preBarriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    preBarriers[i].image = srInputs[i]->image;
+                    preBarriers[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                    preBarriers[i].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                    preBarriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                    srInputs[i]->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                }
+                vk.vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                        0, nullptr, 0, nullptr, 4, preBarriers);
                 Vec3 r, u, f;
                 cam.getBasis(r, u, f);
                 float fovRad = cam.fovDeg * 3.14159265f / 180.0f;
                 float aspect = float(displayW) / float(displayH);
-                GpuImage& srIn = (reconstructMode == ReconstructMode::Raw) ? imgHdrInput : imgHdrOutput;
                 auto mkRes = [](const GpuImage& g) {
                     StreamlineBridge::VkResDesc d{};
                     d.image = g.image; d.view = g.view; d.mem = g.memory;
@@ -2747,10 +2964,26 @@ public:
                 };
                 bool srOk = sl.evaluateDlssSR(
                     cmdBuf, upscalerPreset,
-                    mkRes(srIn), mkRes(imgHdrOutput), mkRes(gDepth), mkRes(gMotionVec), mkRes(gReactiveMask),
+                    mkRes(imgHdrInput), mkRes(imgHdrOutput), mkRes(gDepth), mkRes(gMotionVec), mkRes(gReactiveMask),
                     cam.position, r, u, f, fovRad, aspect, jx, jy, currVP, prevVPForSl,
                     resetHist || dlssResetPending || frameIndex == 0
                 );
+                VkImageMemoryBarrier postBarriers[4]{};
+                for (int i = 0; i < 4; ++i) {
+                    postBarriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                    postBarriers[i].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    postBarriers[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    postBarriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    postBarriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    postBarriers[i].image = srInputs[i]->image;
+                    postBarriers[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                    postBarriers[i].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                    postBarriers[i].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+                    srInputs[i]->layout = VK_IMAGE_LAYOUT_GENERAL;
+                }
+                vk.vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                        0, nullptr, 0, nullptr, 4, postBarriers);
                 vk.vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &descSets[pingPong], 0, nullptr);
                 computeBarrier();
                 if (srOk) slConstantsSetThisFrame = true;
@@ -2895,26 +3128,10 @@ public:
                                       readbackBuf.buffer, 1, &reg);
         }
 
-        // Layer 3: Frame Generation (pre-ImGui HUDLess tagging for DLSS-G / PrepareV2 dispatch for AMD FSR FG)
+        // Layer 3: Frame Generation (PrepareV2 dispatch for AMD FSR FG; DLSS-G HUDLess tagging runs after imgFinal returns to GENERAL)
         if (!headlessMode && curDebugMode == 0) {
             FrameGenMode effFg = effectiveFrameGenMode();
-            if (effFg == FrameGenMode::DlssG && sl.isDlssGActive()) {
-                Vec3 r, u, f;
-                cam.getBasis(r, u, f);
-                float fovRad = cam.fovDeg * 3.14159265f / 180.0f;
-                float aspect = float(displayW) / float(displayH);
-                auto mkSlRes = [](const GpuImage& g) {
-                    StreamlineBridge::VkResDesc d{};
-                    d.image = g.image; d.view = g.view; d.mem = g.memory;
-                    d.format = g.format; d.width = g.width; d.height = g.height;
-                    return d;
-                };
-                sl.tagFrameForDlssG(cmdBuf, slConstantsSetThisFrame,
-                                    mkSlRes(imgFinal), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                    mkSlRes(gDepth), mkSlRes(gMotionVec),
-                                    cam.position, r, u, f, fovRad, aspect, jx, jy,
-                                    currVP, prevVPForSl, resetHist || frameIndex == 0);
-            } else if (effFg == FrameGenMode::FsrFg && fg.isFsrFgAvailable()) {
+            if (effFg == FrameGenMode::FsrFg && fg.isFsrFgAvailable()) {
                 Vec3 r, u, f;
                 cam.getBasis(r, u, f);
                 float fovRad = cam.fovDeg * 3.14159265f / 180.0f;
@@ -2977,6 +3194,24 @@ public:
                         VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         imgFinal.layout = VK_IMAGE_LAYOUT_GENERAL;
+        // Tag DLSS-G eValidUntilPresent resources AFTER imgFinal returns to GENERAL so Present-time layout matches 1:1
+        if (!headlessMode && curDebugMode == 0 && effectiveFrameGenMode() == FrameGenMode::DlssG && sl.isDlssGActive()) {
+            Vec3 r, u, f;
+            cam.getBasis(r, u, f);
+            float fovRad = cam.fovDeg * 3.14159265f / 180.0f;
+            float aspect = float(displayW) / float(displayH);
+            auto mkSlRes = [](const GpuImage& g) {
+                StreamlineBridge::VkResDesc d{};
+                d.image = g.image; d.view = g.view; d.mem = g.memory;
+                d.format = g.format; d.width = g.width; d.height = g.height;
+                return d;
+            };
+            sl.tagFrameForDlssG(cmdBuf, slConstantsSetThisFrame,
+                                mkSlRes(imgFinal), VK_IMAGE_LAYOUT_GENERAL,
+                                mkSlRes(gDepth), mkSlRes(gMotionVec),
+                                cam.position, r, u, f, fovRad, aspect, jx, jy,
+                                currVP, prevVPForSl, resetHist || frameIndex == 0);
+        }
         vk.vkEndCommandBuffer(cmdBuf);
 
         // Late-latch fresh mouse pose right before vkQueueSubmit for Reflex 2 / Frame Warp (latewarp.comp)
@@ -3163,6 +3398,9 @@ public:
         destroyImage(imgPreWarp);
 
         destroyBuffer(uboBuf);
+        destroyImage(imgBindlessWhite);
+        for (auto& bt : bindlessTextures) destroyImage(bt);
+        bindlessTextures.clear();
         destroyBuffer(objBuf);
         destroyBuffer(matBuf);
         destroyBuffer(lightBuf);

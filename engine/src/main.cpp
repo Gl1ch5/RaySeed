@@ -70,6 +70,7 @@ static bool  g_mouseButtons[3] = {};
 static float g_mousePosX = 0.0f;
 static float g_mousePosY = 0.0f;
 static bool  g_uiClickPending = false;
+static html_ui::HtmlUiDocument* g_htmlUiPtr = nullptr;
 static float g_frameMouseDx = 0.0f;
 static float g_frameMouseDy = 0.0f;
 
@@ -176,8 +177,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_mouseButtons[0] = true;
             g_mousePosX = float(short(LOWORD(lp)));
             g_mousePosY = float(short(HIWORD(lp)));
-            if (!g_imguiOpen && !g_mouseCaptured) g_uiClickPending = true;
-            if (!g_imguiOpen && !g_mouseCaptured) setMouseCapture(hwnd, true);
+            if (!g_imguiOpen && !g_mouseCaptured) {
+                g_uiClickPending = true;
+                bool overUi = (g_htmlUiPtr && g_htmlUiPtr->hitTest(g_mousePosX, g_mousePosY));
+                if (!overUi) setMouseCapture(hwnd, true);
+            }
             return 0;
         case WM_LBUTTONUP:
             g_mouseButtons[0] = false;
@@ -462,10 +466,23 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
                     }
                 }
             }
+            bool doUndo = false, doRedo = false;
             {
                 std::lock_guard<std::mutex> lk(scene.mtx);
                 int objCount = int(scene.objects.size());
                 ImGui::Text("Objects: %d / %zu (click viewport to pick)", objCount, MAX_OBJECTS);
+                static int gizmoMode = 0; // 0=Move, 1=Rotate, 2=Scale
+                static int gizmoDragAxis = -1;
+                static ImVec2 gizmoDragStart{0, 0};
+                static Vec3 gizmoStartVal{0, 0, 0};
+                if (ImGui::RadioButton("Move", gizmoMode == 0)) gizmoMode = 0;
+                ImGui::SameLine();
+                if (ImGui::RadioButton("Rotate", gizmoMode == 1)) gizmoMode = 1;
+                ImGui::SameLine();
+                if (ImGui::RadioButton("Scale", gizmoMode == 2)) gizmoMode = 2;
+                if (ImGui::Button("Undo")) doUndo = true;
+                ImGui::SameLine();
+                if (ImGui::Button("Redo")) doRedo = true;
                 if (objCount > 0) {
                     if (selIdx < 0 || selIdx >= objCount) selIdx = 0;
                     const char* curLabel = scene.objects[selIdx].name.c_str();
@@ -490,9 +507,68 @@ static void drawStudioImGui(VulkanRenderer& renderer, Scene& scene, NoclipCamera
                     if (ImGui::DragFloat3("Rotation", rot, 0.02f)) { obj.rotation = {rot[0], rot[1], rot[2]}; changed = true; }
                     if (ImGui::DragFloat3("Scale",    scl, 0.05f)) { obj.size     = {scl[0], scl[1], scl[2]}; changed = true; }
                     if (ImGui::DragFloat("Max Draw Dist", &obj.maxDrawDist, 1.0f, 0.0f, 2000.0f, "%.0f m")) { changed = true; }
+
+                    // 3D Viewport Gizmo (projected X/Y/Z axis handles on background draw list)
+                    if (renderer.displayW > 0 && renderer.displayH > 0) {
+                        Vec3 fwd, right, up;
+                        cam.getBasis(fwd, right, up);
+                        float aspect = float(renderer.displayW) / float(renderer.displayH);
+                        float tanHalf = std::tan(cam.fovDeg * 0.5f * 3.14159265f / 180.0f);
+                        auto projectPt = [&](const Vec3& wp, ImVec2& outPt) -> bool {
+                            Vec3 rel = wp - cam.position;
+                            float z = dot(rel, fwd);
+                            if (z <= 0.1f) return false;
+                            float sx = dot(rel, right) / (z * aspect * tanHalf);
+                            float sy = dot(rel, up) / (z * tanHalf);
+                            outPt = ImVec2((sx * 0.5f + 0.5f) * float(renderer.displayW),
+                                           (0.5f - sy * 0.5f) * float(renderer.displayH));
+                            return true;
+                        };
+                        ImVec2 o2d{};
+                        if (projectPt(obj.position, o2d)) {
+                            ImDrawList* dl = ImGui::GetBackgroundDrawList();
+                            float dist = std::max(1.0f, length(obj.position - cam.position));
+                            float axisLen = dist * 0.16f;
+                            Vec3 axes[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+                            ImU32 cols[3] = {IM_COL32(235, 70, 70, 240), IM_COL32(70, 225, 95, 240), IM_COL32(75, 140, 245, 240)};
+                            ImVec2 mp = ioPick.MousePos;
+                            for (int a = 0; a < 3; ++a) {
+                                ImVec2 tip{};
+                                if (!projectPt(obj.position + axes[a] * axisLen, tip)) continue;
+                                dl->AddLine(o2d, tip, cols[a], gizmoDragAxis == a ? 4.0f : 2.5f);
+                                dl->AddCircleFilled(tip, gizmoDragAxis == a ? 7.0f : 5.5f, cols[a]);
+                                if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ioPick.WantCaptureMouse && gizmoDragAxis < 0) {
+                                    float dx = mp.x - tip.x, dy = mp.y - tip.y;
+                                    if (dx * dx + dy * dy <= 169.0f) {
+                                        gizmoDragAxis = a;
+                                        gizmoDragStart = mp;
+                                        gizmoStartVal = (gizmoMode == 0) ? obj.position : (gizmoMode == 1 ? obj.rotation : obj.size);
+                                    }
+                                }
+                            }
+                            if (gizmoDragAxis >= 0) {
+                                if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                                    float deltaPx = (mp.x - gizmoDragStart.x) - (mp.y - gizmoDragStart.y);
+                                    float step = deltaPx * (gizmoMode == 1 ? 0.01f : dist * 0.004f);
+                                    Vec3 v = gizmoStartVal;
+                                    if (gizmoDragAxis == 0) v.x += step;
+                                    else if (gizmoDragAxis == 1) v.y += step;
+                                    else v.z += step;
+                                    if (gizmoMode == 0) obj.position = v;
+                                    else if (gizmoMode == 1) obj.rotation = v;
+                                    else obj.size = {std::max(0.05f, v.x), std::max(0.05f, v.y), std::max(0.05f, v.z)};
+                                    changed = true;
+                                } else {
+                                    gizmoDragAxis = -1;
+                                }
+                            }
+                        }
+                    }
                     if (changed) { scene.dirty = true; scene.geometryDirty = true; }
                 }
             }
+            if (doUndo) scene.undo();
+            if (doRedo) scene.redo();
             if (!g_activeScenePath.empty() && ImGui::Button("Save Scene", ImVec2(-1, 0))) {
                 triggerSave = true;
             }
@@ -889,8 +965,10 @@ int main(int argc, char** argv) {
     EventBus eventBus;
     InputActionMap inputMap;
     html_ui::HtmlUiDocument htmlUi;
+    g_htmlUiPtr = &htmlUi;
     SimplePhysicsWorld physicsWorld;
     AudioEngine3D audioEngine;
+    if (!cli.headless) audioEngine.startOutput();
     addonHost.actionDownCheck = [&](const std::string& actName) -> bool {
         return inputMap.isActionDown(actName);
     };
@@ -1184,6 +1262,7 @@ int main(int argc, char** argv) {
         if (advanceSim) {
             simTime += simDt;
             cam.update(simDt, ni, scene);
+            scene.updateAnimations(simDt);
             // Step universal physics world and sync dynamic rigid bodies back to Scene
             physicsWorld.step(simDt, &eventBus);
             {
@@ -1227,7 +1306,8 @@ int main(int argc, char** argv) {
             NoclipInput zeroNi{};
             cam.update(0.0f, zeroNi, scene);
         }
-        // Dispatch pointer interaction to HTML/CSS UI overlay when cursor is free
+        // Dispatch pointer interaction & hot-reload to HTML/CSS UI overlay
+        if (htmlUi.loaded) htmlUi.pollHotReload();
         if (!g_mouseCaptured && !g_imguiOpen && htmlUi.loaded) {
             bool uiClick = g_uiClickPending;
             g_uiClickPending = false;
@@ -1245,7 +1325,7 @@ int main(int argc, char** argv) {
 #ifndef RAYSEED_SHIPPING
         if (!cli.headless) {
             hudTimer += wallDt;
-            if (hudTimer >= 0.065f) {
+            if (hudTimer >= 0.065f || (htmlUi.loaded && htmlUi.isDirty())) {
                 hudTimer = 0.0f;
                 int curFgMult = renderer.effectiveFrameGenMult();
                 hudState.fps = smoothFps;
@@ -1393,6 +1473,8 @@ int main(int argc, char** argv) {
 #ifndef RAYSEED_SHIPPING
     server.stop();
 #endif
+    audioEngine.stopOutput();
+    g_htmlUiPtr = nullptr;
     if (renderer.device) renderer.vk.vkDeviceWaitIdle(renderer.device);
     addonHost.shutdown();
     renderer.shutdown();

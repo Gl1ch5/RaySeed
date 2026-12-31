@@ -908,6 +908,36 @@ private:
             if (cmd.has("groundPlane")) self->physicsWorld->setGroundPlane(cmd["groundPlane"].asBool(true), cmd["groundY"].asFloat(0.0f));
             return ok.dump();
         }
+        if (act == "playAnim") {
+            std::string name = cmd["object"].asStr("");
+            int clip = cmd["clip"].asInt(0);
+            float speed = cmd["speed"].asFloat(1.0f);
+            bool loop = cmd["loop"].asBool(true);
+            bool playing = cmd["playing"].asBool(true);
+            std::lock_guard<std::mutex> lk(self->scene->mtx);
+            bool found = false;
+            for (auto& o : self->scene->objects) {
+                if (o.name == name) {
+                    o.animClip = clip;
+                    o.animSpeed = speed;
+                    o.animLoop = loop;
+                    o.animPlaying = playing;
+                    if (cmd.has("time")) o.animTime = cmd["time"].asFloat(0.0f);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) { ok["ok"] = false; ok["error"] = "object not found"; }
+            return ok.dump();
+        }
+        if (act == "undo") {
+            ok["undone"] = self->scene->undo();
+            return ok.dump();
+        }
+        if (act == "redo") {
+            ok["redone"] = self->scene->redo();
+            return ok.dump();
+        }
         if (act == "playSound" && self->audioEngine) {
             std::string clip = cmd["clip"].asStr("beep");
             if (cmd.has("wavPath")) {

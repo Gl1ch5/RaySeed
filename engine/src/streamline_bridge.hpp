@@ -916,10 +916,12 @@ public:
             sl::Constants consts{};
             consts.cameraViewToClip = toSlMat4RowMajor(viewToClip);
             consts.clipToCameraView = toSlMat4RowMajor(clipToView);
+            consts.clipToLensClip   = slIdentity();
             consts.clipToPrevClip   = toSlMat4RowMajor(clipToPrev);
             consts.prevClipToClip   = toSlMat4RowMajor(prevToClip);
             consts.jitterOffset     = {-jitterX, -jitterY};
             consts.mvecScale        = {1.0f, 1.0f};
+            consts.cameraPinholeOffset = {0.0f, 0.0f};
             consts.cameraPos        = {camPos.x, camPos.y, camPos.z};
             consts.cameraRight      = {camRight.x, camRight.y, camRight.z};
             consts.cameraUp         = {camUp.x, camUp.y, camUp.z};
@@ -949,8 +951,8 @@ public:
         sl::Resource rDepth   = makeRes(depthImg, VK_IMAGE_LAYOUT_GENERAL, rwUsage);
         sl::Resource rMvec    = makeRes(mvecImg,  VK_IMAGE_LAYOUT_GENERAL, rwUsage);
 
-        sl::Extent renExt{0, 0, renderW, renderH};
-        sl::Extent outExt{0, 0, displayW, displayH};
+        sl::Extent renExt{0, 0, depthImg.width, depthImg.height};
+        sl::Extent outExt{0, 0, hudlessColor.width, hudlessColor.height};
         sl::ResourceTag tags[3] = {
             sl::ResourceTag(&rHudless, sl::kBufferTypeHUDLessColor,  sl::ResourceLifecycle::eValidUntilPresent, &outExt),
             sl::ResourceTag(&rDepth,   sl::kBufferTypeDepth,         sl::ResourceLifecycle::eValidUntilPresent, &renExt),
@@ -1032,8 +1034,8 @@ public:
         sl::Resource rMvec  = makeRes(mvecImg,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, rwUsage);
         sl::Resource rReact = makeRes(reactImg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, rwUsage);
 
-        sl::Extent renExt{0, 0, renderW, renderH};
-        sl::Extent outExt{0, 0, displayW, displayH};
+        sl::Extent renExt{0, 0, inColor.width, inColor.height};
+        sl::Extent outExt{0, 0, outColor.width, outColor.height};
         sl::ResourceTag tags[5] = {
             sl::ResourceTag(&rIn,    sl::kBufferTypeScalingInputColor,    sl::ResourceLifecycle::eOnlyValidNow, &renExt),
             sl::ResourceTag(&rOut,   sl::kBufferTypeScalingOutputColor,   sl::ResourceLifecycle::eOnlyValidNow, &outExt),

@@ -6,14 +6,26 @@
 #include "json_lite.hpp"
 #include "math_types.hpp"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
+#ifdef _WIN32
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #include <windows.h>
+  #include <mmsystem.h>
+#else
+  #include <dlfcn.h>
+#endif
 
 namespace aether {
 
@@ -205,11 +217,140 @@ public:
         }
     }
 
+    ~AudioEngine3D() { stopOutput(); }
+
+    // Start zero-dependency OS audio playback thread (winmm waveOut on Windows, dynamic ALSA on Linux).
+    // Safe to call in headless mode: silently stays inactive if no audio hardware is present.
+    bool startOutput() {
+        if (outputRunning.load()) return true;
+#ifdef _WIN32
+        HMODULE winmm = LoadLibraryA("winmm.dll");
+        if (!winmm) return false;
+        using FnOpen = MMRESULT (WINAPI*)(LPHWAVEOUT, UINT, LPCWAVEFORMATEX, DWORD_PTR, DWORD_PTR, DWORD);
+        using FnPrep = MMRESULT (WINAPI*)(HWAVEOUT, LPWAVEHDR, UINT);
+        using FnUnprep = MMRESULT (WINAPI*)(HWAVEOUT, LPWAVEHDR, UINT);
+        using FnWrite = MMRESULT (WINAPI*)(HWAVEOUT, LPWAVEHDR, UINT);
+        using FnClose = MMRESULT (WINAPI*)(HWAVEOUT);
+        using FnReset = MMRESULT (WINAPI*)(HWAVEOUT);
+        auto pOpen   = reinterpret_cast<FnOpen>(GetProcAddress(winmm, "waveOutOpen"));
+        auto pPrep   = reinterpret_cast<FnPrep>(GetProcAddress(winmm, "waveOutPrepareHeader"));
+        auto pUnprep = reinterpret_cast<FnUnprep>(GetProcAddress(winmm, "waveOutUnprepareHeader"));
+        auto pWrite  = reinterpret_cast<FnWrite>(GetProcAddress(winmm, "waveOutWrite"));
+        auto pClose  = reinterpret_cast<FnClose>(GetProcAddress(winmm, "waveOutClose"));
+        auto pReset  = reinterpret_cast<FnReset>(GetProcAddress(winmm, "waveOutReset"));
+        if (!pOpen || !pPrep || !pUnprep || !pWrite || !pClose || !pReset) {
+            FreeLibrary(winmm);
+            return false;
+        }
+        WAVEFORMATEX wfx{};
+        wfx.wFormatTag = WAVE_FORMAT_PCM;
+        wfx.nChannels = 2;
+        wfx.nSamplesPerSec = SAMPLE_RATE;
+        wfx.wBitsPerSample = 16;
+        wfx.nBlockAlign = 4;
+        wfx.nAvgBytesPerSec = SAMPLE_RATE * 4;
+        HWAVEOUT hwo = nullptr;
+        if (pOpen(&hwo, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR || !hwo) {
+            FreeLibrary(winmm);
+            return false;
+        }
+        outputBackend = "winmm";
+        outputRunning.store(true);
+        outputThread = std::thread([this, winmm, hwo, pPrep, pUnprep, pWrite, pClose, pReset]() {
+            constexpr size_t FRAMES = 1024;
+            constexpr int NBUFS = 3;
+            std::vector<int16_t> pcm[NBUFS];
+            WAVEHDR hdr[NBUFS]{};
+            std::vector<float> fbuf(FRAMES * 2, 0.0f);
+            for (int b = 0; b < NBUFS; ++b) {
+                pcm[b].assign(FRAMES * 2, 0);
+                hdr[b].lpData = reinterpret_cast<LPSTR>(pcm[b].data());
+                hdr[b].dwBufferLength = DWORD(FRAMES * 2 * sizeof(int16_t));
+                pPrep(hwo, &hdr[b], sizeof(WAVEHDR));
+                pWrite(hwo, &hdr[b], sizeof(WAVEHDR));
+            }
+            while (outputRunning.load()) {
+                bool anyQueued = false;
+                for (int b = 0; b < NBUFS; ++b) {
+                    if (hdr[b].dwFlags & WHDR_DONE) {
+                        mixFrames(fbuf.data(), FRAMES);
+                        for (size_t i = 0; i < FRAMES * 2; ++i) {
+                            pcm[b][i] = int16_t(std::clamp(fbuf[i], -1.0f, 1.0f) * 32767.0f);
+                        }
+                        pWrite(hwo, &hdr[b], sizeof(WAVEHDR));
+                        anyQueued = true;
+                    }
+                }
+                if (!anyQueued) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            pReset(hwo);
+            for (int b = 0; b < NBUFS; ++b) pUnprep(hwo, &hdr[b], sizeof(WAVEHDR));
+            pClose(hwo);
+            FreeLibrary(winmm);
+        });
+        return true;
+#else
+        void* alsa = dlopen("libasound.so.2", RTLD_LAZY);
+        if (!alsa) return false;
+        using FnOpen = int (*)(void**, const char*, int, int);
+        using FnSetParams = int (*)(void*, int, int, unsigned int, unsigned int, int, unsigned int);
+        using FnWriteI = long (*)(void*, const void*, unsigned long);
+        using FnPrepare = int (*)(void*);
+        using FnClose = int (*)(void*);
+        auto pOpen = reinterpret_cast<FnOpen>(dlsym(alsa, "snd_pcm_open"));
+        auto pSet  = reinterpret_cast<FnSetParams>(dlsym(alsa, "snd_pcm_set_params"));
+        auto pWrite = reinterpret_cast<FnWriteI>(dlsym(alsa, "snd_pcm_writei"));
+        auto pPrep  = reinterpret_cast<FnPrepare>(dlsym(alsa, "snd_pcm_prepare"));
+        auto pClose = reinterpret_cast<FnClose>(dlsym(alsa, "snd_pcm_close"));
+        if (!pOpen || !pSet || !pWrite || !pPrep || !pClose) {
+            dlclose(alsa);
+            return false;
+        }
+        void* pcmHandle = nullptr;
+        // SND_PCM_STREAM_PLAYBACK = 0, SND_PCM_FORMAT_S16_LE = 2, SND_PCM_ACCESS_RW_INTERLEAVED = 3
+        if (pOpen(&pcmHandle, "default", 0, 0) < 0 || !pcmHandle) {
+            dlclose(alsa);
+            return false;
+        }
+        if (pSet(pcmHandle, 2, 3, 2, SAMPLE_RATE, 1, 50000) < 0) {
+            pClose(pcmHandle);
+            dlclose(alsa);
+            return false;
+        }
+        outputBackend = "alsa";
+        outputRunning.store(true);
+        outputThread = std::thread([this, alsa, pcmHandle, pWrite, pPrep, pClose]() {
+            constexpr size_t FRAMES = 1024;
+            std::vector<float> fbuf(FRAMES * 2, 0.0f);
+            std::vector<int16_t> pcm(FRAMES * 2, 0);
+            while (outputRunning.load()) {
+                mixFrames(fbuf.data(), FRAMES);
+                for (size_t i = 0; i < FRAMES * 2; ++i) {
+                    pcm[i] = int16_t(std::clamp(fbuf[i], -1.0f, 1.0f) * 32767.0f);
+                }
+                long r = pWrite(pcmHandle, pcm.data(), FRAMES);
+                if (r < 0) pPrep(pcmHandle);
+            }
+            pClose(pcmHandle);
+            dlclose(alsa);
+        });
+        return true;
+#endif
+    }
+
+    void stopOutput() {
+        if (outputRunning.exchange(false)) {
+            if (outputThread.joinable()) outputThread.join();
+        }
+    }
+
     Json toStatusJson() const {
         std::lock_guard<std::mutex> lk(mtx);
         Json j = Json::object();
         j["clipCount"] = Json(int(clips.size()));
         j["activeVoices"] = Json(int(voices.size()));
+        j["outputRunning"] = Json(outputRunning.load());
+        j["outputBackend"] = Json(outputBackend);
         Json gv = Json::object();
         for (const auto& kv : groupVolume) gv[kv.first] = Json(kv.second);
         j["groups"] = gv;
@@ -218,6 +359,9 @@ public:
 
 private:
     mutable std::mutex mtx;
+    std::atomic<bool> outputRunning{false};
+    std::string outputBackend = "software";
+    std::thread outputThread;
     uint32_t nextVoiceId = 0;
     Vec3 listenerPos{0, 0, 0};
     Vec3 listenerFwd{0, 0, -1};

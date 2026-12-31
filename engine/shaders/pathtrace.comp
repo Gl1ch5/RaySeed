@@ -24,6 +24,37 @@ layout(rgba32f, binding = 52) readonly  uniform image2D gRestirPrev;
 layout(rgba32f, binding = 53) writeonly uniform image2D gRestirCurr;
 layout(rgba16f, binding = 54) readonly  uniform image2D gRestirGeomPrev;
 layout(rgba16f, binding = 55) writeonly uniform image2D gRestirGeomCurr;
+layout(rgba16f, binding = 56) readonly  uniform image2D gRestirGiPrev;
+layout(rgba16f, binding = 57) writeonly uniform image2D gRestirGiCurr;
+layout(binding = 58) uniform sampler2D uBindlessTextures[64];
+
+vec3 sampleBindlessTex(int idx, vec2 uv) {
+    switch (clamp(idx, 0, 15)) {
+        case 0:  return texture(uBindlessTextures[0],  uv).rgb;
+        case 1:  return texture(uBindlessTextures[1],  uv).rgb;
+        case 2:  return texture(uBindlessTextures[2],  uv).rgb;
+        case 3:  return texture(uBindlessTextures[3],  uv).rgb;
+        case 4:  return texture(uBindlessTextures[4],  uv).rgb;
+        case 5:  return texture(uBindlessTextures[5],  uv).rgb;
+        case 6:  return texture(uBindlessTextures[6],  uv).rgb;
+        case 7:  return texture(uBindlessTextures[7],  uv).rgb;
+        case 8:  return texture(uBindlessTextures[8],  uv).rgb;
+        case 9:  return texture(uBindlessTextures[9],  uv).rgb;
+        case 10: return texture(uBindlessTextures[10], uv).rgb;
+        case 11: return texture(uBindlessTextures[11], uv).rgb;
+        case 12: return texture(uBindlessTextures[12], uv).rgb;
+        case 13: return texture(uBindlessTextures[13], uv).rgb;
+        case 14: return texture(uBindlessTextures[14], uv).rgb;
+        default: return texture(uBindlessTextures[15], uv).rgb;
+    }
+}
+
+vec2 triplanarUvPt(vec3 p, vec3 n) {
+    vec3 an = abs(n);
+    if (an.y >= an.x && an.y >= an.z) return p.xz * 0.5;
+    if (an.x >= an.z) return p.zy * 0.5;
+    return p.xy * 0.5;
+}
 
 float ignNoise(vec2 p, uint frame) {
     vec2 pf = p + 5.588238 * float(frame & 255u);
@@ -377,7 +408,10 @@ vec3 traceIndirectPath(vec3 ro, vec3 rd, int maxBounces, inout uint seed, out fl
             alb = m.albedo_metallic.rgb;
             met = clamp(m.albedo_metallic.w, 0.0, 1.0);
             rgh = clamp(m.pbr_params.x, 0.03, 0.98);
-            int did = int(m.pbr_params.w + 0.5);
+            int packedDetail = int(m.pbr_params.w + 0.5);
+            int did = packedDetail & 255;
+            int texIdx = (packedDetail >> 8) - 1;
+            if (texIdx >= 0) alb *= sampleBindlessTex(texIdx, triplanarUvPt(hp, hn));
             if (did > 0) evaluateMaterialDetailEx(did, hp, hn, h.t, alb, rgh, met);
             em  = m.emissive_strength.rgb * m.emissive_strength.w;
         }
@@ -540,6 +574,31 @@ void main() {
     float invSpp = 1.0 / float(spp);
     vec3 diffGI = diffAccum * invSpp * ubo.skyTop_giStrength.w;
     vec3 specRefl = specAccum * invSpp * ubo.skyHorizon_reflStr.w;
+
+    // Temporal ReSTIR GI reservoir reuse (indirect diffuse irradiance history gated by reprojected normal + depth)
+    float giM = 1.0;
+    if (ubo.skyTop_giStrength.w > 0.001 && ubo.camForward_frame.w > 0.5) {
+        int rW = int(ubo.renderParams.x);
+        int rH = int(ubo.renderParams.y);
+        vec2 giMv = imageLoad(gMotionVec, px).rg;
+        ivec2 giPrevPx = ivec2(round(vec2(px) + giMv * vec2(rW, rH)));
+        if (giPrevPx.x >= 0 && giPrevPx.x < rW && giPrevPx.y >= 0 && giPrevPx.y < rH) {
+            vec4 prevGeomGi = imageLoad(gRestirGeomPrev, giPrevPx);
+            if (prevGeomGi.w > 0.0 && dot(prevGeomGi.xyz, N) > 0.85 &&
+                abs(prevGeomGi.w - linearDist) < max(0.25, linearDist * 0.08)) {
+                vec4 prevGi = imageLoad(gRestirGiPrev, giPrevPx);
+                if (prevGi.a > 0.5) {
+                    vec3 prevIrr = clamp(prevGi.rgb, vec3(0.0), vec3(24.0));
+                    float wCurr = max(dot(diffGI, vec3(0.2126, 0.7152, 0.0722)), 0.04);
+                    float wPrev = max(dot(prevIrr, vec3(0.2126, 0.7152, 0.0722)), 0.04) * min(prevGi.a, 10.0) * 0.22;
+                    float alpha = clamp(wPrev / max(wPrev + wCurr, 1e-4), 0.0, 0.82);
+                    diffGI = mix(diffGI, prevIrr, alpha);
+                    giM = min(prevGi.a + 1.0, 12.0);
+                }
+            }
+        }
+    }
+    imageStore(gRestirGiCurr, px, vec4(clamp(diffGI, vec3(0.0), vec3(32.0)), giM));
 
     // For DLSS-RR guide: default to MAX_DIST when no spec sample; for NRD stochastic BRDF: hitT = 0.0 when branch skipped!
     float specHitDist = (specSamples > 0.5) ? (specDistAccum / specSamples) : MAX_DIST;

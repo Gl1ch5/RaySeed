@@ -112,6 +112,103 @@ inline void evaluateLinearBlendSkinning(const GltfMeshData& mesh,
     }
 }
 
+// Evaluate a glTF animation clip at timeSec into hierarchical joint world matrices
+inline bool evaluateGltfAnimation(const GltfMeshData& mesh, int clipIndex, float timeSec,
+                                  bool loop, std::vector<Mat4>& outJointWorlds) {
+    if (mesh.joints.empty() || clipIndex < 0 || clipIndex >= int(mesh.animations.size())) return false;
+    const auto& clip = mesh.animations[size_t(clipIndex)];
+    float t = timeSec;
+    if (clip.duration > 1e-5f) {
+        if (loop) {
+            t = std::fmod(t, clip.duration);
+            if (t < 0.0f) t += clip.duration;
+        } else {
+            t = std::clamp(t, 0.0f, clip.duration);
+        }
+    } else {
+        t = 0.0f;
+    }
+
+    size_t jCount = mesh.joints.size();
+    std::vector<Vec3> trans(jCount, Vec3(0, 0, 0));
+    std::vector<Vec4> rot(jCount, Vec4(0, 0, 0, 1));
+    std::vector<Vec3> scl(jCount, Vec3(1, 1, 1));
+    std::vector<bool> hasAnim(jCount, false);
+
+    auto sampleChannel = [&](const GltfAnimChannel& ch) -> Vec4 {
+        if (ch.keys.empty()) return Vec4(0, 0, 0, 1);
+        if (ch.keys.size() == 1 || t <= ch.keys.front().time) return ch.keys.front().value;
+        if (t >= ch.keys.back().time) return ch.keys.back().value;
+        size_t hi = 1;
+        while (hi < ch.keys.size() && ch.keys[hi].time < t) ++hi;
+        const auto& k0 = ch.keys[hi - 1];
+        const auto& k1 = ch.keys[hi];
+        float span = std::max(1e-6f, k1.time - k0.time);
+        float alpha = std::clamp((t - k0.time) / span, 0.0f, 1.0f);
+        if (ch.path == "rotation") {
+            // Shortest-arc normalized linear interpolation (fast nlerp for quaternions)
+            Vec4 q0 = k0.value, q1 = k1.value;
+            float d = q0.x * q1.x + q0.y * q1.y + q0.z * q1.z + q0.w * q1.w;
+            if (d < 0.0f) { q1.x = -q1.x; q1.y = -q1.y; q1.z = -q1.z; q1.w = -q1.w; }
+            Vec4 q(q0.x + (q1.x - q0.x) * alpha, q0.y + (q1.y - q0.y) * alpha,
+                   q0.z + (q1.z - q0.z) * alpha, q0.w + (q1.w - q0.w) * alpha);
+            float ql = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+            if (ql > 1e-6f) { q.x /= ql; q.y /= ql; q.z /= ql; q.w /= ql; }
+            return q;
+        }
+        return Vec4(k0.value.x + (k1.value.x - k0.value.x) * alpha,
+                    k0.value.y + (k1.value.y - k0.value.y) * alpha,
+                    k0.value.z + (k1.value.z - k0.value.z) * alpha,
+                    k0.value.w + (k1.value.w - k0.value.w) * alpha);
+    };
+
+    for (const auto& ch : clip.channels) {
+        if (ch.jointIndex < 0 || size_t(ch.jointIndex) >= jCount) continue;
+        Vec4 v = sampleChannel(ch);
+        hasAnim[size_t(ch.jointIndex)] = true;
+        if (ch.path == "translation") trans[size_t(ch.jointIndex)] = Vec3(v.x, v.y, v.z);
+        else if (ch.path == "rotation") rot[size_t(ch.jointIndex)] = v;
+        else if (ch.path == "scale") scl[size_t(ch.jointIndex)] = Vec3(v.x, v.y, v.z);
+    }
+
+    std::vector<Mat4> locals(jCount);
+    for (size_t ji = 0; ji < jCount; ++ji) {
+        if (!hasAnim[ji]) {
+            locals[ji] = mesh.joints[ji].localBindMatrix;
+            continue;
+        }
+        const Vec4& q = rot[ji];
+        const Vec3& s = scl[ji];
+        const Vec3& p = trans[ji];
+        float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
+        float xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
+        float wx = q.w * q.x, wy = q.w * q.y, wz = q.w * q.z;
+        Mat4 m{};
+        m.m[0]  = (1.0f - 2.0f * (yy + zz)) * s.x;
+        m.m[1]  = (2.0f * (xy + wz)) * s.x;
+        m.m[2]  = (2.0f * (xz - wy)) * s.x;
+        m.m[3]  = 0.0f;
+        m.m[4]  = (2.0f * (xy - wz)) * s.y;
+        m.m[5]  = (1.0f - 2.0f * (xx + zz)) * s.y;
+        m.m[6]  = (2.0f * (yz + wx)) * s.y;
+        m.m[7]  = 0.0f;
+        m.m[8]  = (2.0f * (xz + wy)) * s.z;
+        m.m[9]  = (2.0f * (yz - wx)) * s.z;
+        m.m[10] = (1.0f - 2.0f * (xx + yy)) * s.z;
+        m.m[11] = 0.0f;
+        m.m[12] = p.x; m.m[13] = p.y; m.m[14] = p.z; m.m[15] = 1.0f;
+        locals[ji] = m;
+    }
+
+    outJointWorlds.resize(jCount);
+    for (size_t ji = 0; ji < jCount; ++ji) {
+        int par = mesh.joints[ji].parentIndex;
+        if (par >= 0 && par < int(ji)) outJointWorlds[ji] = Mat4::mul(outJointWorlds[size_t(par)], locals[ji]);
+        else outJointWorlds[ji] = locals[ji];
+    }
+    return true;
+}
+
 inline bool loadGltfMeshFile(const std::string& path, GltfMeshData& out, std::string* errOut = nullptr) {
     out = GltfMeshData{};
     cgltf_options opts{};
