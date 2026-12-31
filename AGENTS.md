@@ -84,26 +84,28 @@ Follow [`docs/OBSIDIAN_MONO.md`](docs/OBSIDIAN_MONO.md): strict monochrome (`S =
 - **F11 / TAB:** Studio Controls (ImGui) | **H:** HUD | **Alt+Enter:** fullscreen | **F5:** hot-reload shaders
 - **F1–F4:** DLSS scale | **F6:** Reflex | **F7:** Reconstruct | **F8:** SPP | **1–8:** AOVs (incl. Depth & Motion Vectors) | **Backspace:** MFG Unlocker overlay (when enabled)
 
-## Testing on Linux (Headless / Lavapipe)
-AI agents and CI pipelines can build, unit-test, and render RaySeed natively on Linux without a display or physical GPU (using Mesa Lavapipe software Vulkan ICD):
+## Fast Previews & Testing on Linux (No GPU Required)
+
+**Use `RaySeedCPU` (OpenMP + Intel OIDN v2.5.1) for all visual previews on headless Linux servers.**
+The old Mesa Lavapipe offscreen BMP rendering method is **deprecated for visual previews** (too slow/noisy and can stall for minutes at low resolution on software Vulkan).
 
 ```bash
-# Full automated verification: shaders + spirv-val, ASan/UBSan build, C11 ABI, C++ unit tests, Lavapipe renders
-RAYSEED_NO_TELEMETRY=1 ./engine/tools/test_linux_headless.sh
+# 1. One-time setup: download Intel OpenImageDenoise v2.5.1 & build RaySeedCPU
+./engine/tools/setup_oidn.sh
+./engine/tools/build_cpu_preview.sh
+
+# 2. Fast preview (~7-10 s on 2 CPU cores): 800x450 @ 12 SPP -> OIDN -> Lanczos 1280x720 PNG
+./scripts/linux/preview_cpu.sh --scene project/universal_showcase/scene.json --out /tmp/preview.png
 ```
 
-Individual commands:
+Presets for `./scripts/linux/preview_cpu.sh`:
+- `--preset fast` (default): `800x450 @ 12 SPP`, 5 bounces -> OIDN v2.5.1 -> `1280x720` PNG
+- `--preset ultra-fast`: `640x360 @ 16 SPP`, 5 bounces -> OIDN v2.5.1 -> `1280x720` PNG
+- `--preset hq`: native `1280x720 @ 32 SPP`, 7 bounces -> OIDN v2.5.1 -> `1280x720` PNG
+- Custom overrides: `--width W --height H --spp N --bounces B --out-w OW --out-h OH --keep-raw`
+
+Build & shader validation commands (CI / syntax / ABI checks only):
 - **Shaders (Vulkan 1.2 + `spirv-val`):** `./engine/build_shaders.sh`
 - **Native build (`clang++` / `g++` / `zig c++`):** `./build.sh [--sanitize] [--nrd] [--release] [--clean]` -> `engine/bin/RaySeed` (`.o` cache in `engine/build/linux/`)
-- **Headless offscreen render to BMP:**
-  ```bash
-  ASAN_OPTIONS=detect_leaks=0 ./engine/bin/RaySeed --headless --sw --validation \
-    --width 320 --height 180 --frames 2 \
-    --scene project/noclip_starter/scene.json --out /tmp/frame.bmp
-  ```
-- **Headless HTTP API server loop (`--frames 0`):**
-  ```bash
-  RAYSEED_PORT=7777 ./engine/bin/RaySeed --headless --sw --width 320 --height 180 --frames 0
-  ```
-  Serves `/api/state`, `/api/screenshot`, `step`, `injectInput`, and `setReconstructMode` until `SIGINT`/`SIGTERM`.
 - **Optional NVIDIA NRD (`REBLUR` / `RELAX`):** run `./engine/tools/setup_nrd.sh` (requires `cmake` + `dxc`), then `./engine/build_shaders.sh` and `./build.sh --nrd`. Without NRD, the engine cleanly falls back to built-in `SVGF`.
+- **Automated CI verification:** `RAYSEED_NO_TELEMETRY=1 ./engine/tools/test_linux_headless.sh` (shader validation, ASan/UBSan build, C11 ABI, unit tests).
