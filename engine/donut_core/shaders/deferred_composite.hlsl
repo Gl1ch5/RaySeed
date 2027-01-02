@@ -28,7 +28,7 @@ Texture2D<float4>                         gNrdShadow   : register(t6); // OUT_SH
 Texture2D<float>                          gNrdAo       : register(t7); // OUT_DIFF_HITDIST
 Texture2D<float4>                         gNrdSpec     : register(t8); // OUT_SPEC_RADIANCE_HITDIST
 Texture2DArray<float4>                    gProbeIrr    : register(t9);
-Texture2DArray<float2>                    gProbeDist   : register(t10);
+Texture2DArray<float4>                    gProbeDist   : register(t10);
 Texture2DArray<float4>                    gProbeData   : register(t11);
 SamplerState                              gLinearClamp : register(s0);
 

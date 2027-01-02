@@ -43,7 +43,7 @@ Texture2D<float4>                         gNormalRough   : register(t3); // NRD_
 Texture2D<float>                          gViewZ         : register(t4);
 Texture2D<float4>                         gWorldPos      : register(t5);
 Texture2DArray<float4>                    gProbeIrr      : register(t6);
-Texture2DArray<float2>                    gProbeDist     : register(t7);
+Texture2DArray<float4>                    gProbeDist     : register(t7);
 Texture2DArray<float4>                    gProbeData     : register(t8);
 StructuredBuffer<GpuSurfaceMat>           gMaterials     : register(t9);
 StructuredBuffer<GpuTriVertex>            gVertices      : register(t10);

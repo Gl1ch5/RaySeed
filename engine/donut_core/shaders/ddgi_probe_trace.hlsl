@@ -31,7 +31,7 @@ ConstantBuffer<FrameCB>                   gFrame         : register(b0);
 StructuredBuffer<DDGIVolumeDescGPUPacked> gVolumes       : register(t0);
 RaytracingAccelerationStructure           gSceneTLAS     : register(t1);
 Texture2DArray<float4>                    gProbeIrrPrev  : register(t2);
-Texture2DArray<float2>                    gProbeDistPrev : register(t3);
+Texture2DArray<float4>                    gProbeDistPrev : register(t3);
 Texture2DArray<float4>                    gProbeData     : register(t4);
 StructuredBuffer<GpuSurfaceMat>           gMaterials     : register(t5);
 StructuredBuffer<GpuTriVertex>            gVertices      : register(t6);
