@@ -20,37 +20,70 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cache sccache
-        uses: actions/cache@v4
+      - name: Restore sccache
+        id: cache-sccache
+        uses: actions/cache/restore@v4
         with:
           path: ~/AppData/Local/Mozilla/sccache
-          key: rayseed-sccache-win-${{ hashFiles('engine/donut_core/CMakeLists.txt') }}
-          restore-keys: rayseed-sccache-win-
+          key: rayseed-sccache-win-${{ hashFiles('engine/donut_core/CMakeLists.txt') }}-${{ github.run_id }}
+          restore-keys: |
+            rayseed-sccache-win-${{ hashFiles('engine/donut_core/CMakeLists.txt') }}-
+            rayseed-sccache-win-
 
-      - name: Cache RaySeed SDKs
-        uses: actions/cache@v4
+      - name: Restore RaySeed SDKs cache
+        id: cache-sdks
+        uses: actions/cache/restore@v4
         with:
           path: ~/AppData/Local/RaySeed/sdks
-          key: rayseed-sdks-win-v1
+          key: rayseed-sdks-win-v2
           restore-keys: rayseed-sdks-win-
 
       - name: Install Ninja, sccache & Vulkan SDK
         shell: pwsh
         run: |
-          choco install ninja sccache -y --no-progress
-          if (-not $env:VULKAN_SDK) {
+          choco install sccache -y --no-progress
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+          }
+          if (-not $env:VULKAN_SDK -or -not (Test-Path $env:VULKAN_SDK)) {
             choco install vulkan-sdk -y --no-progress
           }
+          $vk = Get-ChildItem -Path "C:\VulkanSDK" -Directory -ErrorAction SilentlyContinue |
+                Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $vk) { throw "Vulkan SDK directory not found in C:\VulkanSDK" }
+          "VULKAN_SDK=$($vk.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "VK_SDK_PATH=$($vk.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$($vk.FullName)\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "Configured VULKAN_SDK=$($vk.FullName)"
 
-      - name: Setup MSVC x64 environment & Build RaySeedDonut
+      - name: Setup MSVC x64 environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - name: Build RaySeedDonut (cached SDKs + Ninja + sccache)
+      - name: Setup & Build Official SDKs (Donut + RTXGI-DDGI + NRD/NRI)
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts\windows\Setup_Donut_SDKs.ps1
+
+      - name: Save RaySeed SDKs cache
+        if: steps.cache-sdks.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/AppData/Local/RaySeed/sdks
+          key: rayseed-sdks-win-v2
+
+      - name: Build RaySeedDonut (Ninja + sccache)
         shell: cmd
         run: |
           call scripts\windows\Build_Donut.bat
+
+      - name: Save sccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/AppData/Local/Mozilla/sccache
+          key: rayseed-sccache-win-${{ hashFiles('engine/donut_core/CMakeLists.txt') }}-${{ github.run_id }}
 
       - name: Package portable standalone Windows ZIP (EXE + all DLLs + SPIR-V + scene)
         shell: pwsh
@@ -62,7 +95,6 @@ jobs:
           Copy-Item -Force "build-donut\shaders\spirv\*.spv" "$pkg\shaders\spirv\" -ErrorAction SilentlyContinue
           Copy-Item -Force "scripts\windows\Run_Donut.bat" "$pkg\Run.bat"
           if (Test-Path "project") { Copy-Item -Recurse -Force "project" "$pkg\project" }
-          # Copy Streamline runtime DLLs if fetched by Donut
           Get-ChildItem -Path "build-donut" -Recurse -Include "sl.*.dll","nvngx_*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
             Copy-Item -Force $_.FullName "$pkg\"
           }
@@ -92,7 +124,7 @@ jobs:
         run: |
           TAG="hybrid-rtxgi-nrd"
           TITLE="RaySeed Hybrid (RTXGI-DDGI + NRD + Donut/NVRHI) — Portable Win64"
-          NOTES="Portable Windows x64 build with RaySeedDonut.exe, NRD.dll, rtxgi-vulkan.dll, Streamline DLLs, compiled SPIR-V shaders and starter scene. Unzip and run Run.bat."
+          NOTES="Portable Windows x64 build with RaySeedDonut.exe, NRD.dll, NRI.dll, rtxgi-vulkan.dll, Streamline DLLs, compiled SPIR-V shaders and starter scene. Unzip and run Run.bat."
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" release_assets/RaySeed-hybrid-rtxgi-nrd-win64.zip --clobber --repo "${{ github.repository }}"
           else
