@@ -64,7 +64,7 @@ void CS_DeferredComposite(uint3 tid : SV_DispatchThreadID) {
     // Unpack denoised NRD outputs
     float  sunVis   = SIGMA_BackEnd_UnpackShadow(gNrdShadow[tid.xy]).x;
     float  rtao     = saturate(gNrdAo[tid.xy]);
-    float3 specRefl = REBLUR_BackEnd_UnpackRadianceAndNormHitDist(gNrdSpec[tid.xy]).rgb;
+    float3 specRefl = REBLUR_BackEnd_UnpackRadiance(gNrdSpec[tid.xy]).rgb;
 
     // 1. Direct Sun (sharp penumbra via SIGMA_SHADOW)
     float ndl = max(dot(N, gCB.sunDir), 0.0);

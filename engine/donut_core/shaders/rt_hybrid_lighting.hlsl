@@ -188,7 +188,7 @@ void CS_RTAO(uint3 tid : SV_DispatchThreadID) {
     q.Proceed();
 
     float hitT = (q.CommittedStatus() == COMMITTED_NOTHING) ? gCB.aoRadius : q.CommittedRayT();
-    gOutAoHitDist[tid.xy] = REBLUR_FrontEnd_GetNormHitDist(hitT, viewZ, float4(3.0, 0.1, 20.0, -25.0), 1.0);
+    gOutAoHitDist[tid.xy] = REBLUR_FrontEnd_GetNormHitDist(hitT, viewZ, float3(3.0, 0.1, 20.0), 1.0, true);
 }
 
 // 3. 1-bounce RT Reflections (direct + shadow + official RTXGI-DDGI at hit) -> NRD REBLUR_SPECULAR
@@ -213,7 +213,7 @@ void CS_RTReflections(uint3 tid : SV_DispatchThreadID) {
         float3 R = reflect(-V, N);
         float3 bias = DDGIGetSurfaceBias(N, V, volume);
         float3 gi = DDGIGetVolumeIrradiance(P, bias, R, volume, gProbeIrr, gProbeDist, gProbeData, gLinearClamp);
-        float normHit = REBLUR_FrontEnd_GetNormHitDist(0.0, viewZ, float4(3.0, 0.1, 20.0, -25.0), roughness);
+        float normHit = REBLUR_FrontEnd_GetNormHitDist(0.0, viewZ, float3(3.0, 0.1, 20.0), roughness, false);
         gOutSpecRadHit[tid.xy] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(gi * gCB.giIntensity, normHit, true);
         return;
     }
@@ -265,6 +265,6 @@ void CS_RTReflections(uint3 tid : SV_DispatchThreadID) {
         radiance = hitDirect + hitAlbedo * hitGi * gCB.giIntensity + hitEmissive;
     }
 
-    float normHit = REBLUR_FrontEnd_GetNormHitDist(hitT, viewZ, float4(3.0, 0.1, 20.0, -25.0), roughness);
+    float normHit = REBLUR_FrontEnd_GetNormHitDist(hitT, viewZ, float3(3.0, 0.1, 20.0), roughness, false);
     gOutSpecRadHit[tid.xy] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(radiance, normHit, true);
 }

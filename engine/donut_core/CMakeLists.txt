@@ -180,8 +180,9 @@ if(DXC_PATH)
         "${RTXGI_DIR}/rtxgi-sdk/shaders/ddgi"
         "${RTXGI_DIR}/rtxgi-sdk/shaders/ddgi/include"
     )
-    set(NRD_SHADER_INC "${NRD_SDK_DIR}/Shaders/Include" "${RAYSEED_SDK_CACHE_DIR}/NRD/Shaders/Include" "${NRD_SDK_DIR}/Include")
+    set(NRD_SHADER_INC "${RAYSEED_SDK_CACHE_DIR}/NRD/Shaders" "${NRD_SDK_DIR}/Shaders" "${NRD_SDK_DIR}/Include" "${RAYSEED_SDK_CACHE_DIR}/NRD/Include")
     set(RS_RTXGI_DEFS
+        "HLSL=1"
         "RTXGI_COORDINATE_SYSTEM=2"
         "RTXGI_DDGI_SHADER_REFLECTION=0"
         "RTXGI_DDGI_BLEND_RAYS_PER_PROBE=128"
@@ -220,10 +221,10 @@ if(DXC_PATH)
         INCLUDES ${RTXGI_SHADER_INC} "${RS_SHADERS_DIR}" DEFINES ${RS_RTXGI_DEFS})
     rayseed_compile_hlsl(RAYSEED_SPIRV_OUTPUTS "${RS_SHADERS_DIR}/rt_hybrid_lighting.hlsl"
         "CS_RTShadows" "cs_6_5" "rt_shadows"
-        INCLUDES ${NRD_SHADER_INC} ${RTXGI_SHADER_INC} "${RS_SHADERS_DIR}")
+        INCLUDES ${NRD_SHADER_INC} ${RTXGI_SHADER_INC} "${RS_SHADERS_DIR}" DEFINES ${RS_RTXGI_DEFS})
     rayseed_compile_hlsl(RAYSEED_SPIRV_OUTPUTS "${RS_SHADERS_DIR}/rt_hybrid_lighting.hlsl"
         "CS_RTAO" "cs_6_5" "rt_ao"
-        INCLUDES ${NRD_SHADER_INC} ${RTXGI_SHADER_INC} "${RS_SHADERS_DIR}")
+        INCLUDES ${NRD_SHADER_INC} ${RTXGI_SHADER_INC} "${RS_SHADERS_DIR}" DEFINES ${RS_RTXGI_DEFS})
     rayseed_compile_hlsl(RAYSEED_SPIRV_OUTPUTS "${RS_SHADERS_DIR}/rt_hybrid_lighting.hlsl"
         "CS_RTReflections" "cs_6_5" "rt_reflections"
         INCLUDES ${NRD_SHADER_INC} ${RTXGI_SHADER_INC} "${RS_SHADERS_DIR}" DEFINES ${RS_RTXGI_DEFS})
