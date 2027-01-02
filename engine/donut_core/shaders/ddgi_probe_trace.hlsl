@@ -71,7 +71,7 @@ void CS_ProbeTrace(uint3 dispatchID : SV_DispatchThreadID) {
     DDGIVolumeDescGPU volume = UnpackDDGIVolumeDescGPU(gVolumes[0]);
     const int rayIndex   = int(dispatchID.x);
     const int probeIndex = int(dispatchID.y);
-    if (rayIndex >= volume.probeNumRays || probeIndex >= DDGIGetProbesCount(volume)) {
+    if (rayIndex >= volume.probeNumRays || probeIndex >= uint(volume.probeCounts.x * volume.probeCounts.y * volume.probeCounts.z)) {
         return;
     }
 
@@ -129,8 +129,12 @@ void CS_ProbeTrace(uint3 dispatchID : SV_DispatchThreadID) {
 
     // Multi-bounce feedback from previous-frame official RTXGI irradiance volume.
     float3 surfaceBias = DDGIGetSurfaceBias(N, -rayDir, volume);
-    float3 prevIrr = DDGIGetVolumeIrradiance(
-        hitPos, surfaceBias, N, volume, gProbeIrrPrev, gProbeDistPrev, gProbeData, gLinearClamp);
+    DDGIVolumeResources ddgiRes;
+    ddgiRes.probeIrradiance = gProbeIrrPrev;
+    ddgiRes.probeDistance   = gProbeDistPrev;
+    ddgiRes.probeData       = gProbeData;
+    ddgiRes.bilinearSampler = gLinearClamp;
+    float3 prevIrr = DDGIGetVolumeIrradiance(hitPos, surfaceBias, N, volume, ddgiRes);
     float3 indirect = albedo * prevIrr * gFrame.giIntensity;
 
     gOutRayData[texelCoords] = float4(direct + indirect + emissive, hitT);

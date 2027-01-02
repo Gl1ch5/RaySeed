@@ -208,11 +208,16 @@ void CS_RTReflections(uint3 tid : SV_DispatchThreadID) {
     float3 V = normalize(gCB.cameraPos - P);
 
     DDGIVolumeDescGPU volume = UnpackDDGIVolumeDescGPU(gVolumes[0]);
+    DDGIVolumeResources ddgiRes;
+    ddgiRes.probeIrradiance = gProbeIrr;
+    ddgiRes.probeDistance   = gProbeDist;
+    ddgiRes.probeData       = gProbeData;
+    ddgiRes.bilinearSampler = gLinearClamp;
 
     if (roughness >= gCB.reflRoughnessCutoff) {
         float3 R = reflect(-V, N);
         float3 bias = DDGIGetSurfaceBias(N, V, volume);
-        float3 gi = DDGIGetVolumeIrradiance(P, bias, R, volume, gProbeIrr, gProbeDist, gProbeData, gLinearClamp);
+        float3 gi = DDGIGetVolumeIrradiance(P, bias, R, volume, ddgiRes);
         float normHit = REBLUR_FrontEnd_GetNormHitDist(0.0, viewZ, float3(3.0, 0.1, 20.0), roughness, false);
         gOutSpecRadHit[tid.xy] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(gi * gCB.giIntensity, normHit, true);
         return;
@@ -261,7 +266,7 @@ void CS_RTReflections(uint3 tid : SV_DispatchThreadID) {
         float3 hitDirect = hitAlbedo * gCB.sunColor * (gCB.sunIntensity * ndl * sunVis / kPi);
 
         float3 bias = DDGIGetSurfaceBias(hitN, -R, volume);
-        float3 hitGi = DDGIGetVolumeIrradiance(hitPos, bias, hitN, volume, gProbeIrr, gProbeDist, gProbeData, gLinearClamp);
+        float3 hitGi = DDGIGetVolumeIrradiance(hitPos, bias, hitN, volume, ddgiRes);
         radiance = hitDirect + hitAlbedo * hitGi * gCB.giIntensity + hitEmissive;
     }
 

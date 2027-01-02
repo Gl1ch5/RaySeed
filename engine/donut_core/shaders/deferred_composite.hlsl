@@ -73,7 +73,12 @@ void CS_DeferredComposite(uint3 tid : SV_DispatchThreadID) {
     // 2. Smooth multi-bounce DDGI (NOT denoised by NRD) * crisp RTAO
     DDGIVolumeDescGPU volume = UnpackDDGIVolumeDescGPU(gVolumes[0]);
     float3 bias = DDGIGetSurfaceBias(N, V, volume);
-    float3 ddgiIrr = DDGIGetVolumeIrradiance(P, bias, N, volume, gProbeIrr, gProbeDist, gProbeData, gLinearClamp);
+    DDGIVolumeResources ddgiRes;
+    ddgiRes.probeIrradiance = gProbeIrr;
+    ddgiRes.probeDistance   = gProbeDist;
+    ddgiRes.probeData       = gProbeData;
+    ddgiRes.bilinearSampler = gLinearClamp;
+    float3 ddgiIrr = DDGIGetVolumeIrradiance(P, bias, N, volume, ddgiRes);
     float3 diffuseGi = diffFactor * ddgiIrr * rtao * gCB.giIntensity;
 
     // 3. Remodulated RT Reflections
