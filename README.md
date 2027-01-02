@@ -10,6 +10,9 @@
 **Minimal, agent-native Vulkan 1.2+ Hybrid RTX & Pure Path Tracing starter engine.**  
 *Минималистичный стартовый движок на Vulkan 1.2+ с переключаемым пайплайном Hybrid RTX (растровый G-Buffer + DDGI + RT-тени/отражения + NRD ReBLUR/SIGMA) и чистым Path Tracing для ИИ-агентов.*
 
+
+> **New branch `hybrid-rtxgi-nrd` (2027-01-02):** Official `NVIDIA-RTX/Donut` + `NVRHI` + `NVIDIAGameWorks/RTXGI-DDGI` + `NVIDIA-RTX/NRD` (`SIGMA_SHADOW` + `REBLUR_DIFFUSE_OCCLUSION` + `REBLUR_SPECULAR`) + `Streamline` + Khronos PBR Neutral scaffold in `engine/donut_core/` with cached SDK build scripts (`scripts/linux/build_donut.sh`, `scripts/windows/Build_Donut.bat`) and `.github/workflows/ci-rtxgi-nrd.yml`.
+
 ## Quick Start Prompt (`hybrid-rtx-cyberpunk`) / Промпт для ИИ-агента
 
 **Русский:**

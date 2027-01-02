@@ -1,0 +1,73 @@
+name: RaySeed Donut (RTXGI-DDGI + NRD) Cached CI
+
+on:
+  push:
+    branches: [hybrid-rtxgi-nrd]
+  pull_request:
+    branches: [hybrid-rtxgi-nrd]
+  workflow_dispatch:
+
+env:
+  RAYSEED_NO_TELEMETRY: "1"
+
+jobs:
+  build-linux-cached:
+    name: Linux (Donut + NVRHI + RTXGI-DDGI + NRD/NRI)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain & Vulkan headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++ gcc cmake ninja-build ccache python3 curl tar xz-utils \
+            libvulkan-dev mesa-vulkan-drivers xorg-dev
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: rayseed-ccache-linux-${{ hashFiles('engine/donut_core/CMakeLists.txt') }}
+          restore-keys: rayseed-ccache-linux-
+
+      - name: Cache RaySeed SDKs (Donut, NVRHI, RTXGI-DDGI, NRD+NRI, DXC)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/rayseed-sdks
+          key: rayseed-sdks-linux-v1
+          restore-keys: rayseed-sdks-linux-
+
+      - name: Setup cached SDKs & build RaySeedDonut
+        run: |
+          chmod +x scripts/linux/setup_donut_sdks.sh scripts/linux/build_donut.sh
+          bash -n scripts/linux/setup_donut_sdks.sh scripts/linux/build_donut.sh
+          ./scripts/linux/build_donut.sh
+
+  build-windows-cached:
+    name: Windows (Donut + NVRHI + RTXGI-DDGI + NRD/NRI + Streamline)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache sccache
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/Mozilla/sccache
+          key: rayseed-sccache-win-${{ hashFiles('engine/donut_core/CMakeLists.txt') }}
+          restore-keys: rayseed-sccache-win-
+
+      - name: Cache RaySeed SDKs
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/RaySeed/sdks
+          key: rayseed-sdks-win-v1
+          restore-keys: rayseed-sdks-win-
+
+      - name: Install Ninja & sccache
+        run: choco install ninja sccache -y --no-progress
+
+      - name: Setup cached SDKs & build RaySeedDonut
+        shell: cmd
+        run: |
+          call scripts\windows\Build_Donut.bat

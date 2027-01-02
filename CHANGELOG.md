@@ -2,6 +2,18 @@
 
 All notable changes to the `experimental` branch of **RaySeed** are documented here.
 
+## [hybrid-rtxgi-nrd] — 2027-01-02
+
+### Added
+- **Official NVIDIA Donut + NVRHI + RTXGI-DDGI + NRD/NRI Architecture (`engine/donut_core/`):**
+  - Replaced custom PT/SVGF/DDGI path in the new `hybrid-rtxgi-nrd` branch with `CMakeLists.txt` integrating **`NVIDIA-RTX/Donut` + `NVRHI`**, **`NVIDIAGameWorks/RTXGI-DDGI`** (`rtxgi-vulkan`, `RTXGI_DDGI_RESOURCE_MANAGEMENT=ON`, 8 official DXC-compiled SPIR-V compute shaders), **`NVIDIA-RTX/NRD` + `NRI`** (`SIGMA_SHADOW` + `REBLUR_DIFFUSE_OCCLUSION` + `REBLUR_SPECULAR` + specular motion modification via `IN_BASECOLOR_METALNESS`), optional **`NVIDIA-RTX/Streamline`** (DLAA/DLSS SR/DLSS-G/Reflex), and official **Khronos PBR Neutral** tone mapping (`tonemap_pbr_neutral.hlsl`).
+  - Added `engine/donut_core/src/rtxgi_ddgi_pass.{hpp,cpp}`, `nrd_passes.{hpp,cpp}`, `rayseed_donut_app.{hpp,cpp}`, `main_donut.cpp`.
+  - Added HLSL `RayQuery` shaders (`ddgi_probe_trace.hlsl`, `rt_hybrid_lighting.hlsl`, `deferred_composite.hlsl`, `tonemap_pbr_neutral.hlsl`) following official RTXGI and NRD 4.x front-end/back-end packing rules.
+- **Persistent SDK & Build Caching:**
+  - Added `scripts/linux/setup_donut_sdks.sh`, `scripts/linux/build_donut.sh` (LF, `chmod +x`, Ninja + `ccache`, `~/.cache/rayseed-sdks`).
+  - Added `scripts/windows/Setup_Donut_SDKs.ps1`, `scripts/windows/Build_Donut.bat` (CRLF, Ninja + `sccache`, `%LOCALAPPDATA%\RaySeed\sdks`).
+  - Added `.github/workflows/ci-rtxgi-nrd.yml` with `actions/cache@v4` caching for SDKs, `ccache`/`sccache`, and builds.
+
 ## [Unreleased / nightly-experimental] — 2026-12-26
 
 ### Added
