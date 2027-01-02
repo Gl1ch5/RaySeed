@@ -183,36 +183,48 @@ if(DXC_PATH)
     set(NRD_SHADER_INC "${RAYSEED_SDK_CACHE_DIR}/NRD/Shaders" "${NRD_SDK_DIR}/Shaders" "${NRD_SDK_DIR}/Include" "${RAYSEED_SDK_CACHE_DIR}/NRD/Include")
     set(RS_RTXGI_DEFS
         "HLSL=1"
+        "__spirv__=1"
+        "RTXGI_DDGI_RESOURCE_MANAGEMENT=1"
         "RTXGI_COORDINATE_SYSTEM=2"
         "RTXGI_DDGI_SHADER_REFLECTION=0"
-        "RTXGI_DDGI_BLEND_RAYS_PER_PROBE=128"
+        "RTXGI_DDGI_BINDLESS_RESOURCES=0"
+        "RTXGI_BINDLESS_TYPE=0"
+        "RTXGI_DDGI_DEBUG_PROBE_INDEXING=0"
+        "RTXGI_DDGI_DEBUG_OCTAHEDRAL_INDEXING=0"
+        "RTXGI_DDGI_DEBUG_BORDER_COPY_INDEXING=0"
     )
 
-    # Official RTXGI-DDGI compute shaders (8 SPIR-V modules)
+    # Official RTXGI-DDGI compute shaders (8 SPIR-V modules, cs_6_6 per NVIDIA DDGI.cpp)
     rayseed_compile_hlsl(RAYSEED_SPIRV_OUTPUTS "${RTXGI_DIR}/rtxgi-sdk/shaders/ddgi/ProbeBlendingCS.hlsl"
-        "DDGIProbeBlendingCS" "cs_6_5" "rtxgi_probe_blend_irr"
-        INCLUDES ${RTXGI_SHADER_INC} DEFINES ${RS_RTXGI_DEFS} "RTXGI_DDGI_BLEND_RADIANCE=1" "RTXGI_DDGI_PROBE_NUM_TEXELS=8")
+        "DDGIProbeBlendingCS" "cs_6_6" "rtxgi_probe_blend_irr"
+        INCLUDES ${RTXGI_SHADER_INC} DEFINES ${RS_RTXGI_DEFS}
+        "RTXGI_DDGI_BLEND_RADIANCE=1" "RTXGI_DDGI_PROBE_NUM_TEXELS=8" "RTXGI_DDGI_PROBE_NUM_INTERIOR_TEXELS=6"
+        "RTXGI_DDGI_BLEND_SHARED_MEMORY=1" "RTXGI_DDGI_BLEND_RAYS_PER_PROBE=128" "RTXGI_DDGI_BLEND_SCROLL_SHARED_MEMORY=0")
     rayseed_compile_hlsl(RAYSEED_SPIRV_OUTPUTS "${RTXGI_DIR}/rtxgi-sdk/shaders/ddgi/ProbeBlendingCS.hlsl"
-        "DDGIProbeBlendingCS" "cs_6_5" "rtxgi_probe_blend_dist"
-        INCLUDES ${RTXGI_SHADER_INC} DEFINES ${RS_RTXGI_DEFS} "RTXGI_DDGI_BLEND_RADIANCE=0" "RTXGI_DDGI_PROBE_NUM_TEXELS=16")
+        "DDGIProbeBlendingCS" "cs_6_6" "rtxgi_probe_blend_dist"
+        INCLUDES ${RTXGI_SHADER_INC} DEFINES ${RS_RTXGI_DEFS}
+        "RTXGI_DDGI_BLEND_RADIANCE=0" "RTXGI_DDGI_PROBE_NUM_TEXELS=16" "RTXGI_DDGI_PROBE_NUM_INTERIOR_TEXELS=14"
+        "RTXGI_DDGI_BLEND_SHARED_MEMORY=1" "RTXGI_DDGI_BLEND_RAYS_PER_PROBE=128" "RTXGI_DDGI_BLEND_SCROLL_SHARED_MEMORY=0")
     rayseed_compile_hlsl(RAYSEED_SPIRV_OUTPUTS "${RTXGI_DIR}/rtxgi-sdk/shaders/ddgi/ProbeRelocationCS.hlsl"
-        "DDGIProbeRelocationCS" "cs_6_5" "rtxgi_probe_relocate"
+        "DDGIProbeRelocationCS" "cs_6_6" "rtxgi_probe_relocate"
         INCLUDES ${RTXGI_SHADER_INC} DEFINES ${RS_RTXGI_DEFS})
     rayseed_compile_hlsl(RAYSEED_SPIRV_OUTPUTS "${RTXGI_DIR}/rtxgi-sdk/shaders/ddgi/ProbeRelocationCS.hlsl"
-        "DDGIProbeRelocationResetCS" "cs_6_5" "rtxgi_probe_relocate_reset"
+        "DDGIProbeRelocationResetCS" "cs_6_6" "rtxgi_probe_relocate_reset"
         INCLUDES ${RTXGI_SHADER_INC} DEFINES ${RS_RTXGI_DEFS})
     rayseed_compile_hlsl(RAYSEED_SPIRV_OUTPUTS "${RTXGI_DIR}/rtxgi-sdk/shaders/ddgi/ProbeClassificationCS.hlsl"
-        "DDGIProbeClassificationCS" "cs_6_5" "rtxgi_probe_classify"
+        "DDGIProbeClassificationCS" "cs_6_6" "rtxgi_probe_classify"
         INCLUDES ${RTXGI_SHADER_INC} DEFINES ${RS_RTXGI_DEFS})
     rayseed_compile_hlsl(RAYSEED_SPIRV_OUTPUTS "${RTXGI_DIR}/rtxgi-sdk/shaders/ddgi/ProbeClassificationCS.hlsl"
-        "DDGIProbeClassificationResetCS" "cs_6_5" "rtxgi_probe_classify_reset"
+        "DDGIProbeClassificationResetCS" "cs_6_6" "rtxgi_probe_classify_reset"
         INCLUDES ${RTXGI_SHADER_INC} DEFINES ${RS_RTXGI_DEFS})
     rayseed_compile_hlsl(RAYSEED_SPIRV_OUTPUTS "${RTXGI_DIR}/rtxgi-sdk/shaders/ddgi/ReductionCS.hlsl"
-        "DDGIReductionCS" "cs_6_5" "rtxgi_variability_reduce"
-        INCLUDES ${RTXGI_SHADER_INC} DEFINES ${RS_RTXGI_DEFS})
+        "DDGIReductionCS" "cs_6_6" "rtxgi_variability_reduce"
+        INCLUDES ${RTXGI_SHADER_INC} DEFINES ${RS_RTXGI_DEFS}
+        "RTXGI_DDGI_PROBE_NUM_INTERIOR_TEXELS=6" "RTXGI_DDGI_WAVE_LANE_COUNT=32")
     rayseed_compile_hlsl(RAYSEED_SPIRV_OUTPUTS "${RTXGI_DIR}/rtxgi-sdk/shaders/ddgi/ReductionCS.hlsl"
-        "DDGIExtraReductionCS" "cs_6_5" "rtxgi_variability_extra"
-        INCLUDES ${RTXGI_SHADER_INC} DEFINES ${RS_RTXGI_DEFS})
+        "DDGIExtraReductionCS" "cs_6_6" "rtxgi_variability_extra"
+        INCLUDES ${RTXGI_SHADER_INC} DEFINES ${RS_RTXGI_DEFS}
+        "RTXGI_DDGI_PROBE_NUM_INTERIOR_TEXELS=6" "RTXGI_DDGI_WAVE_LANE_COUNT=32")
 
     # Thin RaySeed Hybrid RT + Composite shaders (0% Path Tracing, 0% custom denoiser)
     set(RS_SHADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
