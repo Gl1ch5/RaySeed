@@ -2,7 +2,6 @@
 
 #include <cstdint>
 #include <filesystem>
-#include <string>
 #include <vector>
 
 #include <vulkan/vulkan.h>
@@ -34,9 +33,11 @@ public:
     RtxgiDdgiPass(const RtxgiDdgiPass&) = delete;
     RtxgiDdgiPass& operator=(const RtxgiDdgiPass&) = delete;
 
+    // initCmd MUST be a recording one-time VkCommandBuffer; caller submits & waits after init() returns true.
     bool init(VkDevice device,
               VkPhysicalDevice physicalDevice,
               VkDescriptorPool descriptorPool,
+              VkCommandBuffer initCmd,
               const std::filesystem::path& spirvDir,
               const RtxgiDdgiConfig& cfg);
 
@@ -48,7 +49,6 @@ public:
     // Call immediately AFTER RaySeed's RayQuery CS_ProbeTrace writes into probeRayDataView().
     void runOfficialUpdates(VkCommandBuffer cmd);
 
-    // Optional convergence readback to pause probe tracing when light field stabilizes.
     float readAverageVariability(VkDevice device);
 
     bool isReady() const { return m_initialized; }
@@ -69,7 +69,6 @@ private:
     RtxgiDdgiConfig           m_config{};
     bool                      m_initialized = false;
 
-    // Keep SPIR-V buffers alive until DDGIVolume::Create consumes them.
     std::vector<uint8_t> m_blendIrrSpv;
     std::vector<uint8_t> m_blendDistSpv;
     std::vector<uint8_t> m_relocSpv;

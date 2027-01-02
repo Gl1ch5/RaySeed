@@ -1,4 +1,4 @@
-name: RaySeed Donut (RTXGI-DDGI + NRD) Cached CI
+name: RaySeed Donut (RTXGI-DDGI + NRD) Cached CI & Release
 
 on:
   push:
@@ -7,43 +7,13 @@ on:
     branches: [hybrid-rtxgi-nrd]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 env:
   RAYSEED_NO_TELEMETRY: "1"
 
 jobs:
-  build-linux-cached:
-    name: Linux (Donut + NVRHI + RTXGI-DDGI + NRD/NRI)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install toolchain & Vulkan headers
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            g++ gcc cmake ninja-build ccache python3 curl tar xz-utils \
-            libvulkan-dev mesa-vulkan-drivers xorg-dev
-
-      - name: Cache ccache
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ccache
-          key: rayseed-ccache-linux-${{ hashFiles('engine/donut_core/CMakeLists.txt') }}
-          restore-keys: rayseed-ccache-linux-
-
-      - name: Cache RaySeed SDKs (Donut, NVRHI, RTXGI-DDGI, NRD+NRI, DXC)
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/rayseed-sdks
-          key: rayseed-sdks-linux-v1
-          restore-keys: rayseed-sdks-linux-
-
-      - name: Setup cached SDKs & build RaySeedDonut
-        run: |
-          chmod +x scripts/linux/setup_donut_sdks.sh scripts/linux/build_donut.sh
-          bash -n scripts/linux/setup_donut_sdks.sh scripts/linux/build_donut.sh
-          ./scripts/linux/build_donut.sh
-
   build-windows-cached:
     name: Windows (Donut + NVRHI + RTXGI-DDGI + NRD/NRI + Streamline)
     runs-on: windows-2022
@@ -64,10 +34,68 @@ jobs:
           key: rayseed-sdks-win-v1
           restore-keys: rayseed-sdks-win-
 
-      - name: Install Ninja & sccache
-        run: choco install ninja sccache -y --no-progress
+      - name: Install Ninja, sccache & Vulkan SDK
+        shell: pwsh
+        run: |
+          choco install ninja sccache -y --no-progress
+          if (-not $env:VULKAN_SDK) {
+            choco install vulkan-sdk -y --no-progress
+          }
 
-      - name: Setup cached SDKs & build RaySeedDonut
+      - name: Setup MSVC x64 environment & Build RaySeedDonut
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build RaySeedDonut (cached SDKs + Ninja + sccache)
         shell: cmd
         run: |
           call scripts\windows\Build_Donut.bat
+
+      - name: Package portable standalone Windows ZIP (EXE + all DLLs + SPIR-V + scene)
+        shell: pwsh
+        run: |
+          $pkg = "dist\RaySeed-hybrid-rtxgi-nrd-win64"
+          New-Item -ItemType Directory -Force -Path "$pkg\shaders\spirv" | Out-Null
+          Copy-Item -Force "build-donut\RaySeedDonut.exe" "$pkg\"
+          Copy-Item -Force "build-donut\*.dll" "$pkg\" -ErrorAction SilentlyContinue
+          Copy-Item -Force "build-donut\shaders\spirv\*.spv" "$pkg\shaders\spirv\" -ErrorAction SilentlyContinue
+          Copy-Item -Force "scripts\windows\Run_Donut.bat" "$pkg\Run.bat"
+          if (Test-Path "project") { Copy-Item -Recurse -Force "project" "$pkg\project" }
+          # Copy Streamline runtime DLLs if fetched by Donut
+          Get-ChildItem -Path "build-donut" -Recurse -Include "sl.*.dll","nvngx_*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item -Force $_.FullName "$pkg\"
+          }
+          Compress-Archive -Force -Path "$pkg\*" -DestinationPath "RaySeed-hybrid-rtxgi-nrd-win64.zip"
+          Get-ChildItem "$pkg"
+
+      - name: Upload Windows Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RaySeed-hybrid-rtxgi-nrd-win64
+          path: RaySeed-hybrid-rtxgi-nrd-win64.zip
+
+  publish-release:
+    name: Publish Portable Windows Release (hybrid-rtxgi-nrd)
+    needs: [build-windows-cached]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: RaySeed-hybrid-rtxgi-nrd-win64
+          path: release_assets
+
+      - name: Create or update GitHub Pre-Release (hybrid-rtxgi-nrd)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="hybrid-rtxgi-nrd"
+          TITLE="RaySeed Hybrid (RTXGI-DDGI + NRD + Donut/NVRHI) — Portable Win64"
+          NOTES="Portable Windows x64 build with RaySeedDonut.exe, NRD.dll, rtxgi-vulkan.dll, Streamline DLLs, compiled SPIR-V shaders and starter scene. Unzip and run Run.bat."
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release_assets/RaySeed-hybrid-rtxgi-nrd-win64.zip --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" release_assets/RaySeed-hybrid-rtxgi-nrd-win64.zip \
+              --prerelease --title "$TITLE" --notes "$NOTES" --repo "${{ github.repository }}"
+          fi

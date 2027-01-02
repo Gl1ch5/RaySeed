@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # ---------------------------------------------------------------------------
-# Fast incremental builds: auto-enable ccache / sccache when available
+# Fast incremental builds: auto-enable sccache / ccache when available
 # ---------------------------------------------------------------------------
 find_program(SCCACHE_PROGRAM sccache)
 find_program(CCACHE_PROGRAM ccache)
@@ -32,18 +32,17 @@ endif()
 
 set(RAYSEED_SDK_CACHE_DIR "${_DEFAULT_SDK_CACHE}" CACHE PATH "Persistent cache directory for Donut, NVRHI, RTXGI-DDGI, NRD, NRI, Streamline, DXC")
 option(RAYSEED_WITH_STREAMLINE "Enable NVIDIA Streamline (DLAA / DLSS SR / DLSS-G / Reflex)" ON)
-option(RAYSEED_WITH_RTXDI "Reserve optional NVIDIA RTXDI (ReSTIR DI) hook" OFF)
 option(RAYSEED_ENABLE_IMGUI "Enable Obsidian Mono ImGui overlay" ON)
 
-set(DONUT_DIR     "${RAYSEED_SDK_CACHE_DIR}/Donut"      CACHE PATH "Path to NVIDIA-RTX/Donut")
-set(RTXGI_DIR     "${RAYSEED_SDK_CACHE_DIR}/RTXGI-DDGI" CACHE PATH "Path to NVIDIAGameWorks/RTXGI-DDGI")
-set(NRD_SDK_DIR   "${RAYSEED_SDK_CACHE_DIR}/_NRD_SDK"   CACHE PATH "Path to packaged NRD SDK (NRD_NRI=ON)")
-set(NRI_SDK_DIR   "${RAYSEED_SDK_CACHE_DIR}/_NRI_SDK"   CACHE PATH "Path to packaged NRI SDK")
+set(DONUT_DIR      "${RAYSEED_SDK_CACHE_DIR}/Donut"      CACHE PATH "Path to NVIDIA-RTX/Donut")
+set(RTXGI_DIR      "${RAYSEED_SDK_CACHE_DIR}/RTXGI-DDGI" CACHE PATH "Path to NVIDIAGameWorks/RTXGI-DDGI")
+set(NRD_SDK_DIR    "${RAYSEED_SDK_CACHE_DIR}/_NRD_SDK"   CACHE PATH "Path to packaged NRD SDK (NRD_NRI=ON)")
+set(NRI_SDK_DIR    "${RAYSEED_SDK_CACHE_DIR}/_NRI_SDK"   CACHE PATH "Path to packaged NRI SDK")
 set(STREAMLINE_DIR "${RAYSEED_SDK_CACHE_DIR}/Streamline" CACHE PATH "Path to NVIDIA-RTX/Streamline")
-set(DXC_PATH      ""                                     CACHE FILEPATH "Path to SPIR-V enabled dxc executable")
+set(DXC_PATH       ""                                    CACHE FILEPATH "Path to SPIR-V enabled dxc executable")
 
 if(NOT DXC_PATH)
-    find_program(DXC_PATH NAMES dxc HINTS "${RAYSEED_SDK_CACHE_DIR}/dxc/bin" "${RAYSEED_SDK_CACHE_DIR}/dxc")
+    find_program(DXC_PATH NAMES dxc HINTS "${RAYSEED_SDK_CACHE_DIR}/dxc/bin" "${RAYSEED_SDK_CACHE_DIR}/dxc/bin/x64" "${RAYSEED_SDK_CACHE_DIR}/dxc")
 endif()
 
 find_package(Vulkan REQUIRED)
@@ -77,6 +76,7 @@ set(RTXGI_STATIC_LIB OFF CACHE BOOL "" FORCE)
 set(RTXGI_API_D3D12_ENABLE OFF CACHE BOOL "" FORCE)
 set(RTXGI_API_VULKAN_ENABLE ON CACHE BOOL "" FORCE)
 set(RTXGI_DDGI_RESOURCE_MANAGEMENT ON CACHE BOOL "" FORCE)
+set(RTXGI_GFX_NAME_OBJECTS OFF CACHE BOOL "" FORCE)
 set(RTXGI_COORDINATE_SYSTEM "Right Hand, Y-Up" CACHE STRING "" FORCE)
 set(RTXGI_API_VULKAN_HEADERS_INCLUDE "${Vulkan_INCLUDE_DIRS}" CACHE STRING "" FORCE)
 add_subdirectory("${RTXGI_DIR}/rtxgi-sdk" "${CMAKE_BINARY_DIR}/_deps/rtxgi")
@@ -93,26 +93,34 @@ set_target_properties(nrd_imported PROPERTIES
     INTERFACE_INCLUDE_DIRECTORIES "${NRD_SDK_DIR}/Include"
 )
 if(WIN32)
+    find_file(NRD_IMPLIB_FILE NAMES NRD.lib HINTS "${NRD_SDK_DIR}/Lib/Release" "${NRD_SDK_DIR}/Lib" REQUIRED)
+    find_file(NRD_DLL_FILE    NAMES NRD.dll HINTS "${NRD_SDK_DIR}/Lib/Release" "${NRD_SDK_DIR}/Lib" "${NRD_SDK_DIR}/Bin/Release" REQUIRED)
     set_target_properties(nrd_imported PROPERTIES
-        IMPORTED_IMPLIB "${NRD_SDK_DIR}/Lib/Release/NRD.lib"
-        IMPORTED_LOCATION "${NRD_SDK_DIR}/Lib/Release/NRD.dll"
+        IMPORTED_IMPLIB "${NRD_IMPLIB_FILE}"
+        IMPORTED_LOCATION "${NRD_DLL_FILE}"
     )
 else()
+    find_file(NRD_SO_FILE NAMES libNRD.so HINTS "${NRD_SDK_DIR}/Lib/Release" "${NRD_SDK_DIR}/Lib" REQUIRED)
     set_target_properties(nrd_imported PROPERTIES
-        IMPORTED_LOCATION "${NRD_SDK_DIR}/Lib/Release/libNRD.so"
+        IMPORTED_LOCATION "${NRD_SO_FILE}"
     )
 endif()
 
-set(NRD_INTEGRATION_SOURCES "")
+set(RAYSEED_HAS_NRD_INTEGRATION OFF)
 if(EXISTS "${NRD_SDK_DIR}/Integration/NRDIntegration.hpp" AND EXISTS "${NRI_SDK_DIR}/Include/NRI.h")
-    set(RAYSEED_HAS_NRD_INTEGRATION ON)
-    list(APPEND NRD_INTEGRATION_SOURCES "${NRD_SDK_DIR}/Integration/NRDIntegration.cpp")
-else()
-    set(RAYSEED_HAS_NRD_INTEGRATION OFF)
+    if(WIN32)
+        find_file(NRI_LIB_FILE NAMES NRI.lib HINTS "${NRI_SDK_DIR}/Lib/Release" "${NRI_SDK_DIR}/Lib")
+        find_file(NRI_DLL_FILE NAMES NRI.dll HINTS "${NRI_SDK_DIR}/Lib/Release" "${NRI_SDK_DIR}/Lib" "${NRI_SDK_DIR}/Bin/Release")
+    else()
+        find_file(NRI_LIB_FILE NAMES libNRI.so libNRI.a HINTS "${NRI_SDK_DIR}/Lib/Release" "${NRI_SDK_DIR}/Lib")
+    endif()
+    if(NRI_LIB_FILE)
+        set(RAYSEED_HAS_NRD_INTEGRATION ON)
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
-# 4. Cached DXC -> SPIR-V shader compilation (content-hash tracked by Ninja)
+# 4. Cached DXC -> SPIR-V shader compilation
 # ---------------------------------------------------------------------------
 set(SHADER_OUT_DIR "${CMAKE_BINARY_DIR}/shaders/spirv")
 file(MAKE_DIRECTORY "${SHADER_OUT_DIR}")
@@ -145,7 +153,7 @@ if(DXC_PATH)
         "${RTXGI_DIR}/rtxgi-sdk/shaders/ddgi"
         "${RTXGI_DIR}/rtxgi-sdk/shaders/ddgi/include"
     )
-    set(NRD_SHADER_INC "${NRD_SDK_DIR}/Shaders/Include")
+    set(NRD_SHADER_INC "${NRD_SDK_DIR}/Shaders/Include" "${NRD_SDK_DIR}/Include")
     set(RS_RTXGI_DEFS
         "RTXGI_COORDINATE_SYSTEM=2"
         "RTXGI_DDGI_SHADER_REFLECTION=0"
@@ -212,7 +220,6 @@ add_executable(RaySeedDonut
     src/rtxgi_ddgi_pass.cpp
     src/nrd_passes.cpp
     src/rayseed_donut_app.cpp
-    ${NRD_INTEGRATION_SOURCES}
 )
 
 if(TARGET rayseed_donut_shaders)
@@ -233,7 +240,7 @@ target_include_directories(RaySeedDonut PRIVATE
 target_compile_definitions(RaySeedDonut PRIVATE
     RAYSEED_DONUT_CORE=1
     RAYSEED_NO_PT=1
-    RAYSEED_SHADER_DIR="${SHADER_OUT_DIR}"
+    RAYSEED_SHADER_DIR="shaders/spirv"
     $<$<BOOL:${RAYSEED_HAS_NRD_INTEGRATION}>:RAYSEED_HAS_NRD_INTEGRATION=1>
     $<$<BOOL:${RAYSEED_WITH_STREAMLINE}>:RAYSEED_WITH_STREAMLINE=1>
     $<$<BOOL:${RAYSEED_ENABLE_IMGUI}>:AETHER_ENABLE_IMGUI=1>
@@ -250,8 +257,17 @@ target_link_libraries(RaySeedDonut PRIVATE
     Vulkan::Vulkan
 )
 
+if(RAYSEED_HAS_NRD_INTEGRATION)
+    target_link_libraries(RaySeedDonut PRIVATE "${NRI_LIB_FILE}")
+endif()
+
 # Copy runtime DLLs/SOs next to RaySeedDonut for zero-friction launch
 add_custom_command(TARGET RaySeedDonut POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:RTXGI-VK>" "$<TARGET_FILE_DIR:RaySeedDonut>"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:nrd_imported>" "$<TARGET_FILE_DIR:RaySeedDonut>"
 )
+if(WIN32 AND NRI_DLL_FILE)
+    add_custom_command(TARGET RaySeedDonut POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${NRI_DLL_FILE}" "$<TARGET_FILE_DIR:RaySeedDonut>"
+    )
+endif()

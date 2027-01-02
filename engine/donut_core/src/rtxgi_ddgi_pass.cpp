@@ -28,9 +28,15 @@ bool RtxgiDdgiPass::loadSpv(const std::filesystem::path& path, std::vector<uint8
 bool RtxgiDdgiPass::init(VkDevice device,
                          VkPhysicalDevice physicalDevice,
                          VkDescriptorPool descriptorPool,
+                         VkCommandBuffer initCmd,
                          const std::filesystem::path& spirvDir,
                          const RtxgiDdgiConfig& cfg) {
     destroy();
+    if (device == VK_NULL_HANDLE || physicalDevice == VK_NULL_HANDLE ||
+        descriptorPool == VK_NULL_HANDLE || initCmd == VK_NULL_HANDLE) {
+        std::cerr << "[RaySeed RTXGI] Invalid Vulkan handles passed to init()\n";
+        return false;
+    }
     m_device = device;
     m_config = cfg;
 
@@ -82,13 +88,13 @@ bool RtxgiDdgiPass::init(VkDevice device,
     res.managed.probeVariability.reductionCS = { m_varRedSpv.data(), m_varRedSpv.size() };
     res.managed.probeVariability.extraReductionCS = { m_varExtraSpv.data(), m_varExtraSpv.size() };
 
-    VkCommandBuffer initCmd = VK_NULL_HANDLE; // Supplied by host init path when creating managed resources.
     rtxgi::ERTXGIStatus status = m_volume.Create(initCmd, desc, res);
     if (status != rtxgi::ERTXGIStatus::OK) {
         std::cerr << "[RaySeed RTXGI] DDGIVolume::Create failed (status=" << static_cast<int>(status) << ")\n";
         return false;
     }
 
+    m_volume.ClearProbes(initCmd);
     m_initialized = true;
     std::cout << "[RaySeed RTXGI] Official DDGIVolume initialized ("
               << cfg.probeCounts[0] << "x" << cfg.probeCounts[1] << "x" << cfg.probeCounts[2]
@@ -120,14 +126,10 @@ void RtxgiDdgiPass::runOfficialUpdates(VkCommandBuffer cmd) {
     if (!m_initialized) return;
     rtxgi::vulkan::DDGIVolume* vols[1] = { &m_volume };
 
-    // Official NVIDIA compute passes: blend irradiance/distance + octahedral borders
     rtxgi::vulkan::UpdateDDGIVolumeProbes(cmd, 1u, vols);
-
-    // Push probes out of walls to prevent light leaking
     if (m_config.enableRelocation) {
         rtxgi::vulkan::RelocateDDGIVolumeProbes(cmd, 1u, vols);
     }
-    // Disable probes buried inside solid geometry
     if (m_config.enableClassification) {
         rtxgi::vulkan::ClassifyDDGIVolumeProbes(cmd, 1u, vols);
     }

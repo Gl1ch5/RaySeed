@@ -1,9 +1,18 @@
 #include "nrd_passes.hpp"
 
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 
+#ifdef RAYSEED_HAS_NRD_INTEGRATION
+  #include <NRDIntegration.hpp>
+#endif
+
 namespace rayseed::donut_core {
+
+NrdPasses::~NrdPasses() {
+    destroy();
+}
 
 void NrdPasses::fillDefaultCommonSettings(nrd::CommonSettings& cs, const NrdFrameSettings& fs) {
     std::memset(&cs, 0, sizeof(cs));
@@ -32,7 +41,6 @@ void NrdPasses::fillDefaultCommonSettings(nrd::CommonSettings& cs, const NrdFram
     cs.motionVectorScale[1] = 1.0f;
     cs.isMotionVectorInWorldSpace = false;
     cs.enableValidation = false;
-    // Required for NRD 4.x specular motion modification (eliminates smeared glossy reflections).
     cs.isBaseColorMetalnessAvailable = fs.enableSpecularMvMod;
 }
 
@@ -61,7 +69,6 @@ void NrdPasses::fillDefaultAoSettings(nrd::ReblurSettings& rs, const NrdFrameSet
 void NrdPasses::fillDefaultSpecularSettings(nrd::ReblurSettings& rs, const NrdFrameSettings& fs) {
     rs = {};
     rs.hitDistanceParameters = { 3.0f, 0.1f, 20.0f, -25.0f };
-    // Tighter accumulation + lower blur floor keeps sharp/glossy reflections crisp (no vaseline blur).
     rs.maxAccumulatedFrameNum = 24;
     rs.maxFastAccumulatedFrameNum = 5;
     rs.specularPrepassBlurRadius = 20.0f;
@@ -75,8 +82,12 @@ void NrdPasses::fillDefaultSpecularSettings(nrd::ReblurSettings& rs, const NrdFr
 }
 
 #ifdef RAYSEED_HAS_NRD_INTEGRATION
-bool NrdPasses::init(nri::Device& nriDevice, const nri::CoreInterface& nriCore, uint32_t width, uint32_t height) {
+bool NrdPasses::initVK(const NrdVkDeviceHandles& vk, uint32_t width, uint32_t height) {
     destroy();
+    if (!vk.vkDevice || !vk.vkPhysicalDevice || !vk.vkInstance) {
+        std::cerr << "[RaySeed NRD] Missing native Vulkan handles for RecreateVK\n";
+        return false;
+    }
 
     const nrd::DenoiserDesc denoisers[3] = {
         { kNrdIdSigmaShadow,    nrd::Denoiser::SIGMA_SHADOW },
@@ -89,28 +100,43 @@ bool NrdPasses::init(nri::Device& nriDevice, const nri::CoreInterface& nriCore, 
     icd.denoisersNum = 3;
 
     nrd::IntegrationCreationDesc intDesc{};
-    intDesc.name = "RaySeed_NRD";
+    std::snprintf(intDesc.name, sizeof(intDesc.name), "RaySeed_NRD");
+    intDesc.residencyPriority = 0.0f;
     intDesc.resourceWidth = static_cast<uint16_t>(width);
     intDesc.resourceHeight = static_cast<uint16_t>(height);
     intDesc.queuedFrameNum = 3;
     intDesc.enableWholeLifetimeDescriptorCaching = false;
+    intDesc.autoWaitForIdle = true;
     intDesc.demoteFloat32to16 = true;
 
-    if (m_integration.Recreate(intDesc, icd, &nriDevice) != nrd::Result::SUCCESS) {
-        std::cerr << "[RaySeed NRD] Integration::Recreate failed\n";
+    nri::QueueFamilyVKDesc qf{};
+    qf.queueNum = 1;
+    qf.queueType = nri::QueueType::GRAPHICS;
+    qf.familyIndex = vk.graphicsQueueFamilyIndex;
+
+    nri::DeviceCreationVKDesc vkDesc{};
+    vkDesc.vkInstance = vk.vkInstance;
+    vkDesc.vkDevice = vk.vkDevice;
+    vkDesc.vkPhysicalDevice = vk.vkPhysicalDevice;
+    vkDesc.queueFamilies = &qf;
+    vkDesc.queueFamilyNum = 1;
+
+    if (m_integration.RecreateVK(intDesc, icd, vkDesc) != nrd::Result::SUCCESS) {
+        std::cerr << "[RaySeed NRD] Integration::RecreateVK failed\n";
         return false;
     }
 
-    (void)nriCore;
     m_initialized = true;
-    std::cout << "[RaySeed NRD] Official NRDIntegration ready ("
+    std::cout << "[RaySeed NRD] Official NRDIntegration (VK) ready ("
               << width << "x" << height
               << ": SIGMA_SHADOW + REBLUR_DIFFUSE_OCCLUSION + REBLUR_SPECULAR)\n";
     return true;
 }
 
-void NrdPasses::denoise(nri::CommandBuffer& cmd, const NrdFrameSettings& fs, const nrd::ResourceSnapshot& snapshot) {
-    if (!m_initialized) return;
+void NrdPasses::denoiseVK(VkCommandBuffer vkCmd, const NrdFrameSettings& fs, nrd::ResourceSnapshot& snapshot) {
+    if (!m_initialized || vkCmd == VK_NULL_HANDLE) return;
+
+    m_integration.NewFrame();
 
     nrd::CommonSettings cs{};
     nrd::SigmaSettings sigma{};
@@ -127,8 +153,13 @@ void NrdPasses::denoise(nri::CommandBuffer& cmd, const NrdFrameSettings& fs, con
     m_integration.SetDenoiserSettings(kNrdIdReblurAo, &ao);
     m_integration.SetDenoiserSettings(kNrdIdReblurSpecular, &spec);
 
+    nri::CommandBufferVKDesc cmdDesc{};
+    cmdDesc.vkCommandBuffer = vkCmd;
+    cmdDesc.queueType = nri::QueueType::GRAPHICS;
+
+    snapshot.restoreInitialState = true;
     const nrd::Identifier ids[3] = { kNrdIdSigmaShadow, kNrdIdReblurAo, kNrdIdReblurSpecular };
-    m_integration.Denoise(ids, 3, cmd, snapshot);
+    m_integration.DenoiseVK(ids, 3, cmdDesc, snapshot);
 }
 
 void NrdPasses::destroy() {

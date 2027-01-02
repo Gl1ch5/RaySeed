@@ -1,4 +1,4 @@
-#include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <string>
 
@@ -8,6 +8,12 @@
 
 int main(int argc, char** argv) {
     rayseed::donut_core::LaunchOptions opts{};
+    if (argc > 0 && argv[0]) {
+        opts.exeDir = std::filesystem::weakly_canonical(std::filesystem::path(argv[0])).parent_path();
+    } else {
+        opts.exeDir = std::filesystem::current_path();
+    }
+
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--gltf" && i + 1 < argc) opts.gltfPath = argv[++i];

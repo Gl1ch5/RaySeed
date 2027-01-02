@@ -25,21 +25,34 @@ struct HybridCB {
     float3 pad0;
 };
 
-ConstantBuffer<HybridCB>                gCB            : register(b0);
-StructuredBuffer<DDGIVolumeDescGPUPacked> gVolumes     : register(t0);
-RaytracingAccelerationStructure         gSceneTLAS     : register(t1);
-Texture2D<float4>                       gAlbedoMetal   : register(t2);
-Texture2D<float4>                       gNormalRough   : register(t3); // NRD_FrontEnd_PackNormalAndRoughness (RGB10A2)
-Texture2D<float>                        gViewZ         : register(t4);
-Texture2D<float4>                       gWorldPos      : register(t5);
-Texture2DArray<float4>                  gProbeIrr      : register(t6);
-Texture2DArray<float2>                  gProbeDist     : register(t7);
-Texture2DArray<float4>                  gProbeData     : register(t8);
-SamplerState                            gLinearClamp   : register(s0);
+struct GpuSurfaceMat {
+    float4 albedoMetallic;
+    float4 emissiveRoughness;
+};
 
-RWTexture2D<float>                      gOutPenumbra   : register(u0);
-RWTexture2D<float>                      gOutAoHitDist  : register(u1);
-RWTexture2D<float4>                     gOutSpecRadHit : register(u2);
+struct GpuTriVertex {
+    float4 posU;
+    float4 normV;
+};
+
+ConstantBuffer<HybridCB>                  gCB            : register(b0);
+StructuredBuffer<DDGIVolumeDescGPUPacked> gVolumes       : register(t0);
+RaytracingAccelerationStructure           gSceneTLAS     : register(t1);
+Texture2D<float4>                         gAlbedoMetal   : register(t2);
+Texture2D<float4>                         gNormalRough   : register(t3); // NRD_FrontEnd_PackNormalAndRoughness (RGB10A2)
+Texture2D<float>                          gViewZ         : register(t4);
+Texture2D<float4>                         gWorldPos      : register(t5);
+Texture2DArray<float4>                    gProbeIrr      : register(t6);
+Texture2DArray<float2>                    gProbeDist     : register(t7);
+Texture2DArray<float4>                    gProbeData     : register(t8);
+StructuredBuffer<GpuSurfaceMat>           gMaterials     : register(t9);
+StructuredBuffer<GpuTriVertex>            gVertices      : register(t10);
+StructuredBuffer<uint>                    gIndices       : register(t11);
+SamplerState                              gLinearClamp   : register(s0);
+
+RWTexture2D<float>                        gOutPenumbra   : register(u0);
+RWTexture2D<float>                        gOutAoHitDist  : register(u1);
+RWTexture2D<float4>                       gOutSpecRadHit : register(u2);
 
 static const float kPi = 3.14159265359;
 
@@ -56,7 +69,6 @@ void BuildBasis(float3 N, out float3 T, out float3 B) {
     B = float3(b, s + N.y * N.y * a, -N.y);
 }
 
-// GGX VNDF importance sampling (Heitz 2018) — keeps rays above the surface as required by NRD.
 float3 SampleGGXVNDF(float3 N, float3 V, float roughness, float u1, float u2) {
     float a = max(roughness * roughness, 0.002);
     float3 T, B;
@@ -83,6 +95,31 @@ float3 SampleCosineHemisphere(float3 N, float u1, float u2) {
     float3 T, B;
     BuildBasis(N, T, B);
     return normalize(T * (r * cos(phi)) + B * (r * sin(phi)) + N * sqrt(max(0.0, 1.0 - u1)));
+}
+
+float TraceSunVisibility(float3 origin, float3 sunDir, float maxT) {
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = sunDir;
+    ray.TMin = 0.01;
+    ray.TMax = maxT;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> q;
+    q.TraceRayInline(gSceneTLAS, RAY_FLAG_NONE, 0xFF, ray);
+    q.Proceed();
+    return (q.CommittedStatus() == COMMITTED_NOTHING) ? 1.0 : 0.0;
+}
+
+float3 InterpolateHitNormal(uint primIdx, float2 bary, float3x4 objToWorld, float3 fallbackDir) {
+    uint i0 = gIndices[primIdx * 3 + 0];
+    uint i1 = gIndices[primIdx * 3 + 1];
+    uint i2 = gIndices[primIdx * 3 + 2];
+    float3 n0 = gVertices[i0].normV.xyz;
+    float3 n1 = gVertices[i1].normV.xyz;
+    float3 n2 = gVertices[i2].normV.xyz;
+    float3 nObj = n0 * (1.0 - bary.x - bary.y) + n1 * bary.x + n2 * bary.y;
+    float3 nWorld = mul((float3x3)objToWorld, nObj);
+    float len2 = dot(nWorld, nWorld);
+    return (len2 > 1e-6) ? (nWorld * rsqrt(len2)) : normalize(-fallbackDir);
 }
 
 // 1. RT Soft Sun Shadows -> NRD SIGMA_SHADOW
@@ -154,7 +191,7 @@ void CS_RTAO(uint3 tid : SV_DispatchThreadID) {
     gOutAoHitDist[tid.xy] = REBLUR_FrontEnd_GetNormHitDist(hitT, viewZ, float4(3.0, 0.1, 20.0, -25.0), 1.0);
 }
 
-// 3. 1-bounce RT Reflections (DDGI at hit) -> NRD REBLUR_SPECULAR
+// 3. 1-bounce RT Reflections (direct + shadow + official RTXGI-DDGI at hit) -> NRD REBLUR_SPECULAR
 [numthreads(8, 8, 1)]
 void CS_RTReflections(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= gCB.viewportSize.x || tid.y >= gCB.viewportSize.y) return;
@@ -172,7 +209,6 @@ void CS_RTReflections(uint3 tid : SV_DispatchThreadID) {
 
     DDGIVolumeDescGPU volume = UnpackDDGIVolumeDescGPU(gVolumes[0]);
 
-    // Above roughness cutoff: skip RT ray and fall back cleanly to RTXGI-DDGI irradiance.
     if (roughness >= gCB.reflRoughnessCutoff) {
         float3 R = reflect(-V, N);
         float3 bias = DDGIGetSurfaceBias(N, V, volume);
@@ -209,14 +245,26 @@ void CS_RTReflections(uint3 tid : SV_DispatchThreadID) {
     } else {
         hitT = q.CommittedRayT();
         float3 hitPos = P + R * hitT;
-        float3 hitN = normalize(-R);
+        float3 hitN = InterpolateHitNormal(
+            q.CommittedPrimitiveIndex(),
+            q.CommittedTriangleBarycentrics(),
+            q.CommittedObjectToWorld3x4(),
+            R);
+        if (dot(hitN, R) > 0.0) hitN = -hitN;
+
+        GpuSurfaceMat mat = gMaterials[q.CommittedInstanceID()];
+        float3 hitAlbedo = mat.albedoMetallic.rgb * (1.0 - saturate(mat.albedoMetallic.w));
+        float3 hitEmissive = mat.emissiveRoughness.rgb;
+
+        float ndl = max(dot(hitN, gCB.sunDir), 0.0);
+        float sunVis = (ndl > 0.001) ? TraceSunVisibility(hitPos + hitN * 0.02, gCB.sunDir, gCB.maxRayDistance) : 0.0;
+        float3 hitDirect = hitAlbedo * gCB.sunColor * (gCB.sunIntensity * ndl * sunVis / kPi);
+
         float3 bias = DDGIGetSurfaceBias(hitN, -R, volume);
         float3 hitGi = DDGIGetVolumeIrradiance(hitPos, bias, hitN, volume, gProbeIrr, gProbeDist, gProbeData, gLinearClamp);
-        float ndl = max(dot(hitN, gCB.sunDir), 0.0);
-        radiance = hitGi * gCB.giIntensity + gCB.sunColor * (gCB.sunIntensity * ndl * 0.15);
+        radiance = hitDirect + hitAlbedo * hitGi * gCB.giIntensity + hitEmissive;
     }
 
-    // Demodulated radiance (no F0/albedo multiplication!) per NRD specification.
     float normHit = REBLUR_FrontEnd_GetNormHitDist(hitT, viewZ, float4(3.0, 0.1, 20.0, -25.0), roughness);
     gOutSpecRadHit[tid.xy] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(radiance, normHit, true);
 }

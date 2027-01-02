@@ -1,11 +1,14 @@
 #pragma once
 
 #include <cstdint>
+#include <vulkan/vulkan.h>
 
 #include <NRD.h>
 #include <NRDSettings.h>
 #ifdef RAYSEED_HAS_NRD_INTEGRATION
-  #include <NRDIntegration.hpp>
+  #include <NRI.h>
+  #include <Extensions/NRIWrapperVK.h>
+  #include <NRDIntegration.h>
 #endif
 
 namespace rayseed::donut_core {
@@ -38,24 +41,33 @@ struct NrdFrameSettings {
     bool     enableSpecularMvMod = true;
 };
 
+struct NrdVkDeviceHandles {
+    VkInstance       vkInstance = VK_NULL_HANDLE;
+    VkPhysicalDevice vkPhysicalDevice = VK_NULL_HANDLE;
+    VkDevice         vkDevice = VK_NULL_HANDLE;
+    VkQueue          vkGraphicsQueue = VK_NULL_HANDLE;
+    uint32_t         graphicsQueueFamilyIndex = 0;
+};
+
 class NrdPasses {
 public:
     NrdPasses() = default;
-    ~NrdPasses() = default;
+    ~NrdPasses();
 
     bool isReady() const { return m_initialized; }
 
-    // Configures official NRD CommonSettings + SIGMA_SHADOW + REBLUR_DIFFUSE_OCCLUSION + REBLUR_SPECULAR
-    // tuned for sharp, noise-free, non-blurry hybrid reflections and tight contact shadows.
     static void fillDefaultCommonSettings(nrd::CommonSettings& cs, const NrdFrameSettings& fs);
     static void fillDefaultSigmaSettings(nrd::SigmaSettings& ss, const NrdFrameSettings& fs);
     static void fillDefaultAoSettings(nrd::ReblurSettings& rs, const NrdFrameSettings& fs);
     static void fillDefaultSpecularSettings(nrd::ReblurSettings& rs, const NrdFrameSettings& fs);
 
 #ifdef RAYSEED_HAS_NRD_INTEGRATION
-    bool init(nri::Device& nriDevice, const nri::CoreInterface& nriCore, uint32_t width, uint32_t height);
-    void denoise(nri::CommandBuffer& cmd, const NrdFrameSettings& fs, const nrd::ResourceSnapshot& snapshot);
+    bool initVK(const NrdVkDeviceHandles& vk, uint32_t width, uint32_t height);
+    void denoiseVK(VkCommandBuffer vkCmd, const NrdFrameSettings& fs, nrd::ResourceSnapshot& snapshot);
     void destroy();
+#else
+    bool initVK(const NrdVkDeviceHandles&, uint32_t, uint32_t) { return false; }
+    void destroy() { m_initialized = false; }
 #endif
 
 private:
