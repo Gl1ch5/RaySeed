@@ -5,6 +5,9 @@ project(RaySeedDonut LANGUAGES CXX C)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
 # ---------------------------------------------------------------------------
 # Fast incremental builds: auto-enable sccache / ccache when available
@@ -92,30 +95,54 @@ add_library(nrd_imported SHARED IMPORTED GLOBAL)
 set_target_properties(nrd_imported PROPERTIES
     INTERFACE_INCLUDE_DIRECTORIES "${NRD_SDK_DIR}/Include"
 )
+set(_NRD_BIN_HINTS
+    "${NRD_SDK_DIR}/Lib/Release"
+    "${NRD_SDK_DIR}/Lib"
+    "${NRD_SDK_DIR}/Bin/Release"
+    "${NRD_SDK_DIR}/Bin"
+    "${RAYSEED_SDK_CACHE_DIR}/NRD/_Bin"
+    "${RAYSEED_SDK_CACHE_DIR}/NRD/_Bin/Release"
+    "${RAYSEED_SDK_CACHE_DIR}/NRD/build"
+    "${RAYSEED_SDK_CACHE_DIR}/NRD/build/Release"
+)
 if(WIN32)
-    find_file(NRD_IMPLIB_FILE NAMES NRD.lib HINTS "${NRD_SDK_DIR}/Lib/Release" "${NRD_SDK_DIR}/Lib" REQUIRED)
-    find_file(NRD_DLL_FILE    NAMES NRD.dll HINTS "${NRD_SDK_DIR}/Lib/Release" "${NRD_SDK_DIR}/Lib" "${NRD_SDK_DIR}/Bin/Release" REQUIRED)
+    find_file(NRD_IMPLIB_FILE NAMES NRD.lib HINTS ${_NRD_BIN_HINTS} REQUIRED)
+    find_file(NRD_DLL_FILE    NAMES NRD.dll HINTS ${_NRD_BIN_HINTS} REQUIRED)
     set_target_properties(nrd_imported PROPERTIES
         IMPORTED_IMPLIB "${NRD_IMPLIB_FILE}"
         IMPORTED_LOCATION "${NRD_DLL_FILE}"
     )
 else()
-    find_file(NRD_SO_FILE NAMES libNRD.so HINTS "${NRD_SDK_DIR}/Lib/Release" "${NRD_SDK_DIR}/Lib" REQUIRED)
+    find_file(NRD_SO_FILE NAMES libNRD.so HINTS ${_NRD_BIN_HINTS} REQUIRED)
     set_target_properties(nrd_imported PROPERTIES
         IMPORTED_LOCATION "${NRD_SO_FILE}"
     )
 endif()
 
+set(_NRI_INC_DIR "${_NRI_INC_DIR}")
+if(NOT EXISTS "${_NRI_INC_DIR}/NRI.h" AND EXISTS "${RAYSEED_SDK_CACHE_DIR}/NRD/build/_deps/nri-src/Include/NRI.h")
+    set(_NRI_INC_DIR "${RAYSEED_SDK_CACHE_DIR}/NRD/build/_deps/nri-src/Include")
+endif()
+set(_NRI_BIN_HINTS
+    "${NRI_SDK_DIR}/Lib/Release"
+    "${NRI_SDK_DIR}/Lib"
+    "${NRI_SDK_DIR}/Bin/Release"
+    "${RAYSEED_SDK_CACHE_DIR}/NRD/_Bin"
+    "${RAYSEED_SDK_CACHE_DIR}/NRD/_Bin/Release"
+    "${RAYSEED_SDK_CACHE_DIR}/NRD/build/_deps/nri-build"
+)
+
 set(RAYSEED_HAS_NRD_INTEGRATION OFF)
-if(EXISTS "${NRD_SDK_DIR}/Integration/NRDIntegration.hpp" AND EXISTS "${NRI_SDK_DIR}/Include/NRI.h")
+if(EXISTS "${NRD_SDK_DIR}/Integration/NRDIntegration.hpp" AND EXISTS "${_NRI_INC_DIR}/NRI.h")
     if(WIN32)
-        find_file(NRI_LIB_FILE NAMES NRI.lib HINTS "${NRI_SDK_DIR}/Lib/Release" "${NRI_SDK_DIR}/Lib")
-        find_file(NRI_DLL_FILE NAMES NRI.dll HINTS "${NRI_SDK_DIR}/Lib/Release" "${NRI_SDK_DIR}/Lib" "${NRI_SDK_DIR}/Bin/Release")
+        find_file(NRI_LIB_FILE NAMES NRI.lib HINTS ${_NRI_BIN_HINTS})
+        find_file(NRI_DLL_FILE NAMES NRI.dll HINTS ${_NRI_BIN_HINTS})
     else()
-        find_file(NRI_LIB_FILE NAMES libNRI.so libNRI.a HINTS "${NRI_SDK_DIR}/Lib/Release" "${NRI_SDK_DIR}/Lib")
+        find_file(NRI_LIB_FILE NAMES libNRI.so libNRI.a HINTS ${_NRI_BIN_HINTS})
     endif()
     if(NRI_LIB_FILE)
         set(RAYSEED_HAS_NRD_INTEGRATION ON)
+        message(STATUS "[RaySeed] NRDIntegration + NRI enabled (${NRI_LIB_FILE})")
     endif()
 endif()
 
@@ -153,7 +180,7 @@ if(DXC_PATH)
         "${RTXGI_DIR}/rtxgi-sdk/shaders/ddgi"
         "${RTXGI_DIR}/rtxgi-sdk/shaders/ddgi/include"
     )
-    set(NRD_SHADER_INC "${NRD_SDK_DIR}/Shaders/Include" "${NRD_SDK_DIR}/Include")
+    set(NRD_SHADER_INC "${NRD_SDK_DIR}/Shaders/Include" "${RAYSEED_SDK_CACHE_DIR}/NRD/Shaders/Include" "${NRD_SDK_DIR}/Include")
     set(RS_RTXGI_DEFS
         "RTXGI_COORDINATE_SYSTEM=2"
         "RTXGI_DDGI_SHADER_REFLECTION=0"
@@ -232,7 +259,7 @@ target_include_directories(RaySeedDonut PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../src"
     "${NRD_SDK_DIR}/Include"
     "${NRD_SDK_DIR}/Integration"
-    "${NRI_SDK_DIR}/Include"
+    "${_NRI_INC_DIR}"
     "${RTXGI_DIR}/rtxgi-sdk/include"
     "${Vulkan_INCLUDE_DIRS}"
 )
